@@ -1,6 +1,6 @@
 # 词韵 LyricStage
 
-**在线试用：** 尚未部署——完成下方「部署 → 一次性前提」后，CD 流水线会打印固定地址，届时替换此行。
+**在线试用：** 尚未部署——完成下方「部署 → 一次性清单」并合并进 main 后，地址为 `https://<FLY_APP>.fly.dev`（默认 <https://lyricstage-spa.fly.dev>），届时替换此行。
 
 上传歌词 txt 与音频（或粘贴 Suno 分享链接），由 Gemini 逐字对齐并分析情绪与视觉方向，生成逐字同步的动态歌词视频；支持多图背景轮播、中英双语显示与 AI 翻译、链接分享，以及在浏览器内导出 16:9 / 9:16 视频和 MP3。
 
@@ -36,22 +36,23 @@ bun run build && bun run start    # 默认端口 3000，可用 PORT 覆盖
 
 ### 常用命令与实测结果
 
-实测环境：Linux、Node 22.23、bun 1.4.4、ffmpeg 6.1.1（2026-12-18，阶段一提交）。
+实测环境：Linux、Node 22.23、bun 1.4.4、ffmpeg 6.1.1（2026-12-18，阶段一 + Fly.io 部署修正）。
 
 | 命令 | 作用 | 实测结果 |
 | --- | --- | --- |
 | `bun install --frozen-lockfile` | 安装依赖（锁定 `bun.lock`） | ✅ 183 个包，锁文件无变化 |
 | `bun run dev` | 本地开发（`tsx server.ts`，Vite 中间件 + HMR） | ✅ 约 1 秒就绪；`/api/health` 正常；浏览器控制台 `[vite] connected.` |
 | `bun run typecheck` | 类型检查（`tsc --noEmit`） | ✅ exit 0 |
-| `bun run test` | 全部测试（13 个文件，`node:test` + `tsx`） | ✅ **74 个测试，74 通过 / 0 失败**，约 6 秒 |
+| `bun run test` | 全部测试（14 个文件，`node:test` + `tsx`） | ✅ **81 个测试，81 通过 / 0 失败**，约 34 秒（含启动真实服务端的停机 / 唤醒集成测试） |
 | `bun run build` | 前端 → `dist/`，服务端 → `dist-server/server.mjs` | ✅ 最大 JS 块 218 kB（vendor-react），无 >500 kB 警告；`dist/` 616 KB |
 | `bun run start` | 生产启动（`NODE_ENV=production`，服务 `dist/`） | ✅ 首页、`/api/health?deep=1`（存储可写）、`/?share=<id>` 均正常 |
-| `docker build .` + `docker run` | 生产镜像（含 ffmpeg，非 root） | ✅ 健康检查通过；换新容器后旧分享仍可读（数据卷持久化） |
-| `bash deploy/health-check.sh <url> <commit>` | 部署后健康检查 | ✅ commit 一致时通过，不一致时 exit 1 |
+| `docker build .` + `docker run` | 生产镜像（含 ffmpeg，非 root） | ✅ 健康检查通过；`docker stop` 退出码 0；同一数据卷重启 / 换新容器后旧分享仍可读 |
+| `bash deploy/health-check.sh <url> <commit>` | 部署后健康检查（含已有分享与额度保护） | ✅ commit 一致时通过，不一致、分享打不开或未授权请求没被拒绝时 exit 1 |
+| `bash deploy/fly-deploy.sh` | 部署到 Fly.io，检查失败自动回滚 | ✅ 用本地 Fly 模拟器跑 15 个场景全部符合预期（见 MIGRATION.md §10.6）；真实 Fly 部署待所有者完成一次性清单后验证 |
 
 ## 环境变量
 
-本地放 `.env`（已被 `.gitignore` 忽略）；线上由部署平台设置，**密钥只放平台 Secrets**（Cloud Run 上为 Secret Manager），绝不进仓库、镜像或流水线日志。
+本地放 `.env`（已被 `.gitignore` 忽略）；线上由部署平台设置：**密钥只放 Fly Secrets**（`GEMINI_API_KEY`、`ACCESS_CODES`），部署凭证 `FLY_API_TOKEN` 只放 GitHub 仓库 Secrets，绝不进仓库、镜像或流水线日志；非机密配置写在 `fly.toml` 的 `[env]` 或仓库 Variables（见「部署」）。
 
 | 变量 | 默认 | 说明 |
 | --- | --- | --- |
@@ -69,7 +70,7 @@ bun run build && bun run start    # 默认端口 3000，可用 PORT 覆盖
 | `SUNO_RATE_LIMIT_PER_IP_PER_HOUR` | `20` | Suno 链接解析每 IP 每小时次数 |
 | `SHARE_RATE_LIMIT_PER_IP_PER_HOUR` | `30` | 生成分享链接每 IP 每小时次数 |
 | `UPLOAD_CHUNKS_PER_IP_PER_HOUR` | `600` | 音频分片上传每 IP 每小时片数（每片 512 KB） |
-| `JSON_BODY_LIMIT_MB` | `30` | 请求体上限（Cloud Run 单请求上限 32 MiB） |
+| `JSON_BODY_LIMIT_MB` | `30` | 请求体上限（MB，最大 50） |
 | `GEMINI_MODEL_PRIMARY` | `gemini-4-hydrogen` | 主模型（默认值即原版分工，一般不要改） |
 | `GEMINI_MODEL_FALLBACK` | `gemini-3.5-flash-lite` | 兜底模型 |
 | `GEMINI_MODEL_TRANSCRIBE` | `gemini-3.5-transcribe` | 听写模型 |
@@ -77,7 +78,9 @@ bun run build && bun run start    # 默认端口 3000，可用 PORT 覆盖
 | `APP_URL` | 空 | 对外地址，用于生成分享链接；空则取请求的 Host |
 | `DATA_DIR` | `.data` | 分享与用量账本目录；生产指向持久化存储 |
 | `TEMP_DIR` | `$DATA_DIR/temp` | 临时音频（6 小时清理，分片残留 1 小时） |
-| `TRUST_PROXY` | `0` | 在反向代理后（Cloud Run）设为 `1`，限流才能拿到真实客户端 IP |
+| `TRUST_PROXY` | `0` | 在反向代理后（Fly 代理）设为 `1`，限流才能拿到真实客户端 IP |
+| `IDLE_SHUTDOWN_MINUTES` | `0`（Fly 上 `15`） | 没有进行中的请求和对齐 / 听写任务、连续空闲满这么多分钟后进程以 0 退出，Fly Machine 随之停机省钱；`0` = 不自动停 |
+| `SHUTDOWN_GRACE_SECONDS` | `0`（Fly 上 `280`） | 收到停机信号（重新部署、手动停机）后，最多等这么多秒让进行中的对齐任务跑完、结果被取走；期间新的对齐请求返回 503“服务正在更新” |
 | `STATIC_DIR` | `dist` | 生产模式静态文件目录 |
 | `FFMPEG_PATH` / `FFPROBE_PATH` | `/usr/bin/ffmpeg` / `/usr/bin/ffprobe` | 转码与时长检查 |
 | `APP_VERSION` / `APP_COMMIT` | `1.0.0` / `dev` | 由镜像构建注入，`/api/health` 返回，部署检查用 |
@@ -109,69 +112,165 @@ bun run build && bun run start    # 默认端口 3000，可用 PORT 覆盖
 ## 分享与数据存储
 
 - 分享链接格式 `/?share=<id>`（与原版一致，旧链接继续可用）。数据存于 `$DATA_DIR/shares/<id>/meta.json` + `audio.bin`；`meta.json` 字段只追加不改义，包含歌词与时间轴、译文、双语显示模式、歌词位置、背景设置（多图、轮播、过渡）。
-- 线上 `DATA_DIR` 是挂载到容器 `/data` 的 Cloud Storage 存储桶：重新部署、实例重启都不会清空分享。
-- 临时音频在 `TEMP_DIR`（线上为 512 MiB 内存卷），6 小时自动清理。
+- 线上 `DATA_DIR=/app/.data`，挂载 Fly Volume `lyricstage_data`；目录结构与原版 `.data` 相同：`shares/`（分享）、`temp/`（临时音频，6 小时清理）、`state/`（用量账本）。重新部署、停机唤醒都不会清空分享——每次部署都会实测（见下文 CD 步骤）。
+- Fly 每天自动给 Volume 做快照，保留 5 天（10 GB 以内免费），误删可用 `fly volumes snapshots list` 找回。
 - 前端不使用 IndexedDB；浏览器只保存「AI 访问」里的 Key / 邀请码。
 
-## 部署（Google Cloud Run）
+## 部署（Fly.io）
 
 ```
-GitHub Actions ──(Workload Identity，无密钥文件)──▶ Artifact Registry 镜像
-                                                  └▶ Cloud Run 服务 lyricstage（max 1 实例）
-                                                       ├─ /data  ← Cloud Storage 存储桶（分享、用量账本）
-                                                       ├─ /tmp/lyricstage ← 512 MiB 内存卷（临时音频）
-                                                       └─ GEMINI_API_KEY / ACCESS_CODES ← Secret Manager（仅 invite/hybrid）
+合并进 main ─▶ GitHub Actions
+                ├─ build-test：安装、类型检查、测试、构建、冒烟（PR 上也跑）
+                └─ deploy（build-test 通过后）：deploy/fly-deploy.sh
+                     ├─ 在 runner 上用 Docker 构建镜像 → registry.fly.io/<FLY_APP>:git-<commit>
+                     └─ fly deploy --ha=false ─▶ Fly 应用（新加坡 sin，1 个 Machine：shared-cpu-1x / 1 GB）
+                                                  ├─ /app/.data ← Volume lyricstage_data（shares/、temp/、state/）
+                                                  └─ GEMINI_API_KEY / ACCESS_CODES ← Fly Secrets（只有 invite/hybrid 模式用）
 ```
 
-流水线 [`.github/workflows/ci-cd.yml`](.github/workflows/ci-cd.yml)：
+- **只跑一个 Machine**：对齐异步任务的状态在进程内存里（沿用原版设计），多实例会让 `/api/align/status/:jobId` 轮询落到没有该任务的实例。部署始终带 `--ha=false`；预检发现多于一个 Machine 或 Volume 会直接停下并说明原因。
+- **空闲自动停机**：由应用自己判断（`IDLE_SHUTDOWN_MINUTES=15`）——没有进行中的请求和对齐 / 听写任务、连续空闲满 15 分钟才退出，Machine 随之停机不计 CPU / 内存费；下一次请求由 Fly 代理自动唤醒（首次请求多等几秒）。平台侧 `auto_stop_machines` 保持关闭，避免代理在对齐任务的轮询间隙误判“无流量”而停机。重新部署时，进行中的对齐任务最多等 280 秒跑完再停。
+- **每次部署有短暂停机**：单 Machine + Volume 不能蓝绿部署，替换 Machine 时站点约有十几到几十秒不可用。
 
-- **CI（job `build-test`）**：每个 PR 与每次 push 到 main 都跑——`bun install --frozen-lockfile`、类型检查、全部测试、前端与服务端构建、生产模式冒烟、Docker 镜像构建与冒烟。不需要任何真实 API Key。
-- **CD（job `deploy`）**：只在 main 上、且 CI 通过后运行。构建并推送镜像 → 以零流量 + 标签发布新版本 → 对标签地址做健康检查（`/api/health` 的 commit 必须等于本次提交、存储可写、首页可打开）→ 通过才切 100% 流量 → 再检查固定地址，失败自动把流量切回旧版本。任何一步失败流水线变红，线上继续是旧版本。日志与 Summary 打印 commit 和 live demo 地址。
+### 流水线
 
-为什么 `--max-instances=1`：对齐任务、分片上传与限流计数保存在进程内存中（与原版一致）。为什么 `--no-cpu-throttling`：对齐任务在接口返回后仍在后台运行，ffmpeg 转码也需要 CPU。
+[`.github/workflows/ci-cd.yml`](.github/workflows/ci-cd.yml)：
 
-### 一次性前提（需要你手动完成）
+- **CI（job `build-test`）**：每个 PR 与每次 push 到 main 都跑——`bun install --frozen-lockfile`、类型检查、全部测试、前端与服务端构建、生产模式冒烟、Docker 镜像冒烟（挂数据卷、停机退出码为 0、重启后卷上的分享仍可打开）。不需要任何真实 API Key。
+- **CI 红灯本身不会阻止合并**：必须按下面清单第 5 步，把 `build-test` 设为 main 的必需状态检查，红灯时 GitHub 才会禁用合并按钮。
+- **CD（job `deploy`）**：只在 main 上、且 `build-test` 通过后运行 [`deploy/fly-deploy.sh`](deploy/fly-deploy.sh)：
+  1. 预检：应用存在、恰好一个 `lyricstage_data` Volume 且在 sin、最多一个 Machine；`ACCESS_MODE` 为 invite / hybrid 时必须有 `OWNER_KEY_APPROVED=true`。
+  2. 记录当前在线版本（镜像、commit、访问模式）并检查它健康；在旧版本上生成一个“部署检查分享”。
+  3. 构建并部署新版本。
+  4. 部署后检查：`/api/health` 正常且 commit 等于本次提交、存储可写、首页能打开、部署检查分享（旧版本写下的）与 `HEALTH_SHARE_ID` 的数据 / 音频 / 页面都能打开、**额度保护**（无凭证或带无效邀请码调用对齐 / 翻译必须被拒绝）、仍然只有一个 Machine。
+  5. 停机唤醒检查：停掉 Machine 后第一次请求首页必须能打开；再停一次，第一次请求分享链接必须能打开。
+  6. **任一项失败就自动回滚**：用第 2 步记录的镜像、当时的 `fly.toml` 与访问模式重新部署（`fly deploy --rollback`），确认回滚后的版本通过同样的检查，然后让流水线变红。首次部署没有可回滚的版本时直接下线（删除 Machine，Volume 数据保留）；回滚后仍不健康也下线——不会把坏版本留在线上。
+  - 构建失败时线上版本没有被替换：脚本确认旧版本健康后直接报错，不做多余的回滚。
+  - 运行结束在 Summary 里列出结果、live demo 地址、本次与线上 commit、回滚目标、唤醒耗时。
 
-- [ ] 1. 准备一个已开通结算的 Google Cloud 项目。
-- [ ] 2. 在已登录 gcloud 的电脑或 [Cloud Shell](https://shell.cloud.google.com) 里，于本仓库根目录运行：
+### 一次性清单（需要你手动完成，其余全部自动化）
 
-  ```bash
-  PROJECT_ID=你的项目ID bash deploy/gcp-bootstrap.sh
-  ```
+在自己电脑上先安装 flyctl：macOS `brew install flyctl`；Linux / WSL：
 
-  默认区域 `us-central1`（可用 `REGION=` 覆盖；请选 Gemini API 可用的地区，例如不要选香港 `asia-east2`）。要启用邀请码模式，加 `WITH_OWNER_KEY=1`，脚本会以不回显的方式让你输入 Gemini Key 和邀请码，直接写入 Secret Manager。
-- [ ] 3. 把脚本最后打印的值填到 GitHub 仓库 **Settings → Secrets and variables → Actions → Variables**（都是非机密标识；不要放任何 Key）：`GCP_PROJECT_ID`、`GCP_REGION`、`GCP_WIF_PROVIDER`、`GCP_DEPLOY_SA`、`GCP_RUNTIME_SA`、`GCS_BUCKET`；可选 `ACCESS_MODE`、`APP_URL`，以及限额变量 `AI_DISABLED`、`AI_RATE_LIMIT_PER_IP_PER_HOUR`、`AI_DAILY_LIMIT_PER_CODE`、`AI_DAILY_BUDGET_CALLS`、`AI_DAILY_BUDGET_TOKENS`、`MAX_AUDIO_MB`、`MAX_AUDIO_MINUTES`、`SHARE_MAX_MB`、`SUNO_RATE_LIMIT_PER_IP_PER_HOUR`、`SHARE_RATE_LIMIT_PER_IP_PER_HOUR`（设置了才会传给服务，未设置用默认值）。
-- [ ] 4. 确认仓库 **Settings → Actions → General** 允许运行 Actions（Workflow permissions 保持默认只读即可）。
-- [ ] 5. 在 **Settings → Branches**（或 Rulesets）给 `main` 加保护：要求 PR、要求状态检查 **`build-test`** 通过后才能合并。
-- [ ] 6. 在 Actions 页面手动运行一次 “CI/CD”（选 main），或合并任意 PR。流水线结束时打印 live demo 地址（形如 `https://lyricstage-xxxxxxxx.us-central1.run.app`）。
-- [ ] 7. 把该地址填到仓库 About 的 Website，并替换本 README 第一行。
+```bash
+curl -L https://fly.io/install.sh | sh
+```
 
-之后每次合并进 main 都会自动部署。
-
-### 切换访问模式 / 调整限额
-
-改仓库 Variables（如 `ACCESS_MODE=invite`、`AI_DAILY_BUDGET_CALLS=100`），然后重新运行最近一次 main 的 “CI/CD”。切到 `invite` / `hybrid` 前，先用 `WITH_OWNER_KEY=1` 运行一次 bootstrap 写入 Key 与邀请码（两个 Secret 都必须至少有一个版本，否则部署会失败并保留旧版本）。切回 `byok` 时流水线会把 Secret 从服务上移除。
-
-### 回滚
-
-- **最快（秒级）**：把流量切回上一个版本。
+- [ ] **1. 注册 Fly.io 并绑卡。** 打开 <https://fly.io/app/sign-up> 注册 → 登录后在 Dashboard 的 **Billing** 页添加信用卡（本应用按量计费，需要绑卡；预计月费见下文「费用」）。然后在终端登录：
 
   ```bash
-  gcloud run revisions list --service lyricstage --region us-central1
+  fly auth login
+  ```
+
+- [ ] **2. 创建应用、Volume 与公网地址**（应用名全球唯一；`lyricstage-spa` 被占用时换一个，例如 `lyricstage-你的名字`，下面几条命令和第 3 步都用同一个名字）：
+
+  ```bash
+  fly apps create lyricstage-spa
   ```
 
   ```bash
-  gcloud run services update-traffic lyricstage --region us-central1 --to-revisions 上一个版本名=100
+  fly volumes create lyricstage_data --app lyricstage-spa --region sin --size 1 --yes
   ```
 
-  注意：下一次合并进 main 仍会部署新版本。
-- **正式回滚**：在 GitHub 上 revert 有问题的 PR 并合并，流水线自动部署 revert 后的版本。
-- 分享数据在存储桶里，与版本无关，回滚不影响已有分享。
+  ```bash
+  fly ips allocate-v6 --app lyricstage-spa
+  ```
 
-### 费用提示
+  ```bash
+  fly ips allocate-v4 --shared --app lyricstage-spa
+  ```
 
-Cloud Run 按实例运行时间计费（`--no-cpu-throttling` + `min-instances=0`：空闲约 15 分钟后缩到 0，不计费）；Cloud Storage 按存储量计费。`byok` 模式下 Gemini 费用由访客承担。
+  Volume 名必须是 `lyricstage_data`、区域必须是 `sin`、只建一个。1 GB 起步（健康检查在剩余不足 15% 时会提醒，用 `fly volumes extend <卷 ID> --size 3 --app lyricstage-spa` 扩到 3 GB）。两个 IP 都是免费的（**不要**分配独立 IPv4，那个每月 2 美元）；漏了也没关系，首次部署会自动补上。有多个组织时 `apps create` 加 `--org personal`。
+
+- [ ] **3. 生成部署 Token，填到 GitHub。**
+
+  ```bash
+  fly tokens create deploy --app lyricstage-spa --expiry 8760h
+  ```
+
+  复制输出的**整行**（以 `FlyV1 ` 开头，空格也要），打开 GitHub 仓库 **Settings → Secrets and variables → Actions**：
+  - **Secrets** 标签 → **New repository secret** → Name 填 `FLY_API_TOKEN`，Secret 粘贴整行 → **Add secret**。
+  - **Variables** 标签 → **New repository variable** → Name 填 `FLY_APP`，Value 填应用名（如 `lyricstage-spa`）→ **Add variable**。
+
+  这个 Token 只能管理这一个应用，一年后过期（到期重复本步）。不要把它发给任何人或贴进 issue。
+
+- [ ] **4. （可选，只为将来的邀请码模式）在 Fly 设置所有者的 Gemini Key 与邀请码。** 默认 byok 模式完全不用所有者 Key，可以跳过。要设置时用 `import --stage`，Key 不会留在 shell 历史里，也不会立刻重启机器：
+
+  ```bash
+  fly secrets import --stage --app lyricstage-spa
+  ```
+
+  回车后粘贴两行，再按 Ctrl-D：
+
+  ```
+  GEMINI_API_KEY=你的 Gemini Key
+  ACCESS_CODES=me:一串足够长的随机字符,friend:另一串随机字符
+  ```
+
+  Key 只存在 Fly Secrets 里，仓库、流水线与日志都读不到。**在额度保护验收（第 8 步）通过之前不要开启 invite / hybrid**——流水线也会拦住：没有 `OWNER_KEY_APPROVED=true` 时拒绝部署这两种模式。
+
+- [ ] **5. 开启分支保护，让 CI 红灯真正阻止合并。** GitHub 仓库 **Settings → Rules → Rulesets → New ruleset → New branch ruleset**：
+  - Ruleset name 填 `main`，**Enforcement status** 选 **Active**；
+  - **Target branches → Add target → Include default branch**；
+  - 勾选 **Require a pull request before merging**；
+  - 勾选 **Require status checks to pass** → **Add checks** → 搜索并选中 **`build-test`**（来源 GitHub Actions）；建议同时勾选 **Require branches to be up to date before merging**；
+  - **Bypass list** 留空（否则管理员仍可绕过）→ 页面底部 **Create**。
+
+  用经典规则也可以：**Settings → Branches → Add classic branch protection rule** → Branch name pattern 填 `main` → 勾选 **Require a pull request before merging**、**Require status checks to pass before merging** 并在搜索框选 **`build-test`**、**Do not allow bypassing the above settings** → **Create**。
+
+- [ ] **6. 确认 Actions 可以运行。** **Settings → Actions → General**：Actions permissions 选 **Allow all actions and reusable workflows**（或至少允许 `oven-sh/setup-bun`、`superfly/flyctl-actions`）；Workflow permissions 保持默认的 **Read repository contents** 即可。
+
+- [ ] **7. 用一次真实合并验证。** 合并一个 CI 通过的 PR（比如本次迁移的 PR）→ 打开 **Actions → CI/CD** 对应的运行：`build-test` 通过 → `deploy` 自动开始 → Summary 显示“✅ 已上线”、live demo 地址 `https://<应用名>.fly.dev` 和 commit → 打开地址确认首页正常、`/api/health` 里的 `commit` 等于合并后的提交。
+
+- [ ] **8. 回滚演练（验收要求实测一次）。** **Actions → CI/CD → Run workflow** → Branch 选 `main` → 勾选 **simulate_health_failure** → **Run workflow**。预期：新版本（commit 记为 `<提交>-rollback-drill`）上线 → 健康检查故意失败 → 自动回滚 → 运行变红，Summary 显示“↩️ 已自动回滚”，`/api/health` 的 commit 回到演练前的值。
+
+- [ ] **9. 额度保护验收。** 每次部署的健康检查已经自动验证“无凭证 / 无效邀请码调用 AI 必须被拒绝”。你再在浏览器无痕窗口打开 live demo，不填任何 Key 点「生成歌词视频」，应弹出「AI 访问」并说明原因。若之后要开放邀请码模式：仓库 Variables 加 `ACCESS_MODE=invite`（或 `hybrid`）和 `OWNER_KEY_APPROVED=true` → 再 Run workflow 一次；部署后检查会验证无效邀请码被拒（403），不通过则自动回滚到 byok 版本。
+
+- [ ] **10.（建议）** 在 live demo 上生成一个真实分享，把它的 ID 填进仓库 Variables `HEALTH_SHARE_ID`，以后每次部署和回滚都会检查这条链接能打开；把 live demo 地址填到仓库 About 的 Website，并替换本 README 第一行。
+
+之后每次合并进 main 都会自动部署。注意：清单第 3 步完成前合并的 PR，`deploy` 会以“部署未配置”失败（线上不受影响），完成后在 Actions 里重新运行即可。
+
+### 仓库 Variables（全部可选，除 `FLY_APP` 外）
+
+| Variable | 作用 |
+| --- | --- |
+| `FLY_APP` | **必填**。Fly 应用名 |
+| `APP_URL` | 对外地址（默认 `https://<FLY_APP>.fly.dev`；绑定自定义域名后再填） |
+| `ACCESS_MODE` | `byok`（默认）/ `invite` / `hybrid` |
+| `OWNER_KEY_APPROVED` | 额度保护验收通过后设为 `true`，才允许部署 invite / hybrid |
+| `HEALTH_SHARE_ID` | 一个已有分享 ID，每次部署与回滚后检查它能打开 |
+| `AI_DISABLED`、`AI_RATE_LIMIT_PER_IP_PER_HOUR`、`AI_DAILY_LIMIT_PER_CODE`、`AI_DAILY_BUDGET_CALLS`、`AI_DAILY_BUDGET_TOKENS`、`MAX_AUDIO_MB`、`MAX_AUDIO_MINUTES`、`SHARE_MAX_MB`、`SUNO_RATE_LIMIT_PER_IP_PER_HOUR`、`SHARE_RATE_LIMIT_PER_IP_PER_HOUR`、`UPLOAD_CHUNKS_PER_IP_PER_HOUR`、`IDLE_SHUTDOWN_MINUTES` | 设置了才传给应用，覆盖默认值（含义见「环境变量」） |
+
+改了 Variables 之后，在 **Actions → CI/CD → Run workflow**（选 main）重新部署一次才生效。
+
+### 回滚与紧急操作
+
+- **自动**：部署后任一检查失败，流水线自动回滚（见上）。
+- **手动回到某个旧版本**：在 GitHub 上 revert 有问题的 PR 并合并，流水线会部署 revert 后的版本（同样带检查与回滚）。也可以在仓库根目录直接用 flyctl——镜像标签就是提交号：
+
+  ```bash
+  fly deploy --app lyricstage-spa --image registry.fly.io/lyricstage-spa:git-<完整提交号> --rollback --ha=false --yes
+  ```
+
+- **立刻停止使用所有者 Key**（邀请码模式下额度异常时）：
+
+  ```bash
+  fly secrets unset GEMINI_API_KEY --app lyricstage-spa
+  ```
+
+  机器会立即重启，邀请码通道随即不可用（返回明确的中文提示），访客自带 Key 不受影响。
+- **看日志**：`fly logs --app lyricstage-spa`（单行 JSON，不含 Key、邀请码、歌词）。
+- 分享数据在 Volume 里，与版本无关，部署和回滚都不影响已有分享。
+
+### 费用（2026-12-18 按 Fly.io 官方价目估算，详见 MIGRATION.md §10.4）
+
+| 情形 | 每月 |
+| --- | --- |
+| 最坏情况：Machine 24 小时不停（shared-cpu-1x / 1 GB，sin $8.50）+ 1 GB Volume（$0.15）+ 出站 10 GB（亚太 $0.04/GB） | **约 $9.05** |
+| 预期（demo 访问稀疏，空闲 15 分钟自动停机，每天平均开机约 6 小时）+ 1 GB Volume + 出站 5 GB | **约 $2.6** |
+
+总成本按要求控制在每月 $10 以内：机器 + 1 GB Volume 封顶约 $8.65，只有出站流量超过约 33 GB / 月才会超限（Volume 扩到 3 GB 且写满时，加上快照封顶约 $9.35，出站超过约 16 GB 就会超限，所以建议先用 1 GB）。超限风险与应对见 MIGRATION.md §10.4。`byok` 模式下 Gemini 费用由访客承担。
 
 ## 目录
 
-见 [CLAUDE.md](CLAUDE.md#目录)。`deploy/` 为部署脚本，`docs/reference/aistudio/` 为迁移前 AI Studio 对话中的参考截图（不参与构建）。
+见 [CLAUDE.md](CLAUDE.md#目录)。`fly.toml` 为 Fly 部署配置，`deploy/` 为部署、健康检查与容器入口脚本，`docs/reference/aistudio/` 为迁移前 AI Studio 对话中的参考截图（不参与构建）。

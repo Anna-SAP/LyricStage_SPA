@@ -37,6 +37,7 @@ import {
   type AiCredential,
 } from './server/accessControl.ts';
 import { classifyError, logEvent, redactSecrets } from './server/logger.ts';
+import { ActivityTracker, startIdleMonitor, waitUntilQuiet } from './server/lifecycle.ts';
 import { estimateSharePayload } from './src/core/shareLimits.ts';
 
 const execFileAsync = promisify(execFile);
@@ -511,6 +512,9 @@ interface AlignJobState {
   errorCode?: string;
   statusCode?: number;
   createdAt: number;
+  finishedAt?: number;
+  /** 任务结束后结果是否已被客户端取走（停机前会等它被取走） */
+  delivered?: boolean;
 }
 
 const alignJobs = new Map<string, AlignJobState>();
@@ -1132,6 +1136,17 @@ function probeWritable(dir: string): boolean {
   }
 }
 
+/** 数据盘（Fly Volume）剩余空间，只用于部署检查里的容量提示；拿不到时返回 null。 */
+function diskUsage(dir: string): { freeMb: number; totalMb: number } | null {
+  try {
+    const st = fs.statfsSync(dir);
+    const mb = (blocks: number) => Math.round((blocks * st.bsize) / (1024 * 1024));
+    return { freeMb: mb(st.bavail), totalMb: mb(st.blocks) };
+  } catch {
+    return null;
+  }
+}
+
 /** 深度健康检查：数据目录（分享、账本）与临时音频目录都必须可写。结果缓存 30 秒。 */
 function checkStorageWritable(): { data: boolean; temp: boolean } {
   if (Date.now() - healthCache.at >= 30_000) {
@@ -1146,6 +1161,11 @@ export async function startServer(): Promise<Server> {
   const app = express();
   app.disable('x-powered-by');
   app.set('trust proxy', config.trustProxy);
+
+  // 生命周期：进行中的请求与对齐任务都算“有活”，有活时不会因空闲退出；健康检查不算活动。
+  const activity = new ActivityTracker();
+  let draining = false;
+  app.use(activity.middleware());
 
   const uploadLimiter = new WindowRateLimiter(config.limits.uploadChunksPerIpPerHour, 3600_000);
   const sunoLimiter = new WindowRateLimiter(config.limits.sunoPerIpPerHour, 3600_000);
@@ -1167,6 +1187,7 @@ export async function startServer(): Promise<Server> {
       storage: deep ? (storageOk ? 'writable' : 'unavailable') : undefined,
       dataDir: storage ? (storage.data ? 'writable' : 'unavailable') : undefined,
       tempDir: storage ? (storage.temp ? 'writable' : 'unavailable') : undefined,
+      disk: deep ? diskUsage(config.dataDir) ?? undefined : undefined,
       ffmpeg: HAS_FFMPEG,
     });
   });
@@ -1422,6 +1443,9 @@ export async function startServer(): Promise<Server> {
   // Non-blocking async alignment job starter (avoids reverse-proxy 30-60s HTTP timeout HTML errors)
   app.post('/api/align/start', async (req, res) => {
     try {
+      if (draining) {
+        throw new AppError(503, 'SERVER_RESTARTING', '服务正在更新或进入休眠，请几秒后重新点击生成。', 5);
+      }
       const { serverAudioId, audioBase64, mimeType, duration, indexedLyrics, fileName } =
         req.body ?? {};
 
@@ -1475,6 +1499,7 @@ export async function startServer(): Promise<Server> {
         if (v.createdAt < cutoff) alignJobs.delete(k);
       }
 
+      const endWork = activity.beginWork();
       void performAlignment({
         session,
         audioBuffer,
@@ -1490,6 +1515,7 @@ export async function startServer(): Promise<Server> {
           job.status = 'completed';
           job.stage = '对齐完成';
           job.result = result;
+          job.finishedAt = Date.now();
         })
         .catch((err) => {
           const friendly = formatFriendlyGeminiError(err, session.kind, session.secret);
@@ -1502,7 +1528,9 @@ export async function startServer(): Promise<Server> {
           job.statusCode = friendly.status;
           job.errorCode = friendly.code;
           job.error = friendly.message;
-        });
+          job.finishedAt = Date.now();
+        })
+        .finally(endWork);
 
       return res.status(202).json({ jobId, stage: job.stage });
     } catch (err) {
@@ -1521,6 +1549,7 @@ export async function startServer(): Promise<Server> {
     if (!job) {
       return res.status(404).json({ error: '对齐任务不存在或已过期，请重新生成。' });
     }
+    if (job.status !== 'pending') job.delivered = true;
     return res.json({
       id: job.id,
       status: job.status,
@@ -2069,14 +2098,56 @@ export async function startServer(): Promise<Server> {
       resolve(server);
     });
 
-    const shutdown = (signal: string) => {
-      logEvent('server_stopping', { signal });
+    // 停机前要等的工作：进行中的对齐任务，以及 2 分钟内结束但结果还没被取走的任务
+    const hasUnfinishedWork = () => {
+      if (activity.snapshot().backgroundWork > 0) return true;
+      const recent = Date.now() - 120_000;
+      for (const job of alignJobs.values()) {
+        if (job.status !== 'pending' && !job.delivered && (job.finishedAt ?? 0) > recent) return true;
+      }
+      return false;
+    };
+
+    const shutdown = async (reason: string) => {
+      if (draining) return;
+      draining = true;
+      const snap = activity.snapshot();
+      logEvent('server_stopping', {
+        signal: reason,
+        inFlight: snap.inFlight,
+        backgroundWork: snap.backgroundWork,
+      });
+      if (config.lifecycle.shutdownGraceSeconds > 0 && hasUnfinishedWork()) {
+        const quiet = await waitUntilQuiet(
+          () => !hasUnfinishedWork(),
+          config.lifecycle.shutdownGraceSeconds * 1000,
+        );
+        logEvent(
+          'server_drained',
+          { waitedForJobs: true, completed: quiet },
+          quiet ? 'INFO' : 'WARNING',
+        );
+      }
       guards.ledger.flush();
       server.close(() => process.exit(0));
+      server.closeIdleConnections();
       setTimeout(() => process.exit(0), 8000).unref();
     };
-    process.once('SIGTERM', () => shutdown('SIGTERM'));
-    process.once('SIGINT', () => shutdown('SIGINT'));
+    process.once('SIGTERM', () => void shutdown('SIGTERM'));
+    process.once('SIGINT', () => void shutdown('SIGINT'));
+
+    if (config.lifecycle.idleShutdownMinutes > 0) {
+      startIdleMonitor({
+        tracker: activity,
+        idleMs: config.lifecycle.idleShutdownMinutes * 60_000,
+        onIdle: (snapshot) => {
+          logEvent('idle_shutdown', {
+            idleMinutes: Math.round((snapshot.idleMs / 60_000) * 10) / 10,
+          });
+          void shutdown('idle');
+        },
+      });
+    }
   });
 }
 

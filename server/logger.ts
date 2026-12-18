@@ -1,7 +1,7 @@
 /**
  * 安全日志：只记录功能、模型、成功/兜底/失败类别、用量类别、耗时与 token 数。
  * 绝不记录 API Key、邀请码、歌词全文、音频内容或模型原始输出。
- * 输出为单行 JSON，Cloud Run / 大多数平台会按 severity 字段归类。
+ * 输出为单行 JSON（含 severity 字段），fly logs 与大多数日志平台可直接按字段过滤。
  */
 
 export type LogSeverity = 'INFO' | 'WARNING' | 'ERROR';

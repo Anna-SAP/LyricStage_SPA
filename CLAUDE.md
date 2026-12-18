@@ -32,8 +32,8 @@ Express 服务端 (server.ts，Node 22)
 | `src/api/` | 前端调用服务端的封装（`aiAccess.ts`：AI 访问凭证、`aiFetch`） |
 | `src/hooks/` · `src/audio/` · `src/types/` | React hooks、音频工具与示例歌曲、类型 |
 | `test/fixtures/` | 测试夹具（歌词样例） |
-| `Dockerfile` · `deploy/` | 生产镜像；GCP 一次性初始化脚本、部署后健康检查脚本 |
-| `.github/workflows/ci-cd.yml` | CI（job `build-test`）与部署到 Cloud Run（job `deploy`） |
+| `Dockerfile` · `fly.toml` · `deploy/` | 生产镜像；Fly.io 部署配置；容器入口（Volume 权限）、部署与自动回滚（`fly-deploy.sh`）、部署后健康检查、测试分享脚本 |
+| `.github/workflows/ci-cd.yml` | CI（job `build-test`）与部署到 Fly.io（job `deploy`） |
 | `docs/reference/aistudio/` | 迁移前 AI Studio 对话中的参考截图（不参与构建） |
 
 ### 服务端接口
@@ -70,7 +70,7 @@ Express 服务端 (server.ts，Node 22)
 
 ## 数据存储
 
-- 分享：`$DATA_DIR/shares/<id>/meta.json` + `audio.bin`。生产环境 `DATA_DIR` 指向持久化存储（Cloud Run 上为 GCS 存储桶挂载），重新部署不得清空。
+- 分享：`$DATA_DIR/shares/<id>/meta.json` + `audio.bin`。生产环境 `DATA_DIR=/app/.data`，挂载 Fly Volume `lyricstage_data`（目录结构与原版 `.data` 相同），重新部署、停机唤醒不得清空。
 - 临时音频：`$TEMP_DIR`（默认 `$DATA_DIR/temp`），6 小时清理；分片残留 1 小时清理。
 - 用量账本（熔断计数）：`$DATA_DIR/state/`。
 - 前端不使用 IndexedDB；访客自带的 Gemini Key / 邀请码只存在浏览器 sessionStorage（勾选“记住”时 localStorage）。
@@ -100,4 +100,12 @@ bun run start                   # 生产启动（NODE_ENV=production，服务 di
 - 双语：逐字对齐只针对原文；译文副行跟随同一时间轴；AI 翻译只补缺失、按行号对位、不覆盖已有译文、不重置已对齐时间轴。
 - 预览、分享、导出必须走同一渲染器，三处一致。
 - 每次改动后跑 `bun run typecheck && bun run test && bun run build`；CI 也跑同样的步骤。
-- 合并进 `main` 即自动部署 live demo（见 `.github/workflows/ci-cd.yml`），坏版本不会切流量。
+- 合并进 `main` 即自动部署 live demo（见 `.github/workflows/ci-cd.yml`）；部署后检查失败会自动回滚到上一个成功版本。
+
+## 部署约束（所有者指定，见 MIGRATION.md §10）
+
+- 平台 Fly.io：区域 `sin`，shared-cpu-1x + 1 GB，**只跑一个 Machine**（对齐任务状态在进程内存；部署始终 `--ha=false`）。Volume `lyricstage_data` 挂 `/app/.data`。
+- 每月总成本（机器 + Volume + 出站）≤ $10；预计超限时停下来向所有者汇报，**不得自行升配**（换机型、加内存、加机器、换区域都算）。
+- 空闲停机由应用判断（`server/lifecycle.ts`，`IDLE_SHUTDOWN_MINUTES`）：对齐 / 听写进行中不许停机；新增后台任务时必须用 `activity.beginWork()` 登记。
+- CD 必须保留：部署后检查（`/api/health`、首页、已有分享、额度保护、停机唤醒）+ 失败自动回滚。
+- 额度保护验收前不得公开部署使用所有者 Key 的版本：invite / hybrid 需仓库变量 `OWNER_KEY_APPROVED=true`。`FLY_API_TOKEN` 只在 GitHub Secrets，`GEMINI_API_KEY` 只在 Fly Secrets。

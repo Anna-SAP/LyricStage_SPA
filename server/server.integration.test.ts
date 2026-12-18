@@ -27,7 +27,10 @@ interface MockCall {
   thinking: string;
 }
 
-type MockBehavior = (call: MockCall, body: Record<string, unknown>) => { status: number; body: unknown };
+type MockBehavior = (
+  call: MockCall,
+  body: Record<string, unknown>,
+) => { status: number; body: unknown; delayMs?: number };
 
 function freePort(): Promise<number> {
   return new Promise((resolve, reject) => {
@@ -80,8 +83,10 @@ async function startMockGemini(behavior: { current: MockBehavior }) {
       };
       calls.push(call);
       const out = behavior.current(call, body);
-      res.writeHead(out.status, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify(out.body));
+      setTimeout(() => {
+        res.writeHead(out.status, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(out.body));
+      }, out.delayMs ?? 0);
     });
   });
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
@@ -134,9 +139,12 @@ async function startApp(env: Record<string, string>) {
     }
     await new Promise((r) => setTimeout(r, 100));
   }
+  const exited = new Promise<number | null>((resolve) => child.once('exit', (code) => resolve(code)));
   return {
     base,
     dataDir,
+    child,
+    exited,
     logs: () => output,
     async stop() {
       if (child.exitCode === null && child.signalCode === null) {
@@ -548,6 +556,78 @@ test('server integration with mock Gemini', async (t) => {
       assert.equal(legacy.status, 200);
       assert.equal(((await legacy.json()) as { audioUrl: string }).audioUrl, `/api/shares/${legacyId}/audio`);
     } finally {
+      await app.stop();
+    }
+  });
+
+  const isRunning = (child: ChildProcess) => child.exitCode === null && child.signalCode === null;
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  const visitor = { 'x-gemini-api-key': VISITOR_KEY };
+
+  await t.test('idle shutdown: exits 0 when idle; health checks do not keep the machine awake', async () => {
+    // 0.05 分钟 = 3 秒，检查间隔 750ms→1s
+    const app = await startApp({ IDLE_SHUTDOWN_MINUTES: '0.05' });
+    try {
+      const started = Date.now();
+      // 模拟平台健康检查：每 500ms 打一次 /api/health，不应阻止空闲退出
+      while (isRunning(app.child) && Date.now() - started < 10_000) {
+        await fetch(`${app.base}/api/health`).catch(() => undefined);
+        await sleep(500);
+      }
+      const code = await app.exited;
+      const elapsed = Date.now() - started;
+      assert.equal(code, 0, 'idle exit uses code 0 so restart policy on-failure leaves the Machine stopped');
+      assert.ok(elapsed >= 2_500 && elapsed < 9_000, `exited after ${elapsed}ms`);
+      assert.match(app.logs(), /"event":"idle_shutdown"/);
+    } finally {
+      await app.stop();
+    }
+  });
+
+  await t.test('idle shutdown never happens while an alignment job is running', async () => {
+    behavior.current = (call) => ({ ...okGenerate(alignmentJson(2)), delayMs: call.kind === 'generate' ? 6_000 : 0 });
+    const app = await startApp({ GEMINI_BASE_URL: mock.baseUrl, IDLE_SHUTDOWN_MINUTES: '0.05' });
+    try {
+      const audioId = await uploadAudio(app.base);
+      const start = await postJson(`${app.base}/api/align/start`, { serverAudioId: audioId, duration: 1, indexedLyrics }, visitor);
+      assert.equal(start.status, 202);
+      // 不轮询，只等：空闲阈值 3 秒早已过去，但模型调用要 6 秒，进程必须还活着
+      await sleep(5_000);
+      assert.ok(isRunning(app.child), 'process must stay up while the job runs');
+      await sleep(2_000);
+      const status = (await (await fetch(`${app.base}/api/align/status/${start.json.jobId}`)).json()) as Record<string, unknown>;
+      assert.equal(status.status, 'completed');
+      const code = await Promise.race([app.exited, sleep(8_000).then(() => 'timeout')]);
+      assert.equal(code, 0, 'after the job finishes and the result is fetched, the idle exit happens');
+    } finally {
+      behavior.current = () => okGenerate(alignmentJson(2));
+      await app.stop();
+    }
+  });
+
+  await t.test('SIGTERM (deploy / platform stop) waits for a running job and its result to be fetched', async () => {
+    behavior.current = (call) => ({ ...okGenerate(alignmentJson(2)), delayMs: call.kind === 'generate' ? 3_000 : 0 });
+    const app = await startApp({ GEMINI_BASE_URL: mock.baseUrl, SHUTDOWN_GRACE_SECONDS: '30' });
+    try {
+      const audioId = await uploadAudio(app.base);
+      const start = await postJson(`${app.base}/api/align/start`, { serverAudioId: audioId, duration: 1, indexedLyrics }, visitor);
+      assert.equal(start.status, 202);
+      app.child.kill('SIGTERM');
+      await sleep(800);
+      assert.ok(isRunning(app.child), 'still draining');
+      const refused = await postJson(`${app.base}/api/align/start`, { serverAudioId: audioId, duration: 1, indexedLyrics }, visitor);
+      assert.equal(refused.status, 503);
+      assert.equal(refused.json.code, 'SERVER_RESTARTING');
+      assert.match(String(refused.json.error), /服务正在更新/);
+      await sleep(3_000);
+      assert.ok(isRunning(app.child), 'waits until the finished result has been fetched');
+      const job = await waitForJob(app.base, String(start.json.jobId));
+      assert.equal(job.status, 'completed');
+      const code = await Promise.race([app.exited, sleep(10_000).then(() => 'timeout')]);
+      assert.equal(code, 0);
+      assert.match(app.logs(), /"event":"server_drained".*"completed":true/);
+    } finally {
+      behavior.current = () => okGenerate(alignmentJson(2));
       await app.stop();
     }
   });

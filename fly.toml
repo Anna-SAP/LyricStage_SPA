@@ -1,0 +1,66 @@
+# Fly.io 部署配置：新加坡（sin）单 Machine（shared-cpu-1x / 1GB）+ 一个 Volume 挂载到 /app/.data。
+#
+# - 只跑一个 Machine：对齐异步任务的状态在进程内存里，多实例会让 /api/align/status 轮询落到没有该任务的实例。
+#   Volume 只有一个，Fly 也无法再起第二个挂同一 Volume 的 Machine；部署时始终带 --ha=false。
+# - 空闲自动停机由应用自己做（IDLE_SHUTDOWN_MINUTES，见 server/lifecycle.ts）：没有进行中的请求和
+#   对齐 / 听写任务、且连续空闲满 15 分钟才以退出码 0 结束进程，Machine 随之停止；下一次请求由 Fly 代理唤醒。
+#   因此平台侧 auto_stop_machines 保持 "off"，避免代理在对齐任务进行中（轮询间隙“无流量”）把机器停掉。
+# - 部署与回滚由 .github/workflows/ci-cd.yml → deploy/fly-deploy.sh 完成；应用名由仓库变量 FLY_APP 覆盖。
+# - 密钥不写在这里：GEMINI_API_KEY / ACCESS_CODES 只放 Fly Secrets（fly secrets set）。
+
+app = "lyricstage-spa"
+primary_region = "sin"
+kill_signal = "SIGTERM"
+# 收到停机信号后最多等 300 秒（Fly 上限），让进行中的对齐任务跑完、结果被取走（SHUTDOWN_GRACE_SECONDS）
+kill_timeout = 300
+
+[build]
+  dockerfile = "Dockerfile"
+
+[deploy]
+  strategy = "rolling"
+
+[env]
+  NODE_ENV = "production"
+  PORT = "8080"
+  DATA_DIR = "/app/.data"
+  # 默认访客自带 Key；改为 invite / hybrid 需要通过额度保护验收后在仓库变量里放行（见 README）
+  ACCESS_MODE = "byok"
+  # Fly 代理在 X-Forwarded-For 末尾追加真实客户端 IP，限流按它计数
+  TRUST_PROXY = "1"
+  IDLE_SHUTDOWN_MINUTES = "15"
+  SHUTDOWN_GRACE_SECONDS = "280"
+
+[mounts]
+  source = "lyricstage_data"
+  destination = "/app/.data"
+  # 每日快照默认开启、保留 5 天（10GB 以内免费）
+  snapshot_retention = 5
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 0
+
+  [http_service.concurrency]
+    type = "requests"
+    soft_limit = 40
+    hard_limit = 80
+
+  [[http_service.checks]]
+    grace_period = "20s"
+    interval = "30s"
+    timeout = "5s"
+    method = "GET"
+    path = "/api/health"
+
+# 进程以 0 退出（空闲停机）时不重启，Machine 保持停止直到下一次请求；崩溃（非 0）才自动重启
+[[restart]]
+  policy = "on-failure"
+  retries = 10
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "1gb"

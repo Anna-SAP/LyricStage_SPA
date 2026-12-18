@@ -21,7 +21,7 @@ test('loadConfig defaults to the safest access mode (byok) and the original Gemi
   assert.equal(cfg.limits.maxAudioBytes, 30 * 1024 * 1024);
   assert.equal(cfg.limits.maxAudioSeconds, 600);
   assert.equal(cfg.limits.shareMaxBytes, 24 * 1024 * 1024);
-  assert.ok(cfg.limits.jsonBodyLimitBytes < 32 * 1024 * 1024, 'must stay below Cloud Run 32 MiB request cap');
+  assert.ok(cfg.limits.jsonBodyLimitBytes < 32 * 1024 * 1024, 'default request body limit stays below 32 MiB');
   assert.equal(cfg.trustProxy, false);
 });
 

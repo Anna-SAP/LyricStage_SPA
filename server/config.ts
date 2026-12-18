@@ -69,7 +69,15 @@ export interface ServerConfig {
   accessCodes: AccessCodeEntry[];
   limits: LimitConfig;
   timeouts: TimeoutConfig;
+  lifecycle: LifecycleConfig;
   warnings: string[];
+}
+
+export interface LifecycleConfig {
+  /** 连续空闲多少分钟后进程自行退出（Fly.io 上 Machine 随之停止）；0 = 不自动退出 */
+  idleShutdownMinutes: number;
+  /** 收到停机信号后，最多等待进行中的对齐任务多少秒；0 = 立即停 */
+  shutdownGraceSeconds: number;
 }
 
 export const DEFAULT_MODELS: Readonly<ModelConfig> = Object.freeze({
@@ -211,6 +219,10 @@ export function loadConfig(env: Env = process.env, cwd: string = process.cwd()):
       sharesPerIpPerHour: readNumber(env, 'SHARE_RATE_LIMIT_PER_IP_PER_HOUR', 30, warnings, { min: 1 }),
       shareMaxBytes: Math.round(shareMaxMb * 1024 * 1024),
       jsonBodyLimitBytes: Math.round(jsonBodyLimitMb * 1024 * 1024),
+    },
+    lifecycle: {
+      idleShutdownMinutes: readNumber(env, 'IDLE_SHUTDOWN_MINUTES', 0, warnings, { min: 0, max: 24 * 60 }),
+      shutdownGraceSeconds: readNumber(env, 'SHUTDOWN_GRACE_SECONDS', 0, warnings, { min: 0, max: 3600 }),
     },
     timeouts: {
       sunoPageMs: 15_000,
