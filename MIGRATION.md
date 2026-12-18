@@ -312,7 +312,7 @@
 
 | 项 | 原因 | 怎样补测 |
 | --- | --- | --- |
-| `build-test` 红灯时 PR 被挡住 | 规则已开启并经 API 核实（§10.9），但没有专门提交一个红灯 PR 去看合并按钮 | 下次有 PR 的 `build-test` 失败时看合并按钮是否变灰 |
+| `build-test` 红灯时 PR 被挡住 | 规则已开启并经 API 核实（§10.9）；PR #3 在 `build-test` 排队时 GitHub 报告 `mergeable_state: blocked`，说明必需检查对 PR 生效。但没有专门提交一个红灯 PR 去看合并按钮 | 下次有 PR 的 `build-test` 失败时看合并按钮是否变灰 |
 | 每月实际费用 | 需要运行一段时间 | Fly Dashboard → Billing |
 | invite / hybrid 模式在真实 Fly 上的部署 | 所有者尚未决定开放邀请码（仓库没有 `ACCESS_MODE` / `OWNER_KEY_APPROVED`），线上是 byok；该路径只在模拟器上验证过（§10.6） | 按 README 清单第 9 步 |
 
