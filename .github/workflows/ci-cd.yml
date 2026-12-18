@@ -39,13 +39,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: ${{ env.BUN_VERSION }}
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: ${{ env.NODE_VERSION }}
 
@@ -140,15 +140,15 @@ jobs:
           esac
           echo "配置齐全：project=$PROJECT_ID region=$REGION service=$SERVICE accessMode=$ACCESS_MODE"
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: 登录 Google Cloud（Workload Identity Federation，无密钥文件）
-        uses: google-github-actions/auth@v2
+        uses: google-github-actions/auth@v3
         with:
           workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
           service_account: ${{ vars.GCP_DEPLOY_SA }}
 
-      - uses: google-github-actions/setup-gcloud@v2
+      - uses: google-github-actions/setup-gcloud@v3
 
       - name: 构建并推送镜像
         id: image
