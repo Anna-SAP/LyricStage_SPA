@@ -19,7 +19,7 @@ body=$(jq -nc --arg audio "$WAV_B64" --arg label "$LABEL" '{
     lineIndex: 0, rawText: "deploy check", originalText: "deploy check", lineBreak: "\n",
     isBlank: false, isDirective: false, start: 0, end: 1, energyLevel: 0.5,
     tokens: [
-      {tokenIndex: 0, raw: "deploy", leadingText: "", sungText: "deploy", trailingText: " ", isSpeakable: true, start: 0, end: 0.5},
+      {tokenIndex: 0, raw: "deploy ", leadingText: "", sungText: "deploy", trailingText: " ", isSpeakable: true, start: 0, end: 0.5},
       {tokenIndex: 1, raw: "check", leadingText: "", sungText: "check", trailingText: "", isSpeakable: true, start: 0.5, end: 1}
     ]
   }],
