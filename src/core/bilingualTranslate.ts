@@ -439,6 +439,24 @@ export async function runBatchedLyricTranslation(params: {
   };
 }
 
+type TranslateBatchFetchImpl = (input: string, init: RequestInit) => Promise<Response>;
+
+/**
+ * 生成调用 /api/translate-lyrics 的批量请求函数。fetchImpl 可注入（前端用它附带「AI 访问」凭证），
+ * 本模块保持前后端共用、不依赖浏览器全局状态。
+ */
+export function createFetchTranslateBatch(fetchImpl: TranslateBatchFetchImpl) {
+  return (
+    payload: {
+      targetLanguage: TranslationTargetLanguage;
+      fullLyricsContext: string;
+      lines: TranslatableLineTarget[];
+      knownTranslations: KnownTranslationPair[];
+    },
+    signal?: AbortSignal,
+  ) => fetchTranslateBatchWith(fetchImpl, payload, signal);
+}
+
 async function defaultFetchTranslateBatch(
   payload: {
     targetLanguage: TranslationTargetLanguage;
@@ -448,7 +466,20 @@ async function defaultFetchTranslateBatch(
   },
   signal?: AbortSignal,
 ) {
-  const res = await fetch('/api/translate-lyrics', {
+  return fetchTranslateBatchWith((input, init) => fetch(input, init), payload, signal);
+}
+
+async function fetchTranslateBatchWith(
+  fetchImpl: TranslateBatchFetchImpl,
+  payload: {
+    targetLanguage: TranslationTargetLanguage;
+    fullLyricsContext: string;
+    lines: TranslatableLineTarget[];
+    knownTranslations: KnownTranslationPair[];
+  },
+  signal?: AbortSignal,
+) {
+  const res = await fetchImpl('/api/translate-lyrics', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     signal,

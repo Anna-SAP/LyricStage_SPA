@@ -1,0 +1,515 @@
+/**
+ * 集成测试：启动真实的 server.ts 子进程 + 本地 mock Gemini（GEMINI_BASE_URL），
+ * 不需要真实 API Key，也不访问外网。验证：
+ *  - 未授权 / 超限请求不会触达 Gemini（mock 收不到请求）
+ *  - 原版模型兜底顺序与 thinking 档位
+ *  - BYOK Key 只随请求转发，不进日志
+ *  - 熔断、上限与分享体积超限返回清楚的中文 JSON 错误
+ */
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn, type ChildProcess } from 'node:child_process';
+import fs from 'node:fs';
+import http from 'node:http';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+
+const ROOT = path.resolve(import.meta.dirname, '..');
+const OWNER_KEY = 'AIzaSyOWNERkeyForIntegrationTests000000-FAKE';
+const VISITOR_KEY = 'AIzaSyVISITORkeyForIntegrationTests1111-FAKE';
+const LYRIC_LINE = 'A blue rim, chipped where you used to drink';
+
+interface MockCall {
+  kind: 'generate' | 'interaction';
+  model: string;
+  apiKey: string;
+  thinking: string;
+}
+
+type MockBehavior = (call: MockCall, body: Record<string, unknown>) => { status: number; body: unknown };
+
+function freePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.listen(0, '127.0.0.1', () => {
+      const port = (srv.address() as net.AddressInfo).port;
+      srv.close(() => resolve(port));
+    });
+    srv.on('error', reject);
+  });
+}
+
+function alignmentJson(lineCount: number) {
+  return JSON.stringify({
+    analysis: {
+      directionId: 'nocturne_editorial',
+      moodLabelZh: '午夜倾诉',
+      visualRationaleZh: '测试',
+      bpmEstimate: 90,
+      genreFeelZh: '独立流行',
+      songTitleGuess: 'Test Song',
+    },
+    lines: Array.from({ length: lineCount }, (_, i) => ({
+      lineIndex: i,
+      start: i * 2,
+      end: i * 2 + 1.5,
+      energyLevel: 0.5,
+      tokenStarts: [i * 2, i * 2 + 0.5],
+    })),
+  });
+}
+
+async function startMockGemini(behavior: { current: MockBehavior }) {
+  const calls: MockCall[] = [];
+  const server = http.createServer((req, res) => {
+    let raw = '';
+    req.on('data', (c) => (raw += c));
+    req.on('end', () => {
+      const body = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+      const url = req.url || '';
+      const genMatch = url.match(/models\/([^:/?]+):generateContent/);
+      const isInteraction = /\/interactions(\?|$)/.test(url);
+      const gc = (body.generationConfig as { thinkingConfig?: { thinkingLevel?: string } }) || {};
+      const ic = (body.generation_config as { thinking_level?: string }) || {};
+      const call: MockCall = {
+        kind: isInteraction ? 'interaction' : 'generate',
+        model: genMatch ? genMatch[1] : String(body.model || ''),
+        apiKey: String(req.headers['x-goog-api-key'] || ''),
+        thinking: String(gc.thinkingConfig?.thinkingLevel || ic.thinking_level || '').toUpperCase(),
+      };
+      calls.push(call);
+      const out = behavior.current(call, body);
+      res.writeHead(out.status, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(out.body));
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
+  const port = (server.address() as net.AddressInfo).port;
+  return { server, calls, baseUrl: `http://127.0.0.1:${port}` };
+}
+
+function okGenerate(text: string, tokens = 100) {
+  return {
+    status: 200,
+    body: {
+      candidates: [{ content: { role: 'model', parts: [{ text }] }, finishReason: 'STOP' }],
+      usageMetadata: { totalTokenCount: tokens },
+    },
+  };
+}
+
+function unavailable() {
+  return { status: 503, body: { error: { code: 503, message: 'The model is overloaded.', status: 'UNAVAILABLE' } } };
+}
+
+async function startApp(env: Record<string, string>) {
+  const port = await freePort();
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lyricstage-it-'));
+  const staticDir = path.join(dataDir, 'static');
+  fs.mkdirSync(staticDir, { recursive: true });
+  fs.writeFileSync(path.join(staticDir, 'index.html'), '<!doctype html><title>t</title>');
+  const child: ChildProcess = spawn(process.execPath, ['--import', 'tsx', 'server.ts'], {
+    cwd: ROOT,
+    env: {
+      PATH: process.env.PATH || '',
+      NODE_ENV: 'production',
+      PORT: String(port),
+      DATA_DIR: dataDir,
+      STATIC_DIR: staticDir,
+      ...env,
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let output = '';
+  child.stdout?.on('data', (d) => (output += d));
+  child.stderr?.on('data', (d) => (output += d));
+  const base = `http://127.0.0.1:${port}`;
+  for (let i = 0; i < 100; i += 1) {
+    try {
+      const r = await fetch(`${base}/api/health`);
+      if (r.ok) break;
+    } catch {
+      // not ready yet
+    }
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  return {
+    base,
+    dataDir,
+    logs: () => output,
+    async stop() {
+      child.kill('SIGTERM');
+      await new Promise((r) => child.once('exit', r));
+      fs.rmSync(dataDir, { recursive: true, force: true });
+    },
+  };
+}
+
+/** 1 秒静音 WAV，足够走通上传与对齐流程（< 600KB 不触发 ffmpeg 降采样） */
+function silentWav(seconds = 1, sampleRate = 8000): Buffer {
+  const samples = seconds * sampleRate;
+  const buf = Buffer.alloc(44 + samples * 2);
+  buf.write('RIFF', 0);
+  buf.writeUInt32LE(36 + samples * 2, 4);
+  buf.write('WAVE', 8);
+  buf.write('fmt ', 12);
+  buf.writeUInt32LE(16, 16);
+  buf.writeUInt16LE(1, 20);
+  buf.writeUInt16LE(1, 22);
+  buf.writeUInt32LE(sampleRate, 24);
+  buf.writeUInt32LE(sampleRate * 2, 28);
+  buf.writeUInt16LE(2, 32);
+  buf.writeUInt16LE(16, 34);
+  buf.write('data', 36);
+  buf.writeUInt32LE(samples * 2, 40);
+  return buf;
+}
+
+async function postJson(url: string, body: unknown, headers: Record<string, string> = {}) {
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...headers },
+    body: JSON.stringify(body),
+  });
+  const text = await res.text();
+  let json: Record<string, unknown> = {};
+  try {
+    json = JSON.parse(text);
+  } catch {
+    json = { nonJson: text.slice(0, 80) };
+  }
+  return { status: res.status, json, headers: res.headers };
+}
+
+async function uploadAudio(base: string): Promise<string> {
+  const wav = silentWav();
+  const r = await postJson(`${base}/api/upload-audio/chunk`, {
+    uploadId: 'it_upload_1',
+    chunkIndex: 0,
+    totalChunks: 1,
+    chunkBase64: wav.toString('base64'),
+    mimeType: 'audio/wav',
+    fileName: 'silence.wav',
+  });
+  assert.equal(r.status, 200);
+  return String(r.json.serverAudioId);
+}
+
+const indexedLyrics = [
+  { lineIndex: 0, text: LYRIC_LINE, tokens: [{ tokenIndex: 0, token: 'A' }, { tokenIndex: 1, token: 'blue' }] },
+  { lineIndex: 1, text: 'Second line here', tokens: [{ tokenIndex: 0, token: 'Second' }, { tokenIndex: 1, token: 'line' }] },
+];
+
+async function waitForJob(base: string, jobId: string, headers: Record<string, string> = {}) {
+  for (let i = 0; i < 200; i += 1) {
+    const r = await fetch(`${base}/api/align/status/${jobId}`, { headers });
+    const json = (await r.json()) as Record<string, unknown>;
+    if (json.status !== 'pending') return json;
+    await new Promise((res) => setTimeout(res, 100));
+  }
+  throw new Error('job timeout');
+}
+
+test('server integration with mock Gemini', async (t) => {
+  const behavior: { current: MockBehavior } = { current: () => okGenerate(alignmentJson(2)) };
+  const mock = await startMockGemini(behavior);
+  t.after(() => mock.server.close());
+
+  await t.test('byok (default): no credentials -> 401 and Gemini is never called', async () => {
+    const app = await startApp({ GEMINI_BASE_URL: mock.baseUrl, GEMINI_API_KEY: OWNER_KEY, ACCESS_CODES: 'a:alice-code' });
+    try {
+      const audioId = await uploadAudio(app.base);
+      const before = mock.calls.length;
+      const r1 = await postJson(`${app.base}/api/align/start`, { serverAudioId: audioId, duration: 1, indexedLyrics });
+      assert.equal(r1.status, 401);
+      assert.equal(r1.json.code, 'AI_ACCESS_REQUIRED');
+      const r2 = await postJson(
+        `${app.base}/api/translate-lyrics`,
+        { lines: [{ lineIndex: 0, originalText: LYRIC_LINE }] },
+        { 'x-access-code': 'alice-code' },
+      );
+      assert.equal(r2.status, 401, 'invite code is ignored in byok mode');
+      assert.equal(mock.calls.length, before, 'owner key must not be used');
+    } finally {
+      await app.stop();
+    }
+  });
+
+  await t.test('owner key via invite: original fallback order and thinking levels; logs are clean', async () => {
+    const app = await startApp({
+      GEMINI_BASE_URL: mock.baseUrl,
+      GEMINI_API_KEY: OWNER_KEY,
+      ACCESS_MODE: 'invite',
+      ACCESS_CODES: 'alice:alice-code',
+    });
+    try {
+      const audioId = await uploadAudio(app.base);
+      mock.calls.length = 0;
+      behavior.current = (call) =>
+        call.model === 'gemini-4-hydrogen' ? unavailable() : okGenerate(alignmentJson(2));
+      const start = await postJson(
+        `${app.base}/api/align/start`,
+        { serverAudioId: audioId, duration: 1, indexedLyrics, fileName: 'secret-song.wav' },
+        { 'x-access-code': 'alice-code' },
+      );
+      assert.equal(start.status, 202);
+      const job = await waitForJob(app.base, String(start.json.jobId));
+      assert.equal(job.status, 'completed');
+      const result = job.result as { lines: unknown[]; analysis: { directionId: string } };
+      assert.equal(result.lines.length, 2);
+      assert.equal(result.analysis.directionId, 'nocturne_editorial');
+      assert.deepEqual(
+        mock.calls.map((c) => `${c.model}/${c.thinking}`),
+        ['gemini-4-hydrogen/LOW', 'gemini-3.5-flash-lite/MINIMAL'],
+      );
+      assert.ok(mock.calls.every((c) => c.apiKey === OWNER_KEY));
+
+      const logs = app.logs();
+      assert.ok(!logs.includes(OWNER_KEY), 'owner key must not be logged');
+      assert.ok(!logs.includes('alice-code'), 'invite code must not be logged');
+      assert.ok(!logs.includes(LYRIC_LINE), 'lyrics must not be logged');
+      assert.match(logs, /"event":"ai_feature".*"feature":"align".*"outcome":"fallback_success"/);
+    } finally {
+      await app.stop();
+    }
+  });
+
+  await t.test('byok: visitor key is forwarded to Gemini, never logged, never written to disk', async () => {
+    const app = await startApp({ GEMINI_BASE_URL: mock.baseUrl, GEMINI_API_KEY: OWNER_KEY });
+    try {
+      mock.calls.length = 0;
+      behavior.current = (call) => {
+        if (call.kind !== 'interaction') return okGenerate('{}');
+        return {
+          status: 200,
+          body: {
+            id: 'it',
+            status: 'completed',
+            steps: [
+              {
+                type: 'model_output',
+                content: [
+                  {
+                    type: 'text',
+                    text: JSON.stringify({
+                      detectedSourceLanguage: 'English',
+                      translations: [
+                        { lineIndex: 7, translation: '蓝色的杯沿，你常喝的地方磕缺了一角' },
+                        { lineIndex: 3, translation: '第二行' },
+                      ],
+                    }),
+                  },
+                ],
+              },
+            ],
+            usage: { total_tokens: 55 },
+          },
+        };
+      };
+      const r = await postJson(
+        `${app.base}/api/translate-lyrics`,
+        {
+          targetLanguage: 'zh-Hans',
+          lines: [
+            { lineIndex: 3, originalText: 'Second line' },
+            { lineIndex: 7, originalText: LYRIC_LINE },
+          ],
+        },
+        { 'x-gemini-api-key': VISITOR_KEY },
+      );
+      assert.equal(r.status, 200, JSON.stringify(r.json));
+      assert.deepEqual(r.json.translations, [
+        { lineIndex: 3, translation: '第二行' },
+        { lineIndex: 7, translation: '蓝色的杯沿，你常喝的地方磕缺了一角' },
+      ]);
+      assert.deepEqual(
+        mock.calls.map((c) => `${c.kind}/${c.model}/${c.thinking}/${c.apiKey === VISITOR_KEY ? 'visitor' : 'other'}`),
+        ['interaction/gemini-4-hydrogen/LOW/visitor'],
+      );
+      assert.ok(!app.logs().includes(VISITOR_KEY));
+      const files = fs.readdirSync(app.dataDir, { recursive: true }) as string[];
+      for (const f of files) {
+        const full = path.join(app.dataDir, f);
+        if (fs.statSync(full).isFile()) {
+          assert.ok(!fs.readFileSync(full, 'utf-8').includes(VISITOR_KEY), `key leaked into ${f}`);
+        }
+      }
+
+      // 访客 Key 无效时提示检查「AI 访问」，并返回可识别的错误码
+      behavior.current = () => ({
+        status: 400,
+        body: { error: { code: 400, message: 'API key not valid. Please pass a valid API key.', status: 'INVALID_ARGUMENT', details: [{ reason: 'API_KEY_INVALID' }] } },
+      });
+      const bad = await postJson(
+        `${app.base}/api/translate-lyrics`,
+        { lines: [{ lineIndex: 0, originalText: 'x y' }] },
+        { 'x-gemini-api-key': VISITOR_KEY },
+      );
+      assert.equal(bad.status, 403);
+      assert.equal(bad.json.code, 'BYOK_KEY_INVALID');
+      assert.ok(!JSON.stringify(bad.json).includes(VISITOR_KEY));
+    } finally {
+      await app.stop();
+    }
+  });
+
+  await t.test('daily budget breaker and kill switch give clear Chinese errors and stop Gemini calls', async () => {
+    const app = await startApp({
+      GEMINI_BASE_URL: mock.baseUrl,
+      GEMINI_API_KEY: OWNER_KEY,
+      ACCESS_MODE: 'invite',
+      ACCESS_CODES: 'alice:alice-code',
+      AI_DAILY_BUDGET_CALLS: '1',
+    });
+    try {
+      behavior.current = () => ({
+        status: 200,
+        body: {
+          id: 'x',
+          status: 'completed',
+          steps: [{ type: 'model_output', content: [{ type: 'text', text: JSON.stringify({ detectedSourceLanguage: 'English', translations: [{ lineIndex: 0, translation: '一' }] }) }] }],
+        },
+      });
+      const first = await postJson(
+        `${app.base}/api/translate-lyrics`,
+        { lines: [{ lineIndex: 0, originalText: 'one' }] },
+        { 'x-access-code': 'alice-code' },
+      );
+      assert.equal(first.status, 200);
+      const before = mock.calls.length;
+      const second = await postJson(
+        `${app.base}/api/translate-lyrics`,
+        { lines: [{ lineIndex: 0, originalText: 'one' }] },
+        { 'x-access-code': 'alice-code' },
+      );
+      assert.equal(second.status, 503);
+      assert.equal(second.json.code, 'AI_BUDGET_EXHAUSTED');
+      assert.match(String(second.json.error), /额度已用尽/);
+      assert.equal(mock.calls.length, before);
+    } finally {
+      await app.stop();
+    }
+
+    const off = await startApp({ GEMINI_BASE_URL: mock.baseUrl, AI_DISABLED: 'true' });
+    try {
+      const audioId = await uploadAudio(off.base);
+      const r = await postJson(
+        `${off.base}/api/align/start`,
+        { serverAudioId: audioId, duration: 1, indexedLyrics },
+        { 'x-gemini-api-key': VISITOR_KEY },
+      );
+      assert.equal(r.status, 503);
+      assert.equal(r.json.code, 'AI_DISABLED');
+      const cfg = (await (await fetch(`${off.base}/api/config`)).json()) as { aiDisabled: boolean };
+      assert.equal(cfg.aiDisabled, true);
+    } finally {
+      await off.stop();
+    }
+  });
+
+  await t.test('limits: audio size/duration, share size and body size return JSON 413', async () => {
+    const app = await startApp({
+      GEMINI_BASE_URL: mock.baseUrl,
+      MAX_AUDIO_MB: '1',
+      MAX_AUDIO_MINUTES: '1',
+      SHARE_MAX_MB: '1',
+      JSON_BODY_LIMIT_MB: '2',
+    });
+    try {
+      const big = await postJson(`${app.base}/api/upload-audio/chunk`, {
+        uploadId: 'it_big_1',
+        chunkIndex: 0,
+        totalChunks: 10,
+        chunkBase64: 'AAAA',
+      });
+      assert.equal(big.status, 413);
+      assert.equal(big.json.code, 'AUDIO_TOO_LARGE');
+
+      const audioId = await uploadAudio(app.base);
+      const long = await postJson(
+        `${app.base}/api/align/start`,
+        { serverAudioId: audioId, duration: 3600, indexedLyrics },
+        { 'x-gemini-api-key': VISITOR_KEY },
+      );
+      // ffprobe 可用时按实测时长（1 秒）放行；不可用时按客户端上报的 3600 秒拒绝
+      if (long.status === 413) {
+        assert.equal(long.json.code, 'AUDIO_TOO_LONG');
+      } else {
+        assert.equal(long.status, 202);
+      }
+
+      const image = `data:image/jpeg;base64,${'A'.repeat(600 * 1024)}`;
+      const share = await postJson(`${app.base}/api/shares`, {
+        title: 't',
+        rawLyrics: 'x',
+        lines: [],
+        serverAudioId: audioId,
+        customBackground: {
+          type: 'image',
+          imageDataUrl: image,
+          images: [
+            { id: '1', dataUrl: image },
+            { id: '2', dataUrl: `${image}B` },
+          ],
+          scrimOpacity: 0.5,
+          blurPx: 0,
+        },
+      });
+      assert.equal(share.status, 413);
+      assert.equal(share.json.code, 'SHARE_TOO_LARGE');
+      assert.match(String(share.json.error), /2 张背景图/);
+
+      const huge = await postJson(`${app.base}/api/shares`, { rawLyrics: 'A'.repeat(3 * 1024 * 1024), lines: [] });
+      assert.equal(huge.status, 413);
+      assert.equal(huge.json.code, 'SHARE_TOO_LARGE');
+    } finally {
+      await app.stop();
+    }
+  });
+
+  await t.test('shares round-trip with translations, display mode and background; legacy meta stays readable', async () => {
+    const app = await startApp({ GEMINI_BASE_URL: mock.baseUrl });
+    try {
+      const audioId = await uploadAudio(app.base);
+      const lines = [
+        { lineIndex: 0, rawText: LYRIC_LINE, translation: '蓝色的杯沿', isBlank: false, isDirective: false, tokens: [] },
+      ];
+      const created = await postJson(`${app.base}/api/shares`, {
+        title: 'Keep One Chair Beside the Door',
+        rawLyrics: `${LYRIC_LINE} / 蓝色的杯沿`,
+        lines,
+        bilingualDisplayMode: 'translation',
+        customBackground: { type: 'solid', color: '#123456' },
+        serverAudioId: audioId,
+        lyricPosition: 'top_right',
+      });
+      assert.equal(created.status, 200);
+      assert.match(String(created.json.sharePath), /^\/\?share=[A-Za-z0-9_-]{6,32}$/);
+      const id = String(created.json.id);
+      const meta = (await (await fetch(`${app.base}/api/shares/${id}`)).json()) as Record<string, unknown>;
+      assert.equal(meta.bilingualDisplayMode, 'translation');
+      assert.deepEqual(meta.customBackground, { type: 'solid', color: '#123456' });
+      assert.equal(meta.lyricPosition, 'top_right');
+      assert.equal((meta.lines as Array<{ translation: string }>)[0].translation, '蓝色的杯沿');
+      const audio = await fetch(`${app.base}/api/shares/${id}/audio`, { headers: { Range: 'bytes=0-3' } });
+      assert.equal(audio.status, 206);
+      assert.equal(Buffer.from(await audio.arrayBuffer()).toString('ascii'), 'RIFF');
+
+      // baseline（AI Studio 时期）写入的旧分享：无译文/显示模式/背景字段
+      const legacyId = 'LegacyAb12';
+      const legacyDir = path.join(app.dataDir, 'shares', legacyId);
+      fs.mkdirSync(legacyDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(legacyDir, 'meta.json'),
+        JSON.stringify({ id: legacyId, title: '旧作品', rawLyrics: '一年', duration: 1, lines: [], timingOffset: 0, createdAt: '2026-12-18T00:00:00Z' }),
+      );
+      fs.writeFileSync(path.join(legacyDir, 'audio.bin'), silentWav());
+      const legacy = await fetch(`${app.base}/api/shares/${legacyId}`);
+      assert.equal(legacy.status, 200);
+      assert.equal(((await legacy.json()) as { audioUrl: string }).audioUrl, `/api/shares/${legacyId}/audio`);
+    } finally {
+      await app.stop();
+    }
+  });
+});

@@ -1,8 +1,0 @@
-{
-  "name": "🦋 LyricStage",
-  "description": "上传歌词 txt 与音频 mp3，快速生成逐字精确同步、富有创意与情绪契合的动态歌词视频，支持在线播放、链接分享与视频文件导出。",
-  "requestFramePermissions": [],
-  "majorCapabilities": [
-    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
-  ]
-}
