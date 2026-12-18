@@ -139,8 +139,11 @@ async function startApp(env: Record<string, string>) {
     dataDir,
     logs: () => output,
     async stop() {
-      child.kill('SIGTERM');
-      await new Promise((r) => child.once('exit', r));
+      if (child.exitCode === null && child.signalCode === null) {
+        const exited = new Promise((r) => child.once('exit', r));
+        child.kill('SIGTERM');
+        await exited;
+      }
       fs.rmSync(dataDir, { recursive: true, force: true });
     },
   };
@@ -465,6 +468,42 @@ test('server integration with mock Gemini', async (t) => {
       assert.equal(huge.json.code, 'SHARE_TOO_LARGE');
     } finally {
       await app.stop();
+    }
+  });
+
+  await t.test('deep health check reports data and temp dir writability (used by the deploy pipeline)', async () => {
+    const good = await startApp({ APP_COMMIT: 'abc1234' });
+    try {
+      const r = await fetch(`${good.base}/api/health?deep=1`);
+      assert.equal(r.status, 200);
+      const json = (await r.json()) as Record<string, unknown>;
+      assert.equal(json.commit, 'abc1234');
+      assert.equal(json.storage, 'writable');
+      assert.equal(json.dataDir, 'writable');
+      assert.equal(json.tempDir, 'writable');
+    } finally {
+      await good.stop();
+    }
+
+    // 启动后临时目录变得不可写（这里把它换成普通文件）：浅检查仍 200，深度检查必须 503
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'lyricstage-temp-'));
+    const tempDir = path.join(tempRoot, 'temp');
+    const bad = await startApp({ TEMP_DIR: tempDir });
+    try {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+      fs.writeFileSync(tempDir, 'not a directory');
+      const shallow = await fetch(`${bad.base}/api/health`);
+      assert.equal(shallow.status, 200);
+      const r = await fetch(`${bad.base}/api/health?deep=1`);
+      assert.equal(r.status, 503);
+      const json = (await r.json()) as Record<string, unknown>;
+      assert.equal(json.ok, false);
+      assert.equal(json.storage, 'unavailable');
+      assert.equal(json.dataDir, 'writable');
+      assert.equal(json.tempDir, 'unavailable');
+    } finally {
+      await bad.stop();
+      fs.rmSync(tempRoot, { recursive: true, force: true });
     }
   });
 

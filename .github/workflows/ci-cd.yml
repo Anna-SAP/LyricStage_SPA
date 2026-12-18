@@ -1,0 +1,304 @@
+# 词韵 LyricStage：CI 与自动部署。
+#
+# CI：每个 PR、每次 push 到 main 都跑——锁定安装、类型检查、全部测试、前端与服务端构建、
+#     生产模式冒烟测试、Docker 镜像构建与冒烟测试。任一步失败流水线变红；
+#     在仓库 Settings → Branches 把 “build-test” 设为必需检查后，红灯即阻止合并。
+#     CI 不需要任何真实 API Key：AI 相关测试走本地模拟的 Gemini 服务。
+#
+# CD：合并进 main（或手动触发）且 CI 通过后，部署全栈应用到 Google Cloud Run：
+#     先以“零流量 + 标签”发布新版本 → 对标签地址做健康检查（/api/health 的 commit 必须等于本次提交、
+#     存储可写、首页能打开）→ 通过才把 100% 流量切到新版本 → 再检查固定地址。
+#     任何一步失败流水线变红，线上继续由旧版本服务。
+#
+# 一次性前提（GCP 项目、Workload Identity、仓库 Variables）见 README「部署」与 deploy/gcp-bootstrap.sh。
+# 本文件不含任何密钥：GitHub → GCP 用 Workload Identity Federation（无 JSON 密钥），
+# 所有者的 GEMINI_API_KEY / ACCESS_CODES 只在 Secret Manager 中，由 Cloud Run 运行时注入。
+name: CI/CD
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# 同一个 PR 的新提交会取消旧的 CI；main 上的运行不取消
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  BUN_VERSION: 1.4.4
+  NODE_VERSION: 22
+
+jobs:
+  build-test:
+    name: build-test
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: 安装依赖（bun install --frozen-lockfile）
+        run: bun install --frozen-lockfile
+
+      - name: 类型检查
+        run: bun run typecheck
+
+      - name: 全部测试
+        run: bun run test
+
+      - name: 构建前端与服务端
+        run: bun run build
+
+      - name: 生产模式冒烟测试（bun run start）
+        run: |
+          set -euo pipefail
+          PORT=3100 DATA_DIR="$RUNNER_TEMP/data" APP_COMMIT="$GITHUB_SHA" \
+            bun run start > "$RUNNER_TEMP/server.log" 2>&1 &
+          export HEALTH_CHECK_ATTEMPTS=30 HEALTH_CHECK_DELAY=1
+          bash deploy/health-check.sh http://127.0.0.1:3100 "$GITHUB_SHA"
+          config=$(curl -fsS http://127.0.0.1:3100/api/config)
+          grep -q '"accessMode":"byok"' <<< "$config"
+          echo "生产模式启动正常（默认 ACCESS_MODE=byok）"
+
+      - name: 服务日志
+        if: always()
+        run: cat "$RUNNER_TEMP/server.log" 2>/dev/null || true
+
+      - name: Docker 镜像构建与冒烟测试
+        run: |
+          set -euo pipefail
+          docker build --build-arg APP_COMMIT="$GITHUB_SHA" -t lyricstage:ci .
+          docker run -d --name lyricstage-ci -p 8080:8080 lyricstage:ci
+          HEALTH_CHECK_ATTEMPTS=30 HEALTH_CHECK_DELAY=1 \
+            bash deploy/health-check.sh http://127.0.0.1:8080 "$GITHUB_SHA"
+          health=$(curl -fsS http://127.0.0.1:8080/api/health)
+          grep -q '"ffmpeg":true' <<< "$health"
+          echo "Docker 镜像启动正常（含 ffmpeg）"
+
+      - name: 容器日志
+        if: always()
+        run: docker logs lyricstage-ci 2>/dev/null || true
+
+  deploy:
+    name: deploy
+    needs: build-test
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    # 同一时间只部署一次；排队中的部署不取消，按顺序上线
+    concurrency:
+      group: deploy-production
+      cancel-in-progress: false
+    environment:
+      name: production
+      url: ${{ steps.verify.outputs.service_url }}
+    env:
+      PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+      REGION: ${{ vars.GCP_REGION || 'us-central1' }}
+      SERVICE: ${{ vars.CLOUD_RUN_SERVICE || 'lyricstage' }}
+      AR_REPOSITORY: ${{ vars.AR_REPOSITORY || 'lyricstage' }}
+      DATA_BUCKET: ${{ vars.GCS_BUCKET }}
+      RUNTIME_SA: ${{ vars.GCP_RUNTIME_SA }}
+      ACCESS_MODE: ${{ vars.ACCESS_MODE || 'byok' }}
+      APP_URL: ${{ vars.APP_URL }}
+    steps:
+      - name: 检查部署配置
+        id: check
+        env:
+          WIF_PROVIDER: ${{ vars.GCP_WIF_PROVIDER }}
+          DEPLOY_SA: ${{ vars.GCP_DEPLOY_SA }}
+        run: |
+          missing=""
+          for name in PROJECT_ID DATA_BUCKET RUNTIME_SA WIF_PROVIDER DEPLOY_SA; do
+            [ -n "${!name}" ] || missing="$missing $name"
+          done
+          if [ -n "$missing" ]; then
+            echo "::error title=部署未配置::缺少仓库 Variables：$missing（见 README「部署」一次性前提）"
+            {
+              echo "## 部署未执行"
+              echo "缺少仓库 Variables：\`$missing\`。按 README「部署」完成一次性配置后重新运行本流水线。"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          case "$ACCESS_MODE" in byok|invite|hybrid) ;; *)
+            echo "::error::ACCESS_MODE 只能是 byok / invite / hybrid，当前为 $ACCESS_MODE"; exit 1;;
+          esac
+          echo "配置齐全：project=$PROJECT_ID region=$REGION service=$SERVICE accessMode=$ACCESS_MODE"
+
+      - uses: actions/checkout@v4
+
+      - name: 登录 Google Cloud（Workload Identity Federation，无密钥文件）
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_DEPLOY_SA }}
+
+      - uses: google-github-actions/setup-gcloud@v2
+
+      - name: 构建并推送镜像
+        id: image
+        run: |
+          set -euo pipefail
+          IMAGE="$REGION-docker.pkg.dev/$PROJECT_ID/$AR_REPOSITORY/lyricstage:$GITHUB_SHA"
+          gcloud auth configure-docker "$REGION-docker.pkg.dev" --quiet
+          docker build --build-arg APP_COMMIT="$GITHUB_SHA" -t "$IMAGE" .
+          docker push "$IMAGE"
+          echo "image=$IMAGE" >> "$GITHUB_OUTPUT"
+
+      - name: 发布新版本（零流量，带标签）
+        id: deploy
+        run: |
+          set -euo pipefail
+          TAG="c-${GITHUB_SHA::7}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+          # 记录当前在线版本，供切流量后检查失败时回滚
+          PREVIOUS=""
+          if gcloud run services describe "$SERVICE" --region "$REGION" --format='value(metadata.name)' > /dev/null 2>&1; then
+            PREVIOUS=$(gcloud run services describe "$SERVICE" --region "$REGION" \
+              --format='value(status.traffic[0].revisionName)')
+            [ -n "$PREVIOUS" ] || PREVIOUS=$(gcloud run services describe "$SERVICE" --region "$REGION" \
+              --format='value(status.latestReadyRevisionName)')
+            TRAFFIC_FLAGS=(--no-traffic "--tag=$TAG")
+          else
+            echo "首次部署：服务尚不存在，直接创建"
+            TRAFFIC_FLAGS=("--tag=$TAG")
+          fi
+          echo "previous=$PREVIOUS" >> "$GITHUB_OUTPUT"
+
+          # 所有者 Key 只在 invite / hybrid 模式下注入；byok 模式清空，确保所有者 Key 不在服务上
+          if [ "$ACCESS_MODE" = "byok" ]; then
+            SECRET_FLAGS=(--clear-secrets)
+          else
+            SECRET_FLAGS=("--set-secrets=GEMINI_API_KEY=lyricstage-gemini-api-key:latest,ACCESS_CODES=lyricstage-access-codes:latest")
+          fi
+
+          ENV_VARS="ACCESS_MODE=$ACCESS_MODE,APP_COMMIT=$GITHUB_SHA,TRUST_PROXY=1,DATA_DIR=/data,TEMP_DIR=/tmp/lyricstage"
+          [ -z "$APP_URL" ] || ENV_VARS="$ENV_VARS,APP_URL=$APP_URL"
+          # 可选的限额覆盖（仓库 Variables 里设置了才传）
+          for name in AI_DISABLED AI_RATE_LIMIT_PER_IP_PER_HOUR AI_DAILY_LIMIT_PER_CODE AI_DAILY_BUDGET_CALLS \
+                      AI_DAILY_BUDGET_TOKENS MAX_AUDIO_MB MAX_AUDIO_MINUTES SHARE_MAX_MB \
+                      SUNO_RATE_LIMIT_PER_IP_PER_HOUR SHARE_RATE_LIMIT_PER_IP_PER_HOUR; do
+            value=$(printenv "VAR_$name" || true)
+            [ -z "$value" ] || ENV_VARS="$ENV_VARS,$name=$value"
+          done
+
+          # --max-instances=1：对齐任务、分片上传与限流计数在进程内存中
+          # --no-cpu-throttling：对齐任务在响应返回后仍在后台运行，ffmpeg 转码也需要 CPU
+          # /data：Cloud Storage 存储桶（分享与用量账本），重新部署不会清空
+          # /tmp/lyricstage：限额 512Mi 的内存卷（临时音频），写满时上传报错而不是撑爆实例内存
+          gcloud run deploy "$SERVICE" \
+            --image "${{ steps.image.outputs.image }}" \
+            --region "$REGION" \
+            --platform managed \
+            --execution-environment gen2 \
+            --service-account "$RUNTIME_SA" \
+            --allow-unauthenticated \
+            --port 8080 \
+            --cpu 1 \
+            --memory 2Gi \
+            --no-cpu-throttling \
+            --min-instances 0 \
+            --max-instances 1 \
+            --concurrency 80 \
+            --timeout 600 \
+            --clear-volumes \
+            --clear-volume-mounts \
+            --add-volume "name=data,type=cloud-storage,bucket=$DATA_BUCKET,mount-options=implicit-dirs;uid=1000;gid=1000" \
+            --add-volume-mount "volume=data,mount-path=/data" \
+            --add-volume "name=tmp,type=in-memory,size-limit=512Mi" \
+            --add-volume-mount "volume=tmp,mount-path=/tmp/lyricstage" \
+            --set-env-vars "$ENV_VARS" \
+            "${SECRET_FLAGS[@]}" \
+            "${TRAFFIC_FLAGS[@]}" \
+            --quiet
+
+          REVISION=$(gcloud run services describe "$SERVICE" --region "$REGION" \
+            --format='value(status.latestCreatedRevisionName)')
+          TAG_URL=$(gcloud run services describe "$SERVICE" --region "$REGION" --format=json \
+            | python3 -c 'import json,sys; t=sys.argv[1]; d=json.load(sys.stdin); print(next((x.get("url","") for x in d["status"].get("traffic",[]) if x.get("tag")==t),""))' "$TAG")
+          echo "revision=$REVISION" >> "$GITHUB_OUTPUT"
+          echo "tag_url=$TAG_URL" >> "$GITHUB_OUTPUT"
+          echo "新版本：$REVISION  标签地址：$TAG_URL"
+        env:
+          VAR_AI_DISABLED: ${{ vars.AI_DISABLED }}
+          VAR_AI_RATE_LIMIT_PER_IP_PER_HOUR: ${{ vars.AI_RATE_LIMIT_PER_IP_PER_HOUR }}
+          VAR_AI_DAILY_LIMIT_PER_CODE: ${{ vars.AI_DAILY_LIMIT_PER_CODE }}
+          VAR_AI_DAILY_BUDGET_CALLS: ${{ vars.AI_DAILY_BUDGET_CALLS }}
+          VAR_AI_DAILY_BUDGET_TOKENS: ${{ vars.AI_DAILY_BUDGET_TOKENS }}
+          VAR_MAX_AUDIO_MB: ${{ vars.MAX_AUDIO_MB }}
+          VAR_MAX_AUDIO_MINUTES: ${{ vars.MAX_AUDIO_MINUTES }}
+          VAR_SHARE_MAX_MB: ${{ vars.SHARE_MAX_MB }}
+          VAR_SUNO_RATE_LIMIT_PER_IP_PER_HOUR: ${{ vars.SUNO_RATE_LIMIT_PER_IP_PER_HOUR }}
+          VAR_SHARE_RATE_LIMIT_PER_IP_PER_HOUR: ${{ vars.SHARE_RATE_LIMIT_PER_IP_PER_HOUR }}
+
+      - name: 健康检查新版本（切流量前）
+        env:
+          TAG_URL: ${{ steps.deploy.outputs.tag_url }}
+        run: |
+          set -euo pipefail
+          [ -n "$TAG_URL" ] || { echo "::error::拿不到新版本的标签地址"; exit 1; }
+          bash deploy/health-check.sh "$TAG_URL" "$GITHUB_SHA"
+
+      - name: 切换全部流量到新版本
+        env:
+          REVISION: ${{ steps.deploy.outputs.revision }}
+        run: |
+          set -euo pipefail
+          gcloud run services update-traffic "$SERVICE" --region "$REGION" \
+            --to-revisions "$REVISION=100" --quiet
+
+      - name: 检查固定地址（失败则回滚到旧版本）
+        id: verify
+        env:
+          PREVIOUS: ${{ steps.deploy.outputs.previous }}
+          TAG: ${{ steps.deploy.outputs.tag }}
+        run: |
+          set -euo pipefail
+          SERVICE_URL=$(gcloud run services describe "$SERVICE" --region "$REGION" --format='value(status.url)')
+          echo "service_url=$SERVICE_URL" >> "$GITHUB_OUTPUT"
+          if ! bash deploy/health-check.sh "$SERVICE_URL" "$GITHUB_SHA"; then
+            if [ -n "$PREVIOUS" ]; then
+              echo "::error::固定地址检查失败，回滚流量到 $PREVIOUS"
+              gcloud run services update-traffic "$SERVICE" --region "$REGION" \
+                --to-revisions "$PREVIOUS=100" --quiet
+            fi
+            exit 1
+          fi
+          # 标签只用于切流量前的检查，检查通过后移除，避免标签越积越多
+          gcloud run services update-traffic "$SERVICE" --region "$REGION" --remove-tags "$TAG" --quiet || true
+
+      - name: 部署结果
+        if: always()
+        env:
+          SERVICE_URL: ${{ steps.verify.outputs.service_url }}
+          REVISION: ${{ steps.deploy.outputs.revision }}
+        run: |
+          echo "commit:   $GITHUB_SHA"
+          echo "revision: ${REVISION:-（未创建）}"
+          echo "live demo: ${SERVICE_URL:-（未更新）}"
+          {
+            echo "## 部署结果（${{ job.status }}）"
+            echo ""
+            echo "| 项 | 值 |"
+            echo "| --- | --- |"
+            echo "| commit | \`$GITHUB_SHA\` |"
+            echo "| revision | \`${REVISION:-未创建}\` |"
+            echo "| live demo | ${SERVICE_URL:-未更新} |"
+            echo "| access mode | \`$ACCESS_MODE\` |"
+          } >> "$GITHUB_STEP_SUMMARY"

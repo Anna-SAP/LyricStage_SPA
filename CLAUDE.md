@@ -29,13 +29,18 @@ Express 服务端 (server.ts，Node 22)
 | `src/renderer/` | Canvas 歌词视频渲染器：预览、分享页与导出共用同一渲染器 |
 | `src/export/` | 浏览器端视频/MP3 导出 |
 | `src/components/` | React 组件 |
+| `src/api/` | 前端调用服务端的封装（`aiAccess.ts`：AI 访问凭证、`aiFetch`） |
+| `src/hooks/` · `src/audio/` · `src/types/` | React hooks、音频工具与示例歌曲、类型 |
 | `test/fixtures/` | 测试夹具（歌词样例） |
+| `Dockerfile` · `deploy/` | 生产镜像；GCP 一次性初始化脚本、部署后健康检查脚本 |
+| `.github/workflows/ci-cd.yml` | CI（job `build-test`）与部署到 Cloud Run（job `deploy`） |
+| `docs/reference/aistudio/` | 迁移前 AI Studio 对话中的参考截图（不参与构建） |
 
 ### 服务端接口
 
 | 方法 | 路径 | 说明 | AI |
 | --- | --- | --- | --- |
-| GET | `/api/health` | 健康检查（含版本与 commit） | 否 |
+| GET | `/api/health` | 健康检查（含版本与 commit；`?deep=1` 额外检查数据目录与临时目录可写，不可写返回 503） | 否 |
 | GET | `/api/config` | 前端读取访问模式与各项上限（迁移后新增） | 否 |
 | POST | `/api/upload-audio/chunk` | 分片上传音频（每片 512 KB base64） | 否 |
 | GET | `/api/temp-audio/:id` | 读取临时音频（支持 Range） | 否 |

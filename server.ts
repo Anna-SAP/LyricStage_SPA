@@ -1118,22 +1118,28 @@ function parseIndexedLyrics(indexedLyrics: unknown): IndexedPromptLineInput[] {
   return Array.isArray(indexedLyrics) ? (indexedLyrics as IndexedPromptLineInput[]) : [];
 }
 
-const healthCache: { at: number; ok: boolean } = { at: 0, ok: false };
+const healthCache: { at: number; data: boolean; temp: boolean } = { at: 0, data: false, temp: false };
 
-function checkStorageWritable(): boolean {
-  if (Date.now() - healthCache.at < 30_000) return healthCache.ok;
-  const probe = path.join(config.stateDir, 'healthcheck.txt');
-  let ok = false;
+function probeWritable(dir: string): boolean {
+  const probe = path.join(dir, '.healthcheck');
   try {
+    fs.mkdirSync(dir, { recursive: true });
     const token = `${Date.now()}`;
     fs.writeFileSync(probe, token);
-    ok = fs.readFileSync(probe, 'utf-8') === token;
+    return fs.readFileSync(probe, 'utf-8') === token;
   } catch {
-    ok = false;
+    return false;
   }
-  healthCache.at = Date.now();
-  healthCache.ok = ok;
-  return ok;
+}
+
+/** 深度健康检查：数据目录（分享、账本）与临时音频目录都必须可写。结果缓存 30 秒。 */
+function checkStorageWritable(): { data: boolean; temp: boolean } {
+  if (Date.now() - healthCache.at >= 30_000) {
+    healthCache.data = probeWritable(config.stateDir);
+    healthCache.temp = probeWritable(config.tempDir);
+    healthCache.at = Date.now();
+  }
+  return { data: healthCache.data, temp: healthCache.temp };
 }
 
 export async function startServer(): Promise<Server> {
@@ -1149,7 +1155,8 @@ export async function startServer(): Promise<Server> {
 
   app.get('/api/health', (req, res) => {
     const deep = req.query.deep === '1';
-    const storageOk = deep ? checkStorageWritable() : undefined;
+    const storage = deep ? checkStorageWritable() : undefined;
+    const storageOk = storage ? storage.data && storage.temp : undefined;
     const ok = deep ? Boolean(storageOk) : true;
     res.set('Cache-Control', 'no-store');
     res.status(ok ? 200 : 503).json({
@@ -1158,6 +1165,8 @@ export async function startServer(): Promise<Server> {
       commit: config.appCommit,
       accessMode: config.accessMode,
       storage: deep ? (storageOk ? 'writable' : 'unavailable') : undefined,
+      dataDir: storage ? (storage.data ? 'writable' : 'unavailable') : undefined,
+      tempDir: storage ? (storage.temp ? 'writable' : 'unavailable') : undefined,
       ffmpeg: HAS_FFMPEG,
     });
   });
