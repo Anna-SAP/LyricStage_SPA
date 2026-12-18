@@ -12,7 +12,6 @@ import {
 import { blobToBase64, decodeAudioSummary } from './audio/audioUtils';
 import { AiAccessDialog } from './components/AiAccessDialog';
 import { buildSampleProject } from './audio/sampleSong';
-import { ExportModal } from './components/ExportModal';
 import { TopBar } from './components/TopBar';
 import { UploadStage } from './components/UploadStage';
 import { applyAlignmentResponse } from './core/alignment';
@@ -33,6 +32,8 @@ const loadVideoPlayerStage = () => import('./components/VideoPlayerStage');
 const VideoPlayerStage = lazy(() =>
   loadVideoPlayerStage().then((m) => ({ default: m.VideoPlayerStage })),
 );
+const loadExportModal = () => import('./components/ExportModal');
+const ExportModal = lazy(() => loadExportModal().then((m) => ({ default: m.ExportModal })));
 const loadVideoExporter = () => import('./export/videoExporter');
 const loadAudioExporter = () => import('./export/audioMp3Exporter');
 
@@ -880,6 +881,7 @@ export default function App() {
               shareError={shareError}
               onUpdateProject={(updated) => setProject(updated)}
               onOpenExport={() => {
+                void loadExportModal();
                 void loadVideoExporter();
                 void loadAudioExporter();
                 setExportResult(null);
@@ -888,6 +890,8 @@ export default function App() {
                 setExportOpen(true);
               }}
               onCreateShareLink={handleCreateShareLink}
+              stageAspect={exportAspect}
+              onChangeStageAspect={setExportAspect}
             />
             </Suspense>
           ) : (
@@ -908,12 +912,17 @@ export default function App() {
 
       <AiAccessDialog open={aiAccessOpen} onOpen={openAiAccess} onClose={closeAiAccess} />
 
+      {exportOpen && (
+      <Suspense fallback={null}>
       <ExportModal
         open={exportOpen}
         isExporting={isExporting}
         progress={exportProgress}
         stageLabel={exportStage}
         aspect={exportAspect}
+        project={project}
+        peaks={activePeaks}
+        onUpdateProject={(updated) => setProject(updated)}
         result={exportResult}
         audioResult={exportAudioResult}
         error={exportError}
@@ -923,6 +932,8 @@ export default function App() {
         onDownloadResult={() => exportResult && triggerExportDownloads(exportResult, exportAudioResult)}
         onClose={() => setExportOpen(false)}
       />
+      </Suspense>
+      )}
     </div>
   );
 }

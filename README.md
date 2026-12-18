@@ -2,7 +2,7 @@
 
 **在线试用：** 尚未部署——完成下方「部署 → 一次性清单」并合并进 main 后，地址为 `https://<FLY_APP>.fly.dev`（默认 <https://lyricstage-spa.fly.dev>），届时替换此行。
 
-上传歌词 txt 与音频（或粘贴 Suno 分享链接），由 Gemini 逐字对齐并分析情绪与视觉方向，生成逐字同步的动态歌词视频；支持多图背景轮播、中英双语显示与 AI 翻译、链接分享，以及在浏览器内导出 16:9 / 9:16 视频和 MP3。
+上传歌词 txt 与音频（或粘贴 Suno 分享链接），由 Gemini 逐字对齐并分析情绪与视觉方向，生成逐字同步的动态歌词视频；支持多图背景轮播（每张图可设焦点与填充方式，竖屏不再切掉主体）、中英双语显示与 AI 翻译、链接分享，以及在浏览器内导出 16:9 / 9:16 视频和 MP3（导出前可预览成片画面）。
 
 - 本仓库是唯一事实源。迁移来源、逐项决策与实测记录见 [MIGRATION.md](MIGRATION.md)；开发约定（架构、接口、模型分工、安全红线）见 [CLAUDE.md](CLAUDE.md)。
 - 渲染、预览、分享播放、视频导出全部在浏览器内完成，不耗 AI token；只有对齐、自动听写、AI 翻译三项在服务端调用 Gemini。
@@ -36,15 +36,15 @@ bun run build && bun run start    # 默认端口 3000，可用 PORT 覆盖
 
 ### 常用命令与实测结果
 
-实测环境：Linux、Node 22.23、bun 1.4.4、ffmpeg 6.1.1（2026-12-18，阶段一 + Fly.io 部署修正）。
+实测环境：Linux、Node 22.23、bun 1.4.4、ffmpeg 6.1.1（2026-12-18；测试与构建数字为阶段二提交，含 Fly.io 部署修正，其余为阶段一）。
 
 | 命令 | 作用 | 实测结果 |
 | --- | --- | --- |
 | `bun install --frozen-lockfile` | 安装依赖（锁定 `bun.lock`） | ✅ 183 个包，锁文件无变化 |
 | `bun run dev` | 本地开发（`tsx server.ts`，Vite 中间件 + HMR） | ✅ 约 1 秒就绪；`/api/health` 正常；浏览器控制台 `[vite] connected.` |
 | `bun run typecheck` | 类型检查（`tsc --noEmit`） | ✅ exit 0 |
-| `bun run test` | 全部测试（14 个文件，`node:test` + `tsx`） | ✅ **81 个测试，81 通过 / 0 失败**，约 34 秒（含启动真实服务端的停机 / 唤醒集成测试） |
-| `bun run build` | 前端 → `dist/`，服务端 → `dist-server/server.mjs` | ✅ 最大 JS 块 218 kB（vendor-react），无 >500 kB 警告；`dist/` 616 KB |
+| `bun run test` | 全部测试（16 个文件，`node:test` + `tsx`） | ✅ **93 个测试，93 通过 / 0 失败**，约 34 秒（含启动真实服务端的停机 / 唤醒集成测试） |
+| `bun run build` | 前端 → `dist/`，服务端 → `dist-server/server.mjs` | ✅ 首屏 JS 102 kB，最大 JS 块 218 kB（vendor-react），无 >500 kB 警告 |
 | `bun run start` | 生产启动（`NODE_ENV=production`，服务 `dist/`） | ✅ 首页、`/api/health?deep=1`（存储可写）、`/?share=<id>` 均正常 |
 | `docker build .` + `docker run` | 生产镜像（含 ffmpeg，非 root） | ✅ 健康检查通过；`docker stop` 退出码 0；同一数据卷重启 / 换新容器后旧分享仍可读 |
 | `bash deploy/health-check.sh <url> <commit>` | 部署后健康检查（含已有分享与额度保护） | ✅ commit 一致时通过，不一致、分享打不开或未授权请求没被拒绝时 exit 1 |
@@ -111,7 +111,7 @@ bun run build && bun run start    # 默认端口 3000，可用 PORT 覆盖
 
 ## 分享与数据存储
 
-- 分享链接格式 `/?share=<id>`（与原版一致，旧链接继续可用）。数据存于 `$DATA_DIR/shares/<id>/meta.json` + `audio.bin`；`meta.json` 字段只追加不改义，包含歌词与时间轴、译文、双语显示模式、歌词位置、背景设置（多图、轮播、过渡）。
+- 分享链接格式 `/?share=<id>`（与原版一致，旧链接继续可用）。数据存于 `$DATA_DIR/shares/<id>/meta.json` + `audio.bin`；`meta.json` 字段只追加不改义，包含歌词与时间轴、译文、双语显示模式、歌词位置、背景设置（多图、轮播、过渡，以及每张图的焦点与填充方式；旧分享没有这些字段时按居中裁切显示）。
 - 线上 `DATA_DIR=/app/.data`，挂载 Fly Volume `lyricstage_data`；目录结构与原版 `.data` 相同：`shares/`（分享）、`temp/`（临时音频，6 小时清理）、`state/`（用量账本）。重新部署、停机唤醒都不会清空分享——每次部署都会实测（见下文 CD 步骤）。
 - Fly 每天自动给 Volume 做快照，保留 5 天（10 GB 以内免费），误删可用 `fly volumes snapshots list` 找回。
 - 前端不使用 IndexedDB；浏览器只保存「AI 访问」里的 Key / 邀请码。

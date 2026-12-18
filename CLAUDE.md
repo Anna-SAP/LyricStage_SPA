@@ -25,7 +25,7 @@ Express 服务端 (server.ts，Node 22)
 | --- | --- |
 | `server.ts` | 服务端入口：路由、Gemini 调用与兜底链、Suno 解析、分享存储 |
 | `server/` | 服务端模块：配置、访问控制与限流、熔断账本、安全日志（迁移后新增） |
-| `src/core/` | 纯逻辑（歌词解析、对齐、均衡换行、双语翻译分批、轮播、Suno 解析），**前后端共用**，不得引用浏览器全局对象 |
+| `src/core/` | 纯逻辑（歌词解析、对齐、均衡换行、双语翻译分批、轮播、背景构图、Suno 解析），**前后端共用**，不得引用浏览器全局对象 |
 | `src/renderer/` | Canvas 歌词视频渲染器：预览、分享页与导出共用同一渲染器 |
 | `src/export/` | 浏览器端视频/MP3 导出 |
 | `src/components/` | React 组件 |
@@ -99,6 +99,7 @@ bun run start                   # 生产启动（NODE_ENV=production，服务 di
 - 均衡换行算法：示例行 “A blue rim, chipped where you used to drink” 不得把 `drink` 单独留在末行；逐字高亮顺序与时机不得改变（见 `src/core/lyricLineLayout.test.ts`）。
 - 双语：逐字对齐只针对原文；译文副行跟随同一时间轴；AI 翻译只补缺失、按行号对位、不覆盖已有译文、不重置已对齐时间轴。
 - 预览、分享、导出必须走同一渲染器，三处一致。
+- 背景构图（阶段二）：每张背景图的 `focalX` / `focalY`（0–1，缺省 0.5）与 `fit`（`cover` / `contain_blur` / `contain_solid`，缺省 `cover`）存在 `customBackground.images[]` 里；缺字段必须等同原版居中裁切（见 `src/renderer/backgroundLayers.test.ts` 的基线对照测试）。转场的平移 / 缩放 / 透明度作用于整个图层，不得绕开 `drawBackgroundImageLayer` 单独画图。
 - 每次改动后跑 `bun run typecheck && bun run test && bun run build`；CI 也跑同样的步骤。
 - 合并进 `main` 即自动部署 live demo（见 `.github/workflows/ci-cd.yml`）；部署后检查失败会自动回滚到上一个成功版本。
 

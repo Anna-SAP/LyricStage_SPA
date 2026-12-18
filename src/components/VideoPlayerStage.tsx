@@ -17,6 +17,7 @@ import {
 import { formatTimecode, getAudioEnergyAtTime } from '../audio/audioUtils';
 import { getActiveLyricState } from '../core/alignment';
 import { normalizeBackgroundImages } from '../core/backgroundCarousel';
+import type { FrameAspect } from '../core/backgroundFraming';
 import {
   applyTranslationsToAlignedLines,
   buildBilingualTxtFileName,
@@ -43,6 +44,11 @@ import { LyricPositionDrawer } from './LyricPositionDrawer';
 import { LyricTranslationToolbar } from './LyricTranslationToolbar';
 import { TimingDrawer } from './TimingDrawer';
 
+const STAGE_ASPECT_OPTIONS: ReadonlyArray<{ id: FrameAspect; label: string; title: string }> = [
+  { id: '16:9', label: '16:9', title: '横屏预览（与 16:9 导出一致）' },
+  { id: '9:16', label: '9:16', title: '竖屏预览（与 9:16 导出一致）' },
+];
+
 const BILINGUAL_MODE_OPTIONS: ReadonlyArray<{ id: BilingualDisplayMode; label: string }> = [
   { id: 'bilingual', label: '双语' },
   { id: 'original', label: '仅原文' },
@@ -61,6 +67,9 @@ interface VideoPlayerStageProps {
   onUpdateProject: (updated: LyricVideoProject) => void;
   onOpenExport: () => void;
   onCreateShareLink: () => void;
+  /** 预览画幅，与导出画幅同步；缺省为 16:9 */
+  stageAspect?: FrameAspect;
+  onChangeStageAspect?: (aspect: FrameAspect) => void;
 }
 
 export function VideoPlayerStage({
@@ -75,6 +84,8 @@ export function VideoPlayerStage({
   onUpdateProject,
   onOpenExport,
   onCreateShareLink,
+  stageAspect = '16:9',
+  onChangeStageAspect,
 }: VideoPlayerStageProps) {
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -242,7 +253,7 @@ export function VideoPlayerStage({
     return () => {
       if (rafId) cancelAnimationFrame(rafId);
     };
-  }, [project, peaks, duration, isPlaying, bgImageVersion]);
+  }, [project, peaks, duration, isPlaying, bgImageVersion, stageAspect]);
 
   const togglePlay = async () => {
     const audio = audioRef.current;
@@ -565,9 +576,21 @@ export function VideoPlayerStage({
       {/* Cinema Canvas Viewport */}
       <div
         ref={stageBoxRef}
+        data-stage-aspect={stageAspect}
         className="overflow-hidden rounded-xl border border-white/10 bg-[#070709]"
       >
-        <div className="relative aspect-video w-full bg-[#070709]">
+        <div
+          className={
+            stageAspect === '9:16'
+              ? 'relative mx-auto aspect-[9/16] bg-[#070709]'
+              : 'relative aspect-video w-full bg-[#070709]'
+          }
+          style={
+            stageAspect === '9:16'
+              ? { width: 'min(100%, calc(min(70vh, 860px) * 0.5625))' }
+              : undefined
+          }
+        >
           <canvas
             ref={canvasRef}
             data-testid="lyric-video-canvas"
@@ -612,6 +635,33 @@ export function VideoPlayerStage({
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
+            {onChangeStageAspect && (
+              <div
+                role="group"
+                aria-label="预览画幅"
+                className="flex items-center rounded-lg border border-white/10 bg-[#0A0A0C] p-0.5"
+              >
+                {STAGE_ASPECT_OPTIONS.map((opt) => {
+                  const selected = stageAspect === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      aria-pressed={selected}
+                      title={opt.title}
+                      onClick={() => onChangeStageAspect(opt.id)}
+                      className={`rounded-md px-2.5 py-1 font-mono text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                        selected
+                          ? 'bg-[#E04F33] text-white'
+                          : 'text-[#A1A1AA] hover:text-[#F4F2ED]'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
             {hasBilingual && (
               <div
                 role="group"

@@ -1,5 +1,12 @@
 import { getActiveLyricState } from '../core/alignment';
-import { getCarouselSlideState } from '../core/backgroundCarousel';
+import { getCarouselSlideState, normalizeBackgroundImages } from '../core/backgroundCarousel';
+import {
+  computeContainRect,
+  computeCoverRect,
+  CONTAIN_SOLID_COLOR,
+  resolveImageFraming,
+  type ResolvedImageFraming,
+} from '../core/backgroundFraming';
 import {
   computeLyricFontMetrics,
   computeLyricStageLayout,
@@ -19,6 +26,7 @@ import {
 import type {
   AlignedLine,
   AlignedToken,
+  BackgroundImageItem,
   BilingualDisplayMode,
   LyricVideoProject,
 } from '../types/lyricVideo';
@@ -153,39 +161,132 @@ function getSourceImageDimensions(img: CanvasImageSource): { w: number; h: numbe
   return { w: Math.max(1, w), h: Math.max(1, h) };
 }
 
-function drawCoverImageLayer(
+interface BackgroundLayerOptions {
+  offsetX?: number;
+  scale?: number;
+  alpha?: number;
+}
+
+function createScratchCanvas(
+  width: number,
+  height: number,
+): HTMLCanvasElement | OffscreenCanvas | null {
+  if (typeof document !== 'undefined') {
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    return canvas;
+  }
+  if (typeof OffscreenCanvas !== 'undefined') {
+    return new OffscreenCanvas(width, height);
+  }
+  return null;
+}
+
+function isImageSourceReady(img: CanvasImageSource): boolean {
+  if ('complete' in img && 'naturalWidth' in img) {
+    return Boolean(img.complete) && img.naturalWidth > 0;
+  }
+  return true;
+}
+
+// 模糊填充的底图：每张图只生成一次的小尺寸预模糊副本，逐帧放大绘制，避免每帧大半径滤镜的开销。
+const BLURRED_BACKDROP_LONG_SIDE = 96;
+const blurredBackdropCache = new WeakMap<object, HTMLCanvasElement | OffscreenCanvas | null>();
+
+function getBlurredBackdrop(img: CanvasImageSource): HTMLCanvasElement | OffscreenCanvas | null {
+  const key = img as unknown as object;
+  if (blurredBackdropCache.has(key)) return blurredBackdropCache.get(key) ?? null;
+  if (!isImageSourceReady(img)) return null;
+  const { w, h } = getSourceImageDimensions(img);
+  const s = BLURRED_BACKDROP_LONG_SIDE / Math.max(w, h);
+  const bw = Math.max(8, Math.round(w * s));
+  const bh = Math.max(8, Math.round(h * s));
+  const canvas = createScratchCanvas(bw, bh);
+  const bctx = canvas?.getContext('2d') as
+    | CanvasRenderingContext2D
+    | OffscreenCanvasRenderingContext2D
+    | null
+    | undefined;
+  if (!canvas || !bctx) {
+    blurredBackdropCache.set(key, null);
+    return null;
+  }
+  const blur = 4;
+  const pad = blur * 3;
+  if ('filter' in bctx) bctx.filter = `blur(${blur}px)`;
+  // 向外多画一圈，避免模糊把透明边缘吸进来形成暗角
+  bctx.drawImage(img, -pad, -pad, bw + pad * 2, bh + pad * 2);
+  blurredBackdropCache.set(key, canvas);
+  return canvas;
+}
+
+/**
+ * 绘制一张背景图层（覆盖整个画面，可整体平移/缩放/淡入），按该图的构图设置：
+ * - cover：按焦点裁切铺满（焦点居中时与原版一致）
+ * - contain_blur：完整显示，留边用同一张图放大模糊压暗填充
+ * - contain_solid：完整显示，留边用纯色
+ */
+function drawBackgroundImageLayer(
   ctx: CanvasRenderingContext2D,
   width: number,
   height: number,
   img: CanvasImageSource,
+  framing: ResolvedImageFraming,
   blurPx: number,
-  opts?: { offsetX?: number; scale?: number; alpha?: number },
+  opts?: BackgroundLayerOptions,
 ) {
   const { w: imgW, h: imgH } = getSourceImageDimensions(img);
   const extraScale = opts?.scale ?? 1;
-  const baseScale = Math.max(width / imgW, height / imgH) * extraScale;
-  const pad = blurPx > 0 ? blurPx * 2.2 : 0;
-  const drawW = imgW * baseScale + pad * 2;
-  const drawH = imgH * baseScale + pad * 2;
-  const drawX = (width - drawW) / 2 + (opts?.offsetX ?? 0);
-  const drawY = (height - drawH) / 2;
+  const offsetX = opts?.offsetX ?? 0;
 
   ctx.save();
   if (typeof opts?.alpha === 'number') {
     ctx.globalAlpha = clamp(opts.alpha, 0, 1);
   }
+
+  if (framing.fit === 'cover') {
+    const rect = computeCoverRect(imgW, imgH, width, height, framing.focalX, framing.focalY, extraScale);
+    const pad = blurPx > 0 ? blurPx * 2.2 : 0;
+    if (blurPx > 0 && 'filter' in ctx) {
+      ctx.filter = `blur(${blurPx}px)`;
+    }
+    ctx.drawImage(img, rect.x - pad + offsetX, rect.y - pad, rect.width + pad * 2, rect.height + pad * 2);
+    ctx.restore();
+    return;
+  }
+
+  // 留边区域：先铺满整个图层
+  if (framing.fit === 'contain_blur') {
+    const backdrop = getBlurredBackdrop(img);
+    const cover = computeCoverRect(imgW, imgH, width, height, framing.focalX, framing.focalY, extraScale * 1.08);
+    if (backdrop) {
+      ctx.drawImage(backdrop, cover.x + offsetX, cover.y, cover.width, cover.height);
+    } else {
+      ctx.fillStyle = CONTAIN_SOLID_COLOR;
+      ctx.fillRect(offsetX, 0, width, height);
+    }
+    ctx.fillStyle = 'rgba(9, 9, 11, 0.42)';
+    ctx.fillRect(offsetX, 0, width, height);
+  } else {
+    ctx.fillStyle = CONTAIN_SOLID_COLOR;
+    ctx.fillRect(offsetX, 0, width, height);
+  }
+
+  const rect = computeContainRect(imgW, imgH, width, height, extraScale);
   if (blurPx > 0 && 'filter' in ctx) {
     ctx.filter = `blur(${blurPx}px)`;
   }
-  ctx.drawImage(img, drawX, drawY, drawW, drawH);
+  ctx.drawImage(img, rect.x + offsetX, rect.y, rect.width, rect.height);
   ctx.restore();
 }
 
-function drawCoverImageBackground(
+export function drawImageBackground(
   ctx: CanvasRenderingContext2D,
   width: number,
   height: number,
   images: Array<CanvasImageSource | null>,
+  framings: ResolvedImageFraming[],
   currentTime: number,
   intervalSec: number | undefined,
   transitionSeed: number | undefined,
@@ -202,46 +303,45 @@ function drawCoverImageBackground(
       intervalSec,
       transitionSeed,
     });
-    const fallbackImg = images.find((item): item is CanvasImageSource => Boolean(item)) ?? null;
-    const currentImg = images[slideState.currentIndex] ?? fallbackImg;
-    const nextImg = images[slideState.nextIndex] ?? currentImg;
+    const fallbackIndex = images.findIndex((item) => Boolean(item));
+    const pick = (index: number): { img: CanvasImageSource; framing: ResolvedImageFraming } | null => {
+      const resolvedIndex = images[index] ? index : fallbackIndex;
+      const img = resolvedIndex >= 0 ? images[resolvedIndex] : null;
+      if (!img) return null;
+      return { img, framing: framings[resolvedIndex] ?? resolveImageFraming(null) };
+    };
+    const current = pick(slideState.currentIndex);
+    const next = images[slideState.nextIndex] ? pick(slideState.nextIndex) : current;
+    const layer = (
+      item: { img: CanvasImageSource; framing: ResolvedImageFraming },
+      opts?: BackgroundLayerOptions,
+    ) => drawBackgroundImageLayer(ctx, width, height, item.img, item.framing, blurPx, opts);
 
-    if (!slideState.isTransitioning || !currentImg || !nextImg || currentImg === nextImg) {
-      if (currentImg) {
-        drawCoverImageLayer(ctx, width, height, currentImg, blurPx);
+    if (!slideState.isTransitioning || !current || !next || current.img === next.img) {
+      if (current) {
+        layer(current);
       }
     } else {
       const p = slideState.easedProgress;
       switch (slideState.transitionType) {
         case 'slide_left': {
           const splitX = width * (1 - p);
-          drawCoverImageLayer(ctx, width, height, currentImg, blurPx, {
-            offsetX: -width * p,
-          });
+          layer(current, { offsetX: -width * p });
           ctx.save();
           ctx.beginPath();
           ctx.rect(splitX, 0, width - splitX, height);
           ctx.clip();
-          drawCoverImageLayer(ctx, width, height, nextImg, blurPx, {
-            offsetX: width * (1 - p),
-          });
+          layer(next, { offsetX: width * (1 - p) });
           ctx.restore();
           break;
         }
         case 'push_zoom': {
-          drawCoverImageLayer(ctx, width, height, currentImg, blurPx, {
-            scale: 1 + 0.14 * p,
-          });
-          drawCoverImageLayer(ctx, width, height, nextImg, blurPx, {
-            scale: 1.1 - 0.1 * p,
-            alpha: p,
-          });
+          layer(current, { scale: 1 + 0.14 * p });
+          layer(next, { scale: 1.1 - 0.1 * p, alpha: p });
           break;
         }
         case 'center_split': {
-          drawCoverImageLayer(ctx, width, height, nextImg, blurPx, {
-            scale: 1.06 - 0.06 * p,
-          });
+          layer(next, { scale: 1.06 - 0.06 * p });
           const halfW = width / 2;
           const gapHalf = halfW * p;
           const curtainW = Math.max(0, halfW - gapHalf);
@@ -250,26 +350,22 @@ function drawCoverImageBackground(
             ctx.beginPath();
             ctx.rect(0, 0, curtainW, height);
             ctx.clip();
-            drawCoverImageLayer(ctx, width, height, currentImg, blurPx, {
-              offsetX: -gapHalf,
-            });
+            layer(current, { offsetX: -gapHalf });
             ctx.restore();
 
             ctx.save();
             ctx.beginPath();
             ctx.rect(halfW + gapHalf, 0, curtainW, height);
             ctx.clip();
-            drawCoverImageLayer(ctx, width, height, currentImg, blurPx, {
-              offsetX: gapHalf,
-            });
+            layer(current, { offsetX: gapHalf });
             ctx.restore();
           }
           break;
         }
         case 'crossfade':
         default: {
-          drawCoverImageLayer(ctx, width, height, currentImg, blurPx);
-          drawCoverImageLayer(ctx, width, height, nextImg, blurPx, { alpha: p });
+          layer(current);
+          layer(next, { alpha: p });
           break;
         }
       }
@@ -281,6 +377,40 @@ function drawCoverImageBackground(
     ctx.fillStyle = `rgba(8, 8, 12, ${alpha})`;
     ctx.fillRect(0, 0, width, height);
   }
+}
+
+/**
+ * 只画一张背景图（含遮罩），供背景面板的焦点预览使用；与视频帧走同一套图层绘制。
+ */
+export function renderBackgroundImagePreview({
+  ctx,
+  width,
+  height,
+  image,
+  item,
+  scrimOpacity,
+  blurPx,
+}: {
+  ctx: CanvasRenderingContext2D;
+  width: number;
+  height: number;
+  image: CanvasImageSource | null;
+  item?: Partial<BackgroundImageItem> | null;
+  scrimOpacity: number;
+  blurPx: number;
+}): void {
+  drawImageBackground(
+    ctx,
+    width,
+    height,
+    image ? [image] : [],
+    [resolveImageFraming(item)],
+    0,
+    undefined,
+    undefined,
+    scrimOpacity,
+    blurPx,
+  );
 }
 
 function drawAmbientBackground(
@@ -780,11 +910,14 @@ export function renderLyricVideoFrame({
         : backgroundImage
           ? [backgroundImage]
           : [];
-    drawCoverImageBackground(
+    const imageItems = normalizeBackgroundImages(customBg);
+    const framings = resolvedImages.map((_, i) => resolveImageFraming(imageItems[i]));
+    drawImageBackground(
       ctx,
       width,
       height,
       resolvedImages,
+      framings,
       currentTime,
       customBg.intervalSec,
       customBg.transitionSeed,
