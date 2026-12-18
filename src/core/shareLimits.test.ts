@@ -31,8 +31,3 @@ test('estimateSharePayload handles theme / legacy single-image backgrounds', () 
   assert.equal(estimateSharePayload('{}', null).imageCount, 0);
   assert.equal(estimateSharePayload('{}', { type: 'image', imageDataUrl: 'data:x' }).imageCount, 1);
 });
-
-// 故意失败：验证 CI 会变红并阻止部署（下一个提交即 revert）
-test('deliberate failure to verify the pipeline turns red', () => {
-  assert.equal(1 + 1, 3);
-});
