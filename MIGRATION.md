@@ -176,17 +176,17 @@
 | 故意让一个测试失败（`208a304`，在 `shareLimits.test.ts` 末尾断言 `1 + 1 === 3`） | ✅ 如预期：`build-test` 失败（红），`deploy` 跳过。<https://github.com/Anna-SAP/LyricStage_SPA/actions/runs/50368894786> |
 | revert 该提交 + 升级 Actions 版本（`checkout@v7`、`setup-node@v7`，消除 Node 20 弃用告警） | ✅ `build-test` 通过。<https://github.com/Anna-SAP/LyricStage_SPA/actions/runs/50369243089> |
 
-说明：`deploy` job 只在 main 上运行，PR 上无法验证“合并 → 部署”。main 上的红灯不部署由 `needs: build-test` 保证；红灯阻止合并需要所有者开启分支保护（README 一次性清单第 5 步）；真实的“合并 → CI → 自动部署 → live demo 更新”需所有者完成 Fly 一次性清单后验证（§10.7）。
+说明：`deploy` job 只在 main 上运行，PR 上无法验证“合并 → 部署”。main 上的红灯不部署由 `needs: build-test` 保证；红灯阻止合并需要所有者开启分支保护（README 一次性清单第 5 步）；所有者完成 Fly 一次性清单后，真实的“合并 → CI → 自动部署 → live demo 上线”与回滚演练已实测通过（§10.9）。
 
 ### 7.5 未能在本会话实测的项（如实列出）
 
 | 项 | 原因 | 怎样补测 |
 | --- | --- | --- |
 | 真实 Gemini 对齐 / 听写 / 翻译质量 | 本会话无法携带 Gemini Key 访问 `generativelanguage.googleapis.com`（Gemini 要求 `x-goog-api-key` 头，会话的凭证表单不支持该头） | 部署后在 live demo 用自己的 Key 走一遍 §7.2 流程；或本地 `bun run dev` 填 Key |
-| 部署到 Fly.io、live demo 地址、Volume 持久化、真实回滚 | 需要所有者的 Fly 账号与一次性清单（README「部署 → 一次性清单」）；本会话用本地 Fly 模拟器验证了部署脚本（§10.6） | 完成清单后合并 PR，再按清单第 8 步做回滚演练 |
-| 合并进 main → CI → 自动部署 → live demo 更新 | 同上；合并需所有者操作 | 同上；流水线日志与 Summary 会打印 commit 与地址 |
 | H.264 MP4 导出 | 无头 Chromium 无 H.264 / AAC 编码器 | 桌面 Chrome 打开 live demo 导出 |
 | Suno 分享链接导入（真实链接） | 本会话未用真实 Suno 链接测试；解析逻辑的单元测试通过 | live demo 上粘贴一个 Suno 分享链接 |
+
+部署到 Fly.io、live demo 地址、Volume 持久化、合并 → 自动部署、真实回滚：已在所有者完成一次性清单后实测通过，见 §10.9。
 
 ## 8. 与原版的行为差异
 
@@ -251,7 +251,7 @@
 | 计费项 | 单价 | 本应用 |
 | --- | --- | --- |
 | Machine shared-cpu-1x / 1 GB，sin | 24 小时运行 $8.50 / 月（按秒计费，约 $0.0116 / 小时） | 只在开机时计费 |
-| 停机 Machine 的根文件系统 | $0.15 / GB / 月 | 镜像约 1.1 GB（本地实测未压缩大小）→ 全月停机最多约 $0.17 |
+| 停机 Machine 的根文件系统 | $0.15 / GB / 月 | 镜像约 1.1 GB（本地实测未压缩大小；推送到 Fly 时报告 297 MB）→ 按 1.1 GB 保守估算，全月停机最多约 $0.17 |
 | Volume | $0.15 / GB / 月（按分配大小） | 1 GB $0.15；3 GB $0.45 |
 | Volume 快照 | $0.08 / GB / 月，前 10 GB 免费 | 每日快照保留 5 天。保守按每份快照 = 已用数据量计：1 GB Volume 最多 5 GB → $0；3 GB 写满时最多 15 GB → 约 $0.40 |
 | 出站流量 | 亚太 $0.04 / GB（北美 / 欧洲 $0.02）；入站免费 | 主要是分享页下载音频与背景图 |
@@ -312,11 +312,9 @@
 
 | 项 | 原因 | 怎样补测 |
 | --- | --- | --- |
-| 真实 Fly 部署、live demo 地址、真实回滚 | 需要所有者的 Fly 账号、绑卡与 Token；本会话没有 | 所有者完成 README 一次性清单 → 合并 PR（清单第 7 步）→ 回滚演练（第 8 步） |
-| Fly 上的唤醒耗时 | 模拟器里唤醒是本地进程启动（约 1 秒）；Fly 上首次请求预计多等几秒，未实测 | 每次部署的 Summary 都会记录“唤醒后首次请求耗时” |
-| `fly deploy --local-only` 推送到 registry.fly.io、`--rollback` 记录 | 需要真实账号 | 同上，流水线日志可见 |
-| 分支保护阻止红灯合并 | 需要所有者在仓库 Settings 开启（清单第 5 步） | 开启后，任何 `build-test` 失败的 PR 合并按钮会变灰 |
+| `build-test` 红灯时 PR 被挡住 | 规则已开启并经 API 核实（§10.9），但没有专门提交一个红灯 PR 去看合并按钮 | 下次有 PR 的 `build-test` 失败时看合并按钮是否变灰 |
 | 每月实际费用 | 需要运行一段时间 | Fly Dashboard → Billing |
+| invite / hybrid 模式在真实 Fly 上的部署 | 所有者尚未决定开放邀请码（仓库没有 `ACCESS_MODE` / `OWNER_KEY_APPROVED`），线上是 byok；该路径只在模拟器上验证过（§10.6） | 按 README 清单第 9 步 |
 
 ### 10.8 Fly 相关风险
 
@@ -326,6 +324,30 @@
 - **出站流量费用**（§10.4）。
 - **`superfly/flyctl-actions/setup-flyctl@master`**：按 Fly 官方文档用法跟随最新 flyctl；flyctl 行为变化可能让部署失败（失败时线上不变或自动回滚）。
 - **部署 Token 一年过期**（清单第 3 步 `--expiry 8760h`）：过期后部署会在预检失败，线上不受影响，重新生成填入即可。
+
+### 10.9 真实部署验收（2026-12-18）
+
+所有者完成了 README 一次性清单：应用 `lyricstage-spa`、Volume `lyricstage_data` 1 GB sin、GitHub Secret `FLY_API_TOKEN` 与 Variable `FLY_APP`、`main` 分支规则。没有设置 `ACCESS_MODE` / `OWNER_KEY_APPROVED`，所以线上是默认的 byok，不使用所有者的 Gemini Key。
+
+**live demo：<https://lyricstage-spa.fly.dev>**
+
+| 项 | 结果 |
+| --- | --- |
+| 真实合并验证：PR #2 合并进 main（`f7773be`）→ <https://github.com/Anna-SAP/LyricStage_SPA/actions/runs/50386595950> | ✅ `build-test` 通过（1 分 39 秒）→ `deploy` 自动开始并通过（2 分 11 秒）。首次部署：在 runner 上构建镜像，推送到 `registry.fly.io/lyricstage-spa:git-f7773be…`（297 MB），新建 1 个 sin 的 Machine 并挂上 Volume |
+| 部署后检查 | ✅ `/api/health` 的 commit = `f7773be…`；存储可写（Volume 974 MB，剩余 907 MB）；首页；部署检查分享 `qQ-gWNTQ` 的数据 / 音频（Range）/ 页面；额度保护：无凭证调用对齐、无凭证调用翻译、无效邀请码调用翻译都返回 401 |
+| 停机唤醒 | ✅ `fly machine stop` 后第一次请求首页正常，耗时 5 秒；再停一次，第一次请求分享链接正常，耗时 5 秒；之后复查通过 |
+| 回滚演练：手动 Run workflow 勾选 `simulate_health_failure` → <https://github.com/Anna-SAP/LyricStage_SPA/actions/runs/50387720872> | ✅ 运行变红（如预期）。`f7773be…-rollback-drill` 真实上线 → 故意多查的分享 `rollbackDrillMissing` 返回 404，检查失败 → 用上一版本的镜像和当时的 `fly.toml` 执行 `fly deploy --rollback`，29 秒后回滚完成 → 复查回滚后的版本（commit、存储、首页、分享、额度保护）通过 → 退出 1 |
+| 回滚的独立旁证 | ✅ 本会话每 10 秒左右请求一次线上 `/api/health`：21:06:24Z 起 commit 变为 `…-rollback-drill`，21:06:57Z 起回到 `f7773be…` |
+| Volume 持久化 | ✅ 回滚演练结束后（又经历两次换镜像），首次部署时写下的分享 `qQ-gWNTQ` 与演练前写下的 `XAq5L7uB` 的数据 200、音频 Range 206、页面 200 |
+| 单 Machine | ✅ 两次运行都只有 1 个 Machine，部署带 `--ha=false` |
+| `main` 分支规则（GitHub API 核实） | ✅ 规则集 `main` 已启用，作用于默认分支：必须通过 PR 合并、必需检查 `build-test`（GitHub Actions）、禁止强推与删除，没有可绕过规则的角色。规则在 PR #2 合并之前创建 |
+| 流水线日志不含密钥 | ✅ 两次部署日志里 `FLY_API_TOKEN` 只显示为 `***`；按 Fly Token 与 Gemini Key 的格式搜索，0 处匹配 |
+
+说明：
+
+- 这次是首次部署，live demo 从“没有”变为 `f7773be`。“旧版本 → 新版本”的替换在回滚演练里真实发生过一次（`f7773be` → `…-rollback-drill` → 回滚）；下一次普通合并会再走一次。
+- 每次部署都会在旧版本上生成一个“部署检查分享”（几 KB）。建议把 `qQ-gWNTQ` 填进仓库 Variables `HEALTH_SHARE_ID`，以后每次部署都检查第一次部署留下的这条链接。
+- 实际月费还要等运行一段时间看 Fly 账单；推送后的镜像（297 MB）比估算用的 1.1 GB 小，停机 rootfs 那一项只会更低。
 
 ## 11. 阶段二：竖屏裁切修复
 

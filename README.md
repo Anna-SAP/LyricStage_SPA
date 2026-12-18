@@ -1,6 +1,6 @@
 # 词韵 LyricStage
 
-**在线试用：** 尚未部署——完成下方「部署 → 一次性清单」并合并进 main 后，地址为 `https://<FLY_APP>.fly.dev`（默认 <https://lyricstage-spa.fly.dev>），届时替换此行。
+**在线试用：** <https://lyricstage-spa.fly.dev>（Fly.io 新加坡；空闲 15 分钟后停机，停机后第一次打开约需 5 秒。默认 BYOK：AI 功能请填自己的 Gemini API Key）
 
 上传歌词 txt 与音频（或粘贴 Suno 分享链接），由 Gemini 逐字对齐并分析情绪与视觉方向，生成逐字同步的动态歌词视频；支持多图背景轮播（每张图可设焦点与填充方式，竖屏不再切掉主体）、中英双语显示与 AI 翻译、链接分享，以及在浏览器内导出 16:9 / 9:16 视频和 MP3（导出前可预览成片画面）。
 
@@ -226,7 +226,7 @@ curl -L https://fly.io/install.sh | sh
 
 - [ ] **9. 额度保护验收。** 每次部署的健康检查已经自动验证“无凭证 / 无效邀请码调用 AI 必须被拒绝”。你再在浏览器无痕窗口打开 live demo，不填任何 Key 点「生成歌词视频」，应弹出「AI 访问」并说明原因。若之后要开放邀请码模式：仓库 Variables 加 `ACCESS_MODE=invite`（或 `hybrid`）和 `OWNER_KEY_APPROVED=true` → 再 Run workflow 一次；部署后检查会验证无效邀请码被拒（403），不通过则自动回滚到 byok 版本。
 
-- [ ] **10.（建议）** 在 live demo 上生成一个真实分享，把它的 ID 填进仓库 Variables `HEALTH_SHARE_ID`，以后每次部署和回滚都会检查这条链接能打开；把 live demo 地址填到仓库 About 的 Website，并替换本 README 第一行。
+- [ ] **10.（建议）** 在 live demo 上生成一个真实分享，把它的 ID 填进仓库 Variables `HEALTH_SHARE_ID`，以后每次部署和回滚都会检查这条链接能打开；把 live demo 地址填到仓库 About 的 Website。没有真实分享时，可以先填第一次部署自动生成的 `qQ-gWNTQ`。
 
 之后每次合并进 main 都会自动部署。注意：清单第 3 步完成前合并的 PR，`deploy` 会以“部署未配置”失败（线上不受影响），完成后在 Actions 里重新运行即可。
 
