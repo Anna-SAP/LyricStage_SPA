@@ -1,11 +1,23 @@
+import { KeyRound } from 'lucide-react';
+
 interface TopBarProps {
   mode: 'create' | 'player' | 'share';
   onGoCreate: () => void;
   onLoadSample: () => void;
   onScrollGuide: () => void;
+  /** 迁移后新增：打开「AI 访问」窗口（BYOK Key / 邀请码） */
+  onOpenAiAccess?: () => void;
+  aiAccessReady?: boolean;
 }
 
-export function TopBar({ mode, onGoCreate, onLoadSample, onScrollGuide }: TopBarProps) {
+export function TopBar({
+  mode,
+  onGoCreate,
+  onLoadSample,
+  onScrollGuide,
+  onOpenAiAccess,
+  aiAccessReady,
+}: TopBarProps) {
   return (
     <header className="w-full border-b border-white/10 bg-[#0A0A0C]/90 backdrop-blur-md">
       <div className="mx-auto flex max-w-7xl items-center justify-between gap-8 px-6 py-4">
@@ -46,7 +58,22 @@ export function TopBar({ mode, onGoCreate, onLoadSample, onScrollGuide }: TopBar
           </button>
         </nav>
 
-        <div className="flex items-center shrink-0">
+        <div className="flex items-center gap-3 shrink-0">
+          {onOpenAiAccess && (
+            <button
+              type="button"
+              onClick={onOpenAiAccess}
+              aria-label={aiAccessReady ? 'AI 访问（已设置）' : 'AI 访问（未设置）'}
+              className="relative inline-flex items-center gap-1.5 rounded-lg border border-white/15 px-3 py-2 text-xs font-medium text-[#A1A1AA] transition-colors duration-150 hover:bg-white/5 hover:text-[#F4F2ED] whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#E04F33]"
+            >
+              <KeyRound className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">AI 访问</span>
+              <span
+                aria-hidden="true"
+                className={`h-1.5 w-1.5 rounded-full ${aiAccessReady ? 'bg-emerald-400' : 'bg-white/25'}`}
+              />
+            </button>
+          )}
           {mode === 'create' ? (
             <button
               type="button"

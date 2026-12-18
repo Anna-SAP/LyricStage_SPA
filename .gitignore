@@ -8,3 +8,5 @@ coverage/
 !.env.example
 .data/
 
+dist-server/
+.fly-rollback.toml

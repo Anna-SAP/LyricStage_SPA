@@ -1,0 +1,111 @@
+# CLAUDE.md — 词韵 LyricStage 开发约定
+
+本仓库（Anna-SAP/LyricStage_SPA）是 LyricStage 的**唯一事实源**。源仓库 Anna-SAP/LyricStage 只读留档，
+不要再回 Google AI Studio 或源仓库编辑。迁移基线与逐项决策见 [MIGRATION.md](MIGRATION.md)。
+
+- 迁移基线：源仓库 `main` 提交 `89d27dc7d8d8b710456dc3aa584c2d3c3b69f01e`（完整历史已原样迁入本仓库 `main`）
+- 仓库名带 SPA 不代表纯静态：Suno 链接解析、分享链接、API Key 保护都需要服务端，**全栈架构保留**。
+
+## 架构
+
+```
+浏览器 (React 19 + Vite 8 + Tailwind 4)
+  ├─ 上传/预览/微调/轮播/双语显示/渲染/视频导出 —— 全部在浏览器内完成（Canvas + WebCodecs + mp4-muxer + lamejs），不耗 AI token
+  └─ fetch /api/*
+Express 服务端 (server.ts，Node 22)
+  ├─ AI：@google/genai，只在服务端调用 Gemini（对齐 / 自动听写 / 翻译）
+  ├─ Suno 分享链接解析与音频下载（含解密、可选 ffmpeg 转码）
+  ├─ 分享数据持久化（DATA_DIR/shares/<id>/{meta.json,audio.bin}）
+  └─ 临时音频（TEMP_DIR，6 小时自动清理）
+```
+
+### 目录
+
+| 路径 | 内容 |
+| --- | --- |
+| `server.ts` | 服务端入口：路由、Gemini 调用与兜底链、Suno 解析、分享存储 |
+| `server/` | 服务端模块：配置、访问控制与限流、熔断账本、安全日志（迁移后新增） |
+| `src/core/` | 纯逻辑（歌词解析、对齐、均衡换行、双语翻译分批、轮播、Suno 解析），**前后端共用**，不得引用浏览器全局对象 |
+| `src/renderer/` | Canvas 歌词视频渲染器：预览、分享页与导出共用同一渲染器 |
+| `src/export/` | 浏览器端视频/MP3 导出 |
+| `src/components/` | React 组件 |
+| `src/api/` | 前端调用服务端的封装（`aiAccess.ts`：AI 访问凭证、`aiFetch`） |
+| `src/hooks/` · `src/audio/` · `src/types/` | React hooks、音频工具与示例歌曲、类型 |
+| `test/fixtures/` | 测试夹具（歌词样例） |
+| `Dockerfile` · `fly.toml` · `deploy/` | 生产镜像；Fly.io 部署配置；容器入口（Volume 权限）、部署与自动回滚（`fly-deploy.sh`）、部署后健康检查、测试分享脚本 |
+| `.github/workflows/ci-cd.yml` | CI（job `build-test`）与部署到 Fly.io（job `deploy`） |
+| `docs/reference/aistudio/` | 迁移前 AI Studio 对话中的参考截图（不参与构建） |
+
+### 服务端接口
+
+| 方法 | 路径 | 说明 | AI |
+| --- | --- | --- | --- |
+| GET | `/api/health` | 健康检查（含版本与 commit；`?deep=1` 额外检查数据目录与临时目录可写，不可写返回 503） | 否 |
+| GET | `/api/config` | 前端读取访问模式与各项上限（迁移后新增） | 否 |
+| POST | `/api/upload-audio/chunk` | 分片上传音频（每片 512 KB base64） | 否 |
+| GET | `/api/temp-audio/:id` | 读取临时音频（支持 Range） | 否 |
+| POST | `/api/import-suno` | 解析 Suno 分享链接并下载音频/封面 | 否 |
+| POST | `/api/align/start` | 发起异步对齐任务（有歌词：对齐；无歌词：先听写再对齐） | 是 |
+| GET | `/api/align/status/:jobId` | 轮询对齐任务 | 否 |
+| POST | `/api/align` | 同步对齐兜底接口 | 是 |
+| POST | `/api/translate-lyrics` | AI 翻译一批歌词（按 lineIndex 对位） | 是 |
+| POST | `/api/shares` | 生成分享 | 否 |
+| GET | `/api/shares/:id` | 读取分享数据 | 否 |
+| GET | `/api/shares/:id/audio` | 读取分享音频（支持 Range） | 否 |
+
+分享链接格式固定为 `/?share=<id>`，`id` 匹配 `^[A-Za-z0-9_-]{6,32}$`。**不得改变此格式与 meta.json 字段含义**，新字段只能追加且必须对旧数据有默认值。
+
+## 模型分工（不得擅自更换）
+
+| 功能 | 主模型 | 兜底 | 备注 |
+| --- | --- | --- | --- |
+| 有歌词对齐 + 情绪/视觉方向分析（同一次调用） | `gemini-4-hydrogen`（thinking low） | `gemini-3.5-flash-lite`（minimal） | 尝试序列：hydrogen(0ms) → flash-lite(1200ms) → flash-lite(3000ms) → hydrogen(4500ms)；hydrogen 冷却时 flash-lite ×3（0/2000/4000ms） |
+| 无歌词自动听写 | `gemini-3.5-transcribe` | `gemini-4-hydrogen`（medium）→ `gemini-3.5-flash-lite`（minimal） | 听写后再走上面的对齐 |
+| AI 翻译 | `gemini-4-hydrogen`（low） | `gemini-3.5-flash-lite`（minimal） | 尝试序列：hydrogen(0) → flash-lite(900) → hydrogen(2500)；冷却时 flash-lite ×2（0/1500）；结构化 JSON 按 lineIndex 对位 |
+
+- Hydrogen 每日配额冷却：hydrogen 返回 429 且消息含 `PerDay`/`per day` 时，该 Key 冷却 10 分钟，期间跳过 hydrogen。
+- 模型名可由环境变量覆盖（`GEMINI_MODEL_PRIMARY` / `GEMINI_MODEL_FALLBACK` / `GEMINI_MODEL_TRANSCRIBE`），默认值必须保持上表。
+- **如认为必须换模型，停下来向仓库所有者汇报理由，不得自行更换。**
+- Suno 解析、轮播、双语显示、渲染与视频导出不耗 AI token。
+
+## 数据存储
+
+- 分享：`$DATA_DIR/shares/<id>/meta.json` + `audio.bin`。生产环境 `DATA_DIR=/app/.data`，挂载 Fly Volume `lyricstage_data`（目录结构与原版 `.data` 相同），重新部署、停机唤醒不得清空。
+- 临时音频：`$TEMP_DIR`（默认 `$DATA_DIR/temp`），6 小时清理；分片残留 1 小时清理。
+- 用量账本（熔断计数）：`$DATA_DIR/state/`。
+- 前端不使用 IndexedDB；访客自带的 Gemini Key / 邀请码只存在浏览器 sessionStorage（勾选“记住”时 localStorage）。
+
+## 安全红线
+
+- 真实 API Key **绝不**进入仓库、前端产物、日志、截图或 CI 日志。密钥只放部署平台 Secrets。
+- 访客自带 Key（BYOK）只随单次请求经服务端转发：不落盘、不写日志、不放进对齐任务状态。
+- 默认配置不得允许匿名访客无限制消耗所有者的 Key（默认 `ACCESS_MODE=byok`）。
+- 日志只记录：功能、模型、成功/兜底/失败类别、用量类别（owner/byok）、耗时、token 数。**不记录** Key、邀请码、歌词全文、音频内容、模型原始输出。
+
+## 常用命令（bun 为准，npm 亦可）
+
+```bash
+bun install --frozen-lockfile   # 安装（锁定 bun.lock）
+bun run dev                     # 本地开发：Express + Vite 中间件（HMR），http://localhost:3000
+bun run typecheck               # 类型检查（tsc --noEmit）
+bun run test                    # 全部测试（node:test + tsx）
+bun run build                   # 构建前端 dist/ + 服务端 dist-server/server.mjs
+bun run start                   # 生产启动（NODE_ENV=production，服务 dist/）
+```
+
+## 改动约定
+
+- 不从零重写，不改变现有视觉与交互，除非为解除 AI Studio 依赖、保护 API 额度或完成竖屏修复所必需。
+- 均衡换行算法：示例行 “A blue rim, chipped where you used to drink” 不得把 `drink` 单独留在末行；逐字高亮顺序与时机不得改变（见 `src/core/lyricLineLayout.test.ts`）。
+- 双语：逐字对齐只针对原文；译文副行跟随同一时间轴；AI 翻译只补缺失、按行号对位、不覆盖已有译文、不重置已对齐时间轴。
+- 预览、分享、导出必须走同一渲染器，三处一致。
+- 每次改动后跑 `bun run typecheck && bun run test && bun run build`；CI 也跑同样的步骤。
+- 合并进 `main` 即自动部署 live demo（见 `.github/workflows/ci-cd.yml`）；部署后检查失败会自动回滚到上一个成功版本。
+
+## 部署约束（所有者指定，见 MIGRATION.md §10）
+
+- 平台 Fly.io：区域 `sin`，shared-cpu-1x + 1 GB，**只跑一个 Machine**（对齐任务状态在进程内存；部署始终 `--ha=false`）。Volume `lyricstage_data` 挂 `/app/.data`。
+- 每月总成本（机器 + Volume + 出站）≤ $10；预计超限时停下来向所有者汇报，**不得自行升配**（换机型、加内存、加机器、换区域都算）。
+- 空闲停机由应用判断（`server/lifecycle.ts`，`IDLE_SHUTDOWN_MINUTES`）：对齐 / 听写进行中不许停机；新增后台任务时必须用 `activity.beginWork()` 登记。
+- CD 必须保留：部署后检查（`/api/health`、首页、已有分享、额度保护、停机唤醒）+ 失败自动回滚。
+- 额度保护验收前不得公开部署使用所有者 Key 的版本：invite / hybrid 需仓库变量 `OWNER_KEY_APPROVED=true`。`FLY_API_TOKEN` 只在 GitHub Secrets，`GEMINI_API_KEY` 只在 Fly Secrets。

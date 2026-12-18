@@ -1,25 +1,48 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { Loader2, AlertCircle } from 'lucide-react';
+import {
+  ACCESS_CHANGED_EVENT,
+  aiFetch,
+  fetchServerConfig,
+  getCachedServerConfig,
+  hasUsableAiAccess,
+  requestAiAccess,
+  type PublicServerConfig,
+} from './api/aiAccess';
 import { blobToBase64, decodeAudioSummary } from './audio/audioUtils';
+import { AiAccessDialog } from './components/AiAccessDialog';
 import { buildSampleProject } from './audio/sampleSong';
 import { ExportModal } from './components/ExportModal';
 import { TopBar } from './components/TopBar';
 import { UploadStage } from './components/UploadStage';
-import { VideoPlayerStage } from './components/VideoPlayerStage';
 import { applyAlignmentResponse } from './core/alignment';
 import { normalizeLyricPosition } from './core/lyricPosition';
+import { estimateSharePayload } from './core/shareLimits';
 import {
   buildIndexedLyricsPromptPayload,
   parseLyrics,
   resolveBilingualDisplayMode,
 } from './core/lyrics';
-import {
-  exportAudioAsMp3,
-  resolveStandaloneAudioTitle,
-  type AudioExportResult,
-} from './export/audioMp3Exporter';
-import { exportLyricVideo, type VideoExportResult } from './export/videoExporter';
+import type { AudioExportResult } from './export/audioMp3Exporter';
+import type { VideoExportResult } from './export/videoExporter';
 import type { AlignmentApiResponse, LyricVideoProject } from './types/lyricVideo';
+
+// 代码分割：播放页（含背景/时间轴/歌词位置面板）与导出器（mp4-muxer、lamejs）按需加载，
+// 首屏只下载制作台。首屏渲染后在空闲时预取播放页，避免点击时出现额外等待。
+const loadVideoPlayerStage = () => import('./components/VideoPlayerStage');
+const VideoPlayerStage = lazy(() =>
+  loadVideoPlayerStage().then((m) => ({ default: m.VideoPlayerStage })),
+);
+const loadVideoExporter = () => import('./export/videoExporter');
+const loadAudioExporter = () => import('./export/audioMp3Exporter');
+
+function PlayerStageFallback() {
+  return (
+    <div className="mx-auto flex max-w-2xl flex-col items-center justify-center gap-4 py-28 text-center">
+      <Loader2 className="h-7 w-7 animate-spin text-[#E04F33]" />
+    </div>
+  );
+}
 
 async function safeParseApiJson<T>(res: Response, fallbackMsg: string): Promise<T> {
   const raw = await res.text();
@@ -80,6 +103,26 @@ export default function App() {
 
   const objectUrlRef = useRef<string | null>(null);
 
+  // AI 访问（迁移后新增：API 额度保护）
+  const [serverConfig, setServerConfig] = useState<PublicServerConfig | null>(null);
+  const [aiAccessOpen, setAiAccessOpen] = useState(false);
+  const [aiAccessReady, setAiAccessReady] = useState(false);
+  const openAiAccess = useCallback(() => setAiAccessOpen(true), []);
+  const closeAiAccess = useCallback(() => setAiAccessOpen(false), []);
+
+  useEffect(() => {
+    const refresh = () => {
+      const cfg = getCachedServerConfig();
+      setAiAccessReady(Boolean(cfg && !cfg.aiDisabled) && hasUsableAiAccess(cfg));
+    };
+    void fetchServerConfig().then((cfg) => {
+      setServerConfig(cfg);
+      refresh();
+    });
+    window.addEventListener(ACCESS_CHANGED_EVENT, refresh);
+    return () => window.removeEventListener(ACCESS_CHANGED_EVENT, refresh);
+  }, []);
+
   const setManagedAudioBlob = useCallback((blob: Blob) => {
     if (objectUrlRef.current) {
       URL.revokeObjectURL(objectUrlRef.current);
@@ -97,6 +140,20 @@ export default function App() {
         URL.revokeObjectURL(objectUrlRef.current);
       }
     };
+  }, []);
+
+  useEffect(() => {
+    const preload = () => {
+      void loadVideoPlayerStage();
+    };
+    const w = window as Window & {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+    };
+    if (typeof w.requestIdleCallback === 'function') {
+      w.requestIdleCallback(preload, { timeout: 2500 });
+    } else {
+      setTimeout(preload, 1200);
+    }
   }, []);
 
   const handleLoadSample = useCallback(async () => {
@@ -212,6 +269,13 @@ export default function App() {
   const handleSelectAudioFile = async (file: File) => {
     setErrorMessage(null);
     setSunoCoverDataUrl(null);
+    const maxAudioMb = serverConfig?.limits.maxAudioMb;
+    if (maxAudioMb && file.size > maxAudioMb * 1024 * 1024) {
+      setErrorMessage(
+        `音频文件过大（${(file.size / 1024 / 1024).toFixed(1)} MB），本站上限为 ${maxAudioMb} MB，请压缩或截取后再试。`,
+      );
+      return;
+    }
     try {
       const decoded = await decodeAudioSummary(file);
       if (uploadPreviewUrlRef.current) {
@@ -360,6 +424,26 @@ export default function App() {
     setErrorMessage(null);
     setShareUrl(null);
     setShareError(null);
+
+    // 额度保护预检：在上传音频之前就提示缺少凭证 / 超出时长上限
+    const cfg = serverConfig ?? (await fetchServerConfig());
+    if (!hasUsableAiAccess(cfg)) {
+      const msg = cfg?.inviteEnabled
+        ? cfg.byokEnabled
+          ? '生成歌词视频需要调用 AI：请先在右上角「AI 访问」中填写邀请码，或使用你自己的 Gemini API Key。'
+          : '生成歌词视频需要调用 AI：请先在右上角「AI 访问」中填写邀请码。'
+        : '生成歌词视频需要调用 AI：请先在右上角「AI 访问」中填写你自己的 Gemini API Key。';
+      setErrorMessage(msg);
+      requestAiAccess(msg);
+      return;
+    }
+    if (cfg && audioFileState.duration > cfg.limits.maxAudioMinutes * 60) {
+      setErrorMessage(
+        `音频时长约 ${(audioFileState.duration / 60).toFixed(1)} 分钟，超过本站 AI 对齐上限 ${cfg.limits.maxAudioMinutes} 分钟，请截取后再试。`,
+      );
+      return;
+    }
+
     setIsGenerating(true);
 
     try {
@@ -376,7 +460,7 @@ export default function App() {
       setGenerationStage(
         hasUserLyrics ? '正在提交逐字人声对齐任务...' : '正在识别音频歌词并提交对齐任务...',
       );
-      let startResp = await fetch('/api/align/start', {
+      let startResp = await aiFetch('/api/align/start', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -393,7 +477,7 @@ export default function App() {
           { ...audioFileState, serverAudioId: undefined },
           setGenerationStage,
         );
-        startResp = await fetch('/api/align/start', {
+        startResp = await aiFetch('/api/align/start', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -551,27 +635,41 @@ export default function App() {
         }
       }
 
+      const sharePayload = {
+        title: project.title,
+        artist: project.artist,
+        rawLyrics: project.rawLyrics,
+        lyricsSource: project.lyricsSource || 'user',
+        duration: project.duration,
+        lines: project.lines,
+        analysis: project.analysis,
+        timingOffset: project.timingOffset,
+        lyricPosition: normalizeLyricPosition(project.lyricPosition),
+        bilingualDisplayMode: resolveBilingualDisplayMode(
+          project.bilingualDisplayMode,
+          project.lines,
+        ),
+        customBackground: project.customBackground || { type: 'theme' },
+        serverAudioId,
+        mimeType: activeAudioBlob.type || 'audio/mp3',
+      };
+      const shareBody = JSON.stringify(sharePayload);
+      const shareMaxBytes = serverConfig?.limits.shareMaxBytes;
+      if (shareMaxBytes) {
+        const estimate = estimateSharePayload(shareBody, sharePayload.customBackground);
+        if (estimate.metaBytes > shareMaxBytes) {
+          throw new Error(
+            `分享数据约 ${(estimate.metaBytes / 1024 / 1024).toFixed(1)} MB（其中 ${estimate.imageCount} 张背景图约 ${(
+              estimate.imageBytes / 1024 / 1024
+            ).toFixed(1)} MB），超过本站上限 ${(shareMaxBytes / 1024 / 1024).toFixed(1)} MB。请在「更换背景」中减少轮播图片数量后重试。`,
+          );
+        }
+      }
+
       const res = await fetch('/api/shares', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          title: project.title,
-          artist: project.artist,
-          rawLyrics: project.rawLyrics,
-          lyricsSource: project.lyricsSource || 'user',
-          duration: project.duration,
-          lines: project.lines,
-          analysis: project.analysis,
-          timingOffset: project.timingOffset,
-          lyricPosition: normalizeLyricPosition(project.lyricPosition),
-          bilingualDisplayMode: resolveBilingualDisplayMode(
-            project.bilingualDisplayMode,
-            project.lines,
-          ),
-          customBackground: project.customBackground || { type: 'theme' },
-          serverAudioId,
-          mimeType: activeAudioBlob.type || 'audio/mp3',
-        }),
+        body: shareBody,
       });
       const data = await safeParseApiJson<{ sharePath?: string; error?: string }>(
         res,
@@ -617,6 +715,7 @@ export default function App() {
     setErrorMessage(null);
     setIsExportingMp3(true);
     try {
+      const { exportAudioAsMp3, resolveStandaloneAudioTitle } = await loadAudioExporter();
       const resolvedTitle = resolveStandaloneAudioTitle(songTitle, audioFileState.name);
       const mp3Result = await exportAudioAsMp3({
         projectTitle: resolvedTitle,
@@ -646,6 +745,11 @@ export default function App() {
     try {
       const width = exportAspect === '16:9' ? 1280 : 720;
       const height = exportAspect === '16:9' ? 720 : 1280;
+
+      const [{ exportLyricVideo }, { exportAudioAsMp3 }] = await Promise.all([
+        loadVideoExporter(),
+        loadAudioExporter(),
+      ]);
 
       const result = await exportLyricVideo({
         project,
@@ -717,6 +821,8 @@ export default function App() {
         onGoCreate={handleGoCreate}
         onLoadSample={handleLoadSample}
         onScrollGuide={handleScrollGuide}
+        onOpenAiAccess={openAiAccess}
+        aiAccessReady={aiAccessReady}
       />
 
       {mode === 'create' && (
@@ -762,6 +868,7 @@ export default function App() {
               <p className="text-sm text-[#A1A1AA]">正在载入分享的歌词动态视频...</p>
             </div>
           ) : project && activeAudioUrl ? (
+            <Suspense fallback={<PlayerStageFallback />}>
             <VideoPlayerStage
               project={project}
               audioUrl={activeAudioUrl}
@@ -773,6 +880,8 @@ export default function App() {
               shareError={shareError}
               onUpdateProject={(updated) => setProject(updated)}
               onOpenExport={() => {
+                void loadVideoExporter();
+                void loadAudioExporter();
                 setExportResult(null);
                 setExportAudioResult(null);
                 setExportError(null);
@@ -780,6 +889,7 @@ export default function App() {
               }}
               onCreateShareLink={handleCreateShareLink}
             />
+            </Suspense>
           ) : (
             <div className="mx-auto flex max-w-lg flex-col items-center justify-center gap-4 py-24 text-center">
               <AlertCircle className="h-8 w-8 text-red-400" />
@@ -795,6 +905,8 @@ export default function App() {
           )}
         </>
       )}
+
+      <AiAccessDialog open={aiAccessOpen} onOpen={openAiAccess} onClose={closeAiAccess} />
 
       <ExportModal
         open={exportOpen}

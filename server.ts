@@ -2,8 +2,8 @@ import 'dotenv/config';
 import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import type { Server } from 'node:http';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import express from 'express';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
@@ -24,26 +24,175 @@ import {
   isAllowedSunoMediaUrl,
   validateSunoShareUrl,
 } from './src/core/sunoParser.ts';
+import { loadConfig, publicConfig } from './server/config.ts';
+import {
+  AppError,
+  WindowRateLimiter,
+  budgetExhaustedError,
+  createAccessGuards,
+  formatRetryAfter,
+  isAppError,
+  keyFingerprint,
+  resolveAiAccess,
+  type AiCredential,
+} from './server/accessControl.ts';
+import { classifyError, logEvent, redactSecrets } from './server/logger.ts';
+import { ActivityTracker, startIdleMonitor, waitUntilQuiet } from './server/lifecycle.ts';
+import { estimateSharePayload } from './src/core/shareLimits.ts';
 
 const execFileAsync = promisify(execFile);
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
+// ---------------------------------------------------------------------------
+// 配置与目录（迁移后由环境变量决定，见 README「环境变量」）
+// ---------------------------------------------------------------------------
 
-const PORT = Number(process.env.PORT || 3000);
-const SHARES_DIR = path.resolve(__dirname, '.data', 'shares');
-const TEMP_AUDIO_DIR = path.resolve(__dirname, '.data', 'temp');
+const config = loadConfig();
+const { models } = config;
+
+const PORT = config.port;
+const SHARES_DIR = config.sharesDir;
+const TEMP_AUDIO_DIR = config.tempDir;
 fs.mkdirSync(SHARES_DIR, { recursive: true });
 fs.mkdirSync(TEMP_AUDIO_DIR, { recursive: true });
+fs.mkdirSync(config.stateDir, { recursive: true });
 
-const ai = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
-  httpOptions: {
-    headers: {
-      'User-Agent': 'aistudio-build',
+const guards = createAccessGuards(config);
+const BYOK_ALLOWED = config.accessMode === 'byok' || config.accessMode === 'hybrid';
+
+function hasBinary(p: string): boolean {
+  try {
+    return fs.existsSync(p);
+  } catch {
+    return false;
+  }
+}
+const HAS_FFMPEG = hasBinary(config.ffmpegPath);
+const HAS_FFPROBE = hasBinary(config.ffprobePath);
+
+// ---------------------------------------------------------------------------
+// Gemini 会话：所有者 Key（邀请码通道）或访客自带 Key（BYOK，仅存在于本次请求的内存中）
+// ---------------------------------------------------------------------------
+
+interface GeminiSession {
+  client: GoogleGenAI;
+  kind: 'owner' | 'byok';
+  /** 冷却分桶用的不可逆指纹，替代 baseline 的“Key 变化时重置冷却” */
+  fingerprint: string;
+  /** 用于从错误消息中脱敏 */
+  secret: string;
+}
+
+const ownerClients = new Map<string, GoogleGenAI>();
+
+function createGeminiClient(apiKey: string): GoogleGenAI {
+  return new GoogleGenAI({
+    apiKey,
+    httpOptions: {
+      ...(config.geminiBaseUrl ? { baseUrl: config.geminiBaseUrl } : {}),
+      headers: {
+        'User-Agent': 'lyricstage-server',
+      },
     },
-  },
-});
+  });
+}
+
+function createGeminiSession(credential: AiCredential): GeminiSession {
+  if (credential.kind === 'owner') {
+    let client = ownerClients.get(credential.apiKey);
+    if (!client) {
+      ownerClients.clear();
+      client = createGeminiClient(credential.apiKey);
+      ownerClients.set(credential.apiKey, client);
+    }
+    return {
+      client,
+      kind: 'owner',
+      fingerprint: keyFingerprint(credential.apiKey),
+      secret: credential.apiKey,
+    };
+  }
+  return {
+    client: createGeminiClient(credential.apiKey),
+    kind: 'byok',
+    fingerprint: keyFingerprint(credential.apiKey),
+    secret: credential.apiKey,
+  };
+}
+
+/** Hydrogen（主模型）每日配额冷却：按 Key 指纹分桶，语义与 baseline 一致（10 分钟内跳过主模型）。 */
+const primaryDailyCooldownUntil = new Map<string, number>();
+const PRIMARY_DAILY_COOLDOWN_MS = 10 * 60 * 1000;
+
+function isPrimaryOnCooldown(session: GeminiSession): boolean {
+  return Date.now() < (primaryDailyCooldownUntil.get(session.fingerprint) ?? 0);
+}
+
+function startPrimaryCooldown(session: GeminiSession) {
+  primaryDailyCooldownUntil.set(session.fingerprint, Date.now() + PRIMARY_DAILY_COOLDOWN_MS);
+}
+
+function isDailyQuota429(err: unknown): boolean {
+  const status = (err as { status?: number })?.status;
+  const msg = String((err as Error)?.message || '');
+  return (
+    (status === 429 || msg.includes('RESOURCE_EXHAUSTED')) &&
+    (msg.includes('PerDay') || msg.includes('per day'))
+  );
+}
+
+function extractTokenCount(resp: unknown): number {
+  const r = resp as {
+    usageMetadata?: { totalTokenCount?: number };
+    usage?: { total_tokens?: number };
+  };
+  const n = r?.usageMetadata?.totalTokenCount ?? r?.usage?.total_tokens;
+  return typeof n === 'number' && Number.isFinite(n) ? n : 0;
+}
+
+/**
+ * 每一次模型调用都经过这里：所有者 Key 先检查每日熔断，调用后记账并写安全日志
+ * （功能、模型、成功/失败类别、用量类别、耗时、token 数）。
+ */
+async function callGemini<T>(
+  session: GeminiSession,
+  feature: string,
+  model: string,
+  fn: () => Promise<T>,
+): Promise<T> {
+  if (session.kind === 'owner' && guards.ledger.ownerBudgetExhausted(config.limits)) {
+    throw budgetExhaustedError(BYOK_ALLOWED);
+  }
+  const started = Date.now();
+  try {
+    const result = await fn();
+    const tokens = extractTokenCount(result);
+    guards.ledger.recordModelCall(session.kind, tokens);
+    logEvent('ai_call', {
+      feature,
+      model,
+      outcome: 'ok',
+      usage: session.kind,
+      ms: Date.now() - started,
+      tokens,
+    });
+    return result;
+  } catch (err) {
+    guards.ledger.recordModelCall(session.kind, 0);
+    logEvent(
+      'ai_call',
+      {
+        feature,
+        model,
+        outcome: 'error',
+        errorKind: classifyError(err),
+        usage: session.kind,
+        ms: Date.now() - started,
+      },
+      'WARNING',
+    );
+    throw err;
+  }
+}
 
 const VALID_DIRECTIONS = new Set([
   'nocturne_editorial',
@@ -72,6 +221,50 @@ function sanitizeShareId(id: string): string | null {
   return null;
 }
 
+function formatMb(bytes: number): string {
+  return (bytes / 1024 / 1024).toFixed(1);
+}
+
+// ---------------------------------------------------------------------------
+// 临时音频（6 小时清理，与 baseline 一致；另外定时清理残留分片与中间文件）
+// ---------------------------------------------------------------------------
+
+const TEMP_AUDIO_TTL_MS = 6 * 3600 * 1000;
+const TEMP_SCRATCH_TTL_MS = 3600 * 1000;
+
+function cleanupTempDir() {
+  try {
+    const now = Date.now();
+    for (const entry of fs.readdirSync(TEMP_AUDIO_DIR)) {
+      const fullPath = path.join(TEMP_AUDIO_DIR, entry);
+      let st: fs.Stats;
+      try {
+        st = fs.statSync(fullPath);
+      } catch {
+        continue;
+      }
+      if (entry.endsWith('.json')) {
+        if (st.mtimeMs < now - TEMP_AUDIO_TTL_MS) {
+          const base = entry.slice(0, -5);
+          fs.rmSync(fullPath, { force: true });
+          fs.rmSync(path.join(TEMP_AUDIO_DIR, `${base}.bin`), { force: true });
+        }
+      } else if (/^(part_|ds_|suno_|gemini_)/.test(entry)) {
+        if (st.mtimeMs < now - TEMP_SCRATCH_TTL_MS) {
+          fs.rmSync(fullPath, { force: true });
+        }
+      } else if (entry.endsWith('.bin')) {
+        const metaPath = path.join(TEMP_AUDIO_DIR, `${entry.slice(0, -4)}.json`);
+        if (!fs.existsSync(metaPath) && st.mtimeMs < now - TEMP_SCRATCH_TTL_MS) {
+          fs.rmSync(fullPath, { force: true });
+        }
+      }
+    }
+  } catch {
+    // ignore cleanup failures
+  }
+}
+
 function saveTempAudio(buffer: Buffer, mimeType: string, fileName: string): string {
   const id = crypto.randomBytes(8).toString('base64url');
   fs.writeFileSync(path.join(TEMP_AUDIO_DIR, `${id}.bin`), buffer);
@@ -85,23 +278,27 @@ function saveTempAudio(buffer: Buffer, mimeType: string, fileName: string): stri
     }),
   );
   // Opportunistically clean temp audio older than 6 hours
-  try {
-    const cutoff = Date.now() - 6 * 3600 * 1000;
-    for (const entry of fs.readdirSync(TEMP_AUDIO_DIR)) {
-      if (entry.endsWith('.json')) {
-        const metaPath = path.join(TEMP_AUDIO_DIR, entry);
-        const st = fs.statSync(metaPath);
-        if (st.mtimeMs < cutoff) {
-          const base = entry.slice(0, -5);
-          fs.rmSync(metaPath, { force: true });
-          fs.rmSync(path.join(TEMP_AUDIO_DIR, `${base}.bin`), { force: true });
-        }
-      }
-    }
-  } catch {
-    // ignore cleanup failures
-  }
+  cleanupTempDir();
   return id;
+}
+
+function readTempAudio(serverAudioId: unknown): { buffer: Buffer; mimeType?: string } | null {
+  if (typeof serverAudioId !== 'string') return null;
+  const safeId = sanitizeShareId(serverAudioId);
+  if (!safeId) return null;
+  const binPath = path.join(TEMP_AUDIO_DIR, `${safeId}.bin`);
+  const metaPath = path.join(TEMP_AUDIO_DIR, `${safeId}.json`);
+  if (!fs.existsSync(binPath)) return null;
+  const buffer = fs.readFileSync(binPath);
+  let mimeType: string | undefined;
+  if (fs.existsSync(metaPath)) {
+    try {
+      mimeType = JSON.parse(fs.readFileSync(metaPath, 'utf-8')).mimeType;
+    } catch {
+      mimeType = undefined;
+    }
+  }
+  return { buffer, mimeType };
 }
 
 function streamAudioFileWithRange(
@@ -139,6 +336,87 @@ function streamAudioFileWithRange(
   }
 }
 
+/** 用 ffprobe 测量音频时长（秒）；不可用时返回 null，由调用方回退到客户端上报值。 */
+async function probeAudioDurationSec(buffer: Buffer): Promise<number | null> {
+  if (!HAS_FFPROBE) return null;
+  const tmp = path.join(TEMP_AUDIO_DIR, `ds_probe_${crypto.randomBytes(6).toString('hex')}.bin`);
+  try {
+    fs.writeFileSync(tmp, buffer);
+    const { stdout } = await execFileAsync(
+      config.ffprobePath,
+      ['-v', 'error', '-show_entries', 'format=duration', '-of', 'default=nw=1:nk=1', tmp],
+      { timeout: 15000 },
+    );
+    const sec = Number(String(stdout).trim());
+    return Number.isFinite(sec) && sec > 0 ? sec : null;
+  } catch {
+    return null;
+  } finally {
+    fs.rmSync(tmp, { force: true });
+  }
+}
+
+async function assertAudioWithinLimits(buffer: Buffer, clientDuration: unknown) {
+  if (buffer.byteLength > config.limits.maxAudioBytes) {
+    throw new AppError(
+      413,
+      'AUDIO_TOO_LARGE',
+      `音频文件过大（${formatMb(buffer.byteLength)} MB），本站上限为 ${formatMb(config.limits.maxAudioBytes)} MB，请压缩或截取后再试。`,
+    );
+  }
+  const probed = await probeAudioDurationSec(buffer);
+  const reported = Number(clientDuration);
+  const duration = probed ?? (Number.isFinite(reported) && reported > 0 ? reported : 0);
+  if (duration > config.limits.maxAudioSeconds) {
+    throw new AppError(
+      413,
+      'AUDIO_TOO_LONG',
+      `音频时长约 ${(duration / 60).toFixed(1)} 分钟，超过本站 AI 对齐上限 ${(config.limits.maxAudioSeconds / 60).toFixed(0)} 分钟，请截取后再试。`,
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Suno（非 AI 接口）：带超时与体积上限的请求
+// ---------------------------------------------------------------------------
+
+const BROWSER_UA =
+  'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36';
+
+async function fetchWithTimeout(url: string, init: RequestInit, timeoutMs: number): Promise<Response> {
+  return fetch(url, { ...init, signal: AbortSignal.timeout(timeoutMs) });
+}
+
+async function readBodyWithLimit(resp: Response, maxBytes: number): Promise<Buffer> {
+  const declared = Number(resp.headers.get('content-length'));
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    throw new AppError(
+      413,
+      'SUNO_AUDIO_TOO_LARGE',
+      `Suno 音频过大（约 ${formatMb(declared)} MB），超过本站上限 ${formatMb(maxBytes)} MB，可下载后截取再上传。`,
+    );
+  }
+  if (!resp.body) return Buffer.from(await resp.arrayBuffer());
+  const reader = resp.body.getReader();
+  const chunks: Buffer[] = [];
+  let received = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    received += value.byteLength;
+    if (received > maxBytes) {
+      await reader.cancel().catch(() => {});
+      throw new AppError(
+        413,
+        'SUNO_AUDIO_TOO_LARGE',
+        `Suno 音频过大（超过本站上限 ${formatMb(maxBytes)} MB），可下载后截取再上传。`,
+      );
+    }
+    chunks.push(Buffer.from(value));
+  }
+  return Buffer.concat(chunks);
+}
+
 function hasKnownAudioContainerHeader(buf: Buffer): boolean {
   if (buf.byteLength < 12) return false;
   if (buf.subarray(4, 8).toString('ascii') === 'ftyp') return true;
@@ -151,19 +429,22 @@ function hasKnownAudioContainerHeader(buf: Buffer): boolean {
 }
 
 async function decryptSunoMediaBuffer(encrypted: Buffer, clipId: string): Promise<Buffer> {
-  const rightsResp = await fetch('https://studio-api.prod.suno.com/api/mango/rights', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Origin: 'https://suno.com',
-      Referer: 'https://suno.com/',
-      'User-Agent':
-        'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36',
+  const rightsResp = await fetchWithTimeout(
+    'https://studio-api.prod.suno.com/api/mango/rights',
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: 'https://suno.com',
+        Referer: 'https://suno.com/',
+        'User-Agent': BROWSER_UA,
+      },
+      body: JSON.stringify({
+        content_params: { content_id: clipId, content_type: 'clip' },
+      }),
     },
-    body: JSON.stringify({
-      content_params: { content_id: clipId, content_type: 'clip' },
-    }),
-  });
+    config.timeouts.sunoRightsMs,
+  );
   if (!rightsResp.ok) {
     throw new Error(`Suno rights request failed with HTTP ${rightsResp.status}`);
   }
@@ -196,7 +477,7 @@ async function downsampleAudioForAlignment(
   inputBuffer: Buffer,
   inputMime: string,
 ): Promise<{ buffer: Buffer; mimeType: string }> {
-  if (!fs.existsSync('/usr/bin/ffmpeg') || inputBuffer.byteLength < 600 * 1024) {
+  if (!HAS_FFMPEG || inputBuffer.byteLength < 600 * 1024) {
     return { buffer: inputBuffer, mimeType: inputMime };
   }
   const id = crypto.randomBytes(6).toString('hex');
@@ -205,7 +486,7 @@ async function downsampleAudioForAlignment(
   try {
     fs.writeFileSync(tmpIn, inputBuffer);
     await execFileAsync(
-      '/usr/bin/ffmpeg',
+      config.ffmpegPath,
       ['-y', '-i', tmpIn, '-vn', '-ac', '1', '-ar', '24000', '-b:a', '64k', tmpOut],
       { timeout: 30000 },
     );
@@ -228,19 +509,37 @@ interface AlignJobState {
   stage: string;
   result?: unknown;
   error?: string;
+  errorCode?: string;
   statusCode?: number;
   createdAt: number;
+  finishedAt?: number;
+  /** 任务结束后结果是否已被客户端取走（停机前会等它被取走） */
+  delivered?: boolean;
 }
 
 const alignJobs = new Map<string, AlignJobState>();
 
-let hydrogenDailyCooldownUntil = 0;
-let lastSeenGeminiKey = process.env.GEMINI_API_KEY || '';
-
-function formatFriendlyGeminiError(err: unknown): { status: number; message: string } {
+/**
+ * 把错误转换为面向用户的中文提示。AppError（鉴权/限流/熔断/上限）原样透传；
+ * Gemini 错误沿用 baseline 文案，只把指向 AI Studio「Settings > Secrets」的部分换成迁移后的入口。
+ */
+function formatFriendlyGeminiError(
+  err: unknown,
+  kind: 'owner' | 'byok' | null = null,
+  secret?: string,
+): { status: number; message: string; code?: string } {
+  if (isAppError(err)) {
+    return { status: err.status, message: err.message, code: err.code };
+  }
   const errObj = err as { status?: number; message?: string };
-  const rawMsg = String(errObj?.message || err || '');
+  const rawMsg = redactSecrets(String(errObj?.message || err || ''), [secret]);
   const status = typeof errObj?.status === 'number' ? errObj.status : 500;
+  const switchKeyHint =
+    kind === 'byok'
+      ? '或在右上角「AI 访问」中换用已开启计费的 Gemini API Key'
+      : BYOK_ALLOWED
+        ? '或在右上角「AI 访问」中改用你自己的（已开启计费的）Gemini API Key'
+        : '或联系站点管理员';
 
   if (
     status === 503 ||
@@ -250,8 +549,7 @@ function formatFriendlyGeminiError(err: unknown): { status: number; message: str
   ) {
     return {
       status: 503,
-      message:
-        'AI 语音对齐模型当前处于请求高峰期（503），请稍等几秒后再次点击“生成歌词视频”；也可在 Settings > Secrets 中使用已绑定计费的 API Key 以获得更稳定的通道。',
+      message: `AI 语音对齐模型当前处于请求高峰期（503），请稍等几秒后再次点击“生成歌词视频”；${switchKeyHint}以获得更稳定的通道。`,
     };
   }
   if (status === 429 || rawMsg.includes('RESOURCE_EXHAUSTED')) {
@@ -259,23 +557,30 @@ function formatFriendlyGeminiError(err: unknown): { status: number; message: str
     return {
       status: 429,
       message: isDaily
-        ? '当前免费版 Gemini API Key 今日调用配额已用尽（429），请在 Settings > Secrets 中切换已开启计费的 API Key，或等待配额恢复后重试。'
-        : 'AI 接口请求频率暂时受限（429），请稍等几秒后重试，或在 Settings > Secrets 中检查 API Key 配额。',
+        ? `当前 Gemini API Key 今日调用配额已用尽（429），请等待配额恢复后重试，${switchKeyHint}。`
+        : `AI 接口请求频率暂时受限（429），请稍等几秒后重试，${switchKeyHint}。`,
     };
   }
   if (
     status === 403 ||
     rawMsg.includes('PERMISSION_DENIED') ||
-    rawMsg.includes('API_KEY_INVALID')
+    rawMsg.includes('API_KEY_INVALID') ||
+    rawMsg.includes('API key not valid')
   ) {
-    return {
-      status: 403,
-      message: 'Gemini API Key 无效或权限不足，请在 Settings > Secrets 面板检查配置。',
-    };
+    return kind === 'byok'
+      ? {
+          status: 403,
+          code: 'BYOK_KEY_INVALID',
+          message: '你填写的 Gemini API Key 无效或权限不足，请在右上角「AI 访问」中检查后重试。',
+        }
+      : {
+          status: 403,
+          message: '服务器配置的 Gemini API Key 无效或权限不足，请联系站点管理员检查部署环境变量 GEMINI_API_KEY。',
+        };
   }
   return {
     status: status >= 400 && status < 600 ? status : 500,
-    message: rawMsg || '音频对齐服务暂时不可用，请重试。',
+    message: rawMsg ? rawMsg.slice(0, 300) : '音频对齐服务暂时不可用，请重试。',
   };
 }
 
@@ -286,7 +591,11 @@ interface IndexedPromptLineInput {
   tokens?: Array<{ tokenIndex: number; token: string }>;
 }
 
-async function buildAudioPart(compactBuffer: Buffer, safeMime: string): Promise<{
+async function buildAudioPart(
+  session: GeminiSession,
+  compactBuffer: Buffer,
+  safeMime: string,
+): Promise<{
   audioPart: Record<string, unknown>;
   uploadedFileName: string | null;
 }> {
@@ -294,7 +603,7 @@ async function buildAudioPart(compactBuffer: Buffer, safeMime: string): Promise<
     const tempPath = path.join(TEMP_AUDIO_DIR, `gemini_${crypto.randomBytes(6).toString('hex')}.mp3`);
     fs.writeFileSync(tempPath, compactBuffer);
     try {
-      const uploadResult = await ai.files.upload({
+      const uploadResult = await session.client.files.upload({
         file: tempPath,
         config: { mimeType: safeMime },
       });
@@ -324,12 +633,13 @@ async function buildAudioPart(compactBuffer: Buffer, safeMime: string): Promise<
 }
 
 async function transcribeLyricsFromAudio(params: {
+  session: GeminiSession;
   audioPart: Record<string, unknown>;
   duration: number;
   fileName?: string;
   onStage?: (stage: string) => void;
 }): Promise<string> {
-  const { audioPart, duration, fileName, onStage } = params;
+  const { session, audioPart, duration, fileName, onStage } = params;
   const safeDuration =
     typeof duration === 'number' && Number.isFinite(duration) && duration > 0 ? duration : 180;
 
@@ -352,12 +662,15 @@ async function transcribeLyricsFromAudio(params: {
 
   // Primary pass: dedicated audio transcription model (gemini-3.5-transcribe)
   try {
-    const resp = await ai.models.generateContent({
-      model: 'gemini-3.5-transcribe',
-      contents: { parts: [audioPart as never, { text: transcribePrompt }] },
-    });
+    const resp = await callGemini(session, 'transcribe', models.transcribe, () =>
+      session.client.models.generateContent({
+        model: models.transcribe,
+        contents: { parts: [audioPart as never, { text: transcribePrompt }] },
+      }),
+    );
     const formatted = formatRecognizedLyricsText(resp.text ?? '');
     if (formatted) {
+      logEvent('ai_feature', { feature: 'transcribe', model: models.transcribe, outcome: 'success', usage: session.kind });
       return formatted;
     }
     if ((resp.text ?? '').includes('[[NO_LYRICS]]')) {
@@ -368,48 +681,50 @@ async function transcribeLyricsFromAudio(params: {
       throw noLyricsErr;
     }
   } catch (err: unknown) {
-    if ((err as { status?: number })?.status === 422) {
+    if ((err as { status?: number })?.status === 422 || isAppError(err)) {
       throw err;
     }
     lastErr = err;
   }
 
   // Fallback pass: multimodal lyric transcription via gemini-4-hydrogen / gemini-3.5-flash-lite
-  const fallbackModels: Array<{ model: string; level: ThinkingLevel }> =
-    Date.now() < hydrogenDailyCooldownUntil
-      ? [{ model: 'gemini-3.5-flash-lite', level: ThinkingLevel.MINIMAL }]
+  const fallbackModels: Array<{ role: 'primary' | 'fallback'; model: string; level: ThinkingLevel }> =
+    isPrimaryOnCooldown(session)
+      ? [{ role: 'fallback', model: models.fallback, level: ThinkingLevel.MINIMAL }]
       : [
-          { model: 'gemini-4-hydrogen', level: ThinkingLevel.MEDIUM },
-          { model: 'gemini-3.5-flash-lite', level: ThinkingLevel.MINIMAL },
+          { role: 'primary', model: models.primary, level: ThinkingLevel.MEDIUM },
+          { role: 'fallback', model: models.fallback, level: ThinkingLevel.MINIMAL },
         ];
 
   for (const attempt of fallbackModels) {
-    if (attempt.model === 'gemini-4-hydrogen' && Date.now() < hydrogenDailyCooldownUntil) {
+    if (attempt.role === 'primary' && isPrimaryOnCooldown(session)) {
       continue;
     }
     try {
       onStage?.('正在精校音频歌词文本...');
-      const resp = await ai.models.generateContent({
-        model: attempt.model,
-        contents: { parts: [audioPart as never, { text: transcribePrompt }] },
-        config: {
-          systemInstruction:
-            'You are an accurate music lyric transcriber. Output strict JSON containing only the sung vocal lines in their original language.',
-          thinkingConfig: { thinkingLevel: attempt.level },
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              hasVocals: { type: Type.BOOLEAN },
-              lines: {
-                type: Type.ARRAY,
-                items: { type: Type.STRING },
+      const resp = await callGemini(session, 'transcribe', attempt.model, () =>
+        session.client.models.generateContent({
+          model: attempt.model,
+          contents: { parts: [audioPart as never, { text: transcribePrompt }] },
+          config: {
+            systemInstruction:
+              'You are an accurate music lyric transcriber. Output strict JSON containing only the sung vocal lines in their original language.',
+            thinkingConfig: { thinkingLevel: attempt.level },
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                hasVocals: { type: Type.BOOLEAN },
+                lines: {
+                  type: Type.ARRAY,
+                  items: { type: Type.STRING },
+                },
               },
+              required: ['hasVocals', 'lines'],
             },
-            required: ['hasVocals', 'lines'],
           },
-        },
-      });
+        }),
+      );
       const parsed = JSON.parse((resp.text ?? '{}').trim()) as {
         hasVocals?: boolean;
         lines?: string[];
@@ -423,21 +738,16 @@ async function transcribeLyricsFromAudio(params: {
       }
       const formatted = formatRecognizedLyricsText(parsed.lines.join('\n'));
       if (formatted) {
+        logEvent('ai_feature', { feature: 'transcribe', model: attempt.model, outcome: 'fallback_success', usage: session.kind });
         return formatted;
       }
     } catch (err: unknown) {
-      if ((err as { status?: number })?.status === 422) {
+      if ((err as { status?: number })?.status === 422 || isAppError(err)) {
         throw err;
       }
       lastErr = err;
-      const status = (err as { status?: number })?.status;
-      const msg = String((err as Error)?.message || '');
-      if (
-        attempt.model === 'gemini-4-hydrogen' &&
-        (status === 429 || msg.includes('RESOURCE_EXHAUSTED')) &&
-        (msg.includes('PerDay') || msg.includes('per day'))
-      ) {
-        hydrogenDailyCooldownUntil = Date.now() + 10 * 60 * 1000;
+      if (attempt.role === 'primary' && isDailyQuota429(err)) {
+        startPrimaryCooldown(session);
       }
     }
   }
@@ -454,6 +764,7 @@ async function transcribeLyricsFromAudio(params: {
 }
 
 async function performAlignment(params: {
+  session: GeminiSession;
   audioBuffer: Buffer;
   mimeType: string;
   duration: number;
@@ -461,20 +772,7 @@ async function performAlignment(params: {
   fileName?: string;
   onStage?: (stage: string) => void;
 }) {
-  const { audioBuffer, mimeType, duration, indexedLyrics, fileName, onStage } = params;
-  const currentKey = process.env.GEMINI_API_KEY || '';
-  if (!currentKey) {
-    const err = new Error('未检测到 GEMINI_API_KEY，请在 Settings > Secrets 面板配置后再生成。') as Error & {
-      status?: number;
-    };
-    err.status = 503;
-    throw err;
-  }
-
-  if (currentKey !== lastSeenGeminiKey) {
-    lastSeenGeminiKey = currentKey;
-    hydrogenDailyCooldownUntil = 0;
-  }
+  const { session, audioBuffer, mimeType, duration, indexedLyrics, fileName, onStage } = params;
 
   const hasUserLyrics = Array.isArray(indexedLyrics) && indexedLyrics.length > 0;
   onStage?.(hasUserLyrics ? '正在优化音频人声分析轨道...' : '正在准备音频以识别歌词...');
@@ -484,7 +782,7 @@ async function performAlignment(params: {
   const safeDuration =
     typeof duration === 'number' && Number.isFinite(duration) && duration > 0 ? duration : 180;
 
-  const { audioPart, uploadedFileName } = await buildAudioPart(compact.buffer, safeMime);
+  const { audioPart, uploadedFileName } = await buildAudioPart(session, compact.buffer, safeMime);
 
   let effectiveIndexedLyrics = indexedLyrics;
   let recognizedRawLyrics: string | undefined;
@@ -493,6 +791,7 @@ async function performAlignment(params: {
   try {
     if (!hasUserLyrics) {
       recognizedRawLyrics = await transcribeLyricsFromAudio({
+        session,
         audioPart,
         duration: safeDuration,
         fileName,
@@ -547,18 +846,23 @@ async function performAlignment(params: {
 
     const contentsParts: Array<Record<string, unknown>> = [audioPart, { text: promptText }];
 
-    const hydrogenOnCooldown = Date.now() < hydrogenDailyCooldownUntil;
-    const attempts: Array<{ model: string; level: ThinkingLevel; delayMs: number }> = hydrogenOnCooldown
+    const hydrogenOnCooldown = isPrimaryOnCooldown(session);
+    const attempts: Array<{
+      role: 'primary' | 'fallback';
+      model: string;
+      level: ThinkingLevel;
+      delayMs: number;
+    }> = hydrogenOnCooldown
       ? [
-          { model: 'gemini-3.5-flash-lite', level: ThinkingLevel.MINIMAL, delayMs: 0 },
-          { model: 'gemini-3.5-flash-lite', level: ThinkingLevel.MINIMAL, delayMs: 2000 },
-          { model: 'gemini-3.5-flash-lite', level: ThinkingLevel.MINIMAL, delayMs: 4000 },
+          { role: 'fallback', model: models.fallback, level: ThinkingLevel.MINIMAL, delayMs: 0 },
+          { role: 'fallback', model: models.fallback, level: ThinkingLevel.MINIMAL, delayMs: 2000 },
+          { role: 'fallback', model: models.fallback, level: ThinkingLevel.MINIMAL, delayMs: 4000 },
         ]
       : [
-          { model: 'gemini-4-hydrogen', level: ThinkingLevel.LOW, delayMs: 0 },
-          { model: 'gemini-3.5-flash-lite', level: ThinkingLevel.MINIMAL, delayMs: 1200 },
-          { model: 'gemini-3.5-flash-lite', level: ThinkingLevel.MINIMAL, delayMs: 3000 },
-          { model: 'gemini-4-hydrogen', level: ThinkingLevel.LOW, delayMs: 4500 },
+          { role: 'primary', model: models.primary, level: ThinkingLevel.LOW, delayMs: 0 },
+          { role: 'fallback', model: models.fallback, level: ThinkingLevel.MINIMAL, delayMs: 1200 },
+          { role: 'fallback', model: models.fallback, level: ThinkingLevel.MINIMAL, delayMs: 3000 },
+          { role: 'primary', model: models.primary, level: ThinkingLevel.LOW, delayMs: 4500 },
         ];
 
     let lastErr: unknown = null;
@@ -567,7 +871,7 @@ async function performAlignment(params: {
 
     for (let i = 0; i < attempts.length; i += 1) {
       const attempt = attempts[i];
-      if (attempt.model === 'gemini-4-hydrogen' && Date.now() < hydrogenDailyCooldownUntil) {
+      if (attempt.role === 'primary' && isPrimaryOnCooldown(session)) {
         continue;
       }
 
@@ -581,79 +885,81 @@ async function performAlignment(params: {
       }
 
       try {
-        const response = await ai.models.generateContent({
-          model: attempt.model,
-          contents: { parts: contentsParts as never },
-          config: {
-            systemInstruction:
-              'You are a precision vocal forced-alignment and music-video art direction engine. Output strict JSON matching the schema. All timestamps are in seconds as floating-point numbers. Return entries for ALL input lines.',
-            thinkingConfig: { thinkingLevel: attempt.level },
-            responseMimeType: 'application/json',
-            responseSchema: {
-              type: Type.OBJECT,
-              properties: {
-                analysis: {
-                  type: Type.OBJECT,
-                  properties: {
-                    directionId: {
-                      type: Type.STRING,
-                      description:
-                        'One of: nocturne_editorial, kinetic_brutalism, solaris_dreamscape, chrome_pulse, ink_monograph, velvet_cinema',
-                    },
-                    moodLabelZh: {
-                      type: Type.STRING,
-                      description: 'Short 2-6 Chinese character mood summary, e.g. 午夜倾诉',
-                    },
-                    visualRationaleZh: {
-                      type: Type.STRING,
-                      description:
-                        'One concise Chinese sentence explaining why this visual design matches the lyrics and melody.',
-                    },
-                    bpmEstimate: {
-                      type: Type.NUMBER,
-                      description: 'Estimated tempo in BPM.',
-                    },
-                    genreFeelZh: {
-                      type: Type.STRING,
-                      description: 'Short Chinese genre descriptor, e.g. 独立流行 / 抒情民谣',
-                    },
-                    songTitleGuess: {
-                      type: Type.STRING,
-                      description:
-                        'Clean song title inferred from the lyric content and chorus theme (never copy filenames or production tags).',
-                    },
-                  },
-                  required: [
-                    'directionId',
-                    'moodLabelZh',
-                    'visualRationaleZh',
-                    'bpmEstimate',
-                    'genreFeelZh',
-                    'songTitleGuess',
-                  ],
-                },
-                lines: {
-                  type: Type.ARRAY,
-                  items: {
+        const response = await callGemini(session, 'align', attempt.model, () =>
+          session.client.models.generateContent({
+            model: attempt.model,
+            contents: { parts: contentsParts as never },
+            config: {
+              systemInstruction:
+                'You are a precision vocal forced-alignment and music-video art direction engine. Output strict JSON matching the schema. All timestamps are in seconds as floating-point numbers. Return entries for ALL input lines.',
+              thinkingConfig: { thinkingLevel: attempt.level },
+              responseMimeType: 'application/json',
+              responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                  analysis: {
                     type: Type.OBJECT,
                     properties: {
-                      lineIndex: { type: Type.INTEGER },
-                      start: { type: Type.NUMBER },
-                      end: { type: Type.NUMBER },
-                      energyLevel: { type: Type.NUMBER },
-                      tokenStarts: {
-                        type: Type.ARRAY,
-                        items: { type: Type.NUMBER },
+                      directionId: {
+                        type: Type.STRING,
+                        description:
+                          'One of: nocturne_editorial, kinetic_brutalism, solaris_dreamscape, chrome_pulse, ink_monograph, velvet_cinema',
+                      },
+                      moodLabelZh: {
+                        type: Type.STRING,
+                        description: 'Short 2-6 Chinese character mood summary, e.g. 午夜倾诉',
+                      },
+                      visualRationaleZh: {
+                        type: Type.STRING,
+                        description:
+                          'One concise Chinese sentence explaining why this visual design matches the lyrics and melody.',
+                      },
+                      bpmEstimate: {
+                        type: Type.NUMBER,
+                        description: 'Estimated tempo in BPM.',
+                      },
+                      genreFeelZh: {
+                        type: Type.STRING,
+                        description: 'Short Chinese genre descriptor, e.g. 独立流行 / 抒情民谣',
+                      },
+                      songTitleGuess: {
+                        type: Type.STRING,
+                        description:
+                          'Clean song title inferred from the lyric content and chorus theme (never copy filenames or production tags).',
                       },
                     },
-                    required: ['lineIndex', 'start', 'end', 'tokenStarts'],
+                    required: [
+                      'directionId',
+                      'moodLabelZh',
+                      'visualRationaleZh',
+                      'bpmEstimate',
+                      'genreFeelZh',
+                      'songTitleGuess',
+                    ],
+                  },
+                  lines: {
+                    type: Type.ARRAY,
+                    items: {
+                      type: Type.OBJECT,
+                      properties: {
+                        lineIndex: { type: Type.INTEGER },
+                        start: { type: Type.NUMBER },
+                        end: { type: Type.NUMBER },
+                        energyLevel: { type: Type.NUMBER },
+                        tokenStarts: {
+                          type: Type.ARRAY,
+                          items: { type: Type.NUMBER },
+                        },
+                      },
+                      required: ['lineIndex', 'start', 'end', 'tokenStarts'],
+                    },
                   },
                 },
+                required: ['analysis', 'lines'],
               },
-              required: ['analysis', 'lines'],
             },
-          },
-        });
+          }),
+        );
 
         const rawJson = (response.text ?? '{}').trim();
         const parsed = JSON.parse(rawJson);
@@ -706,6 +1012,16 @@ async function performAlignment(params: {
           },
         );
 
+        logEvent('ai_feature', {
+          feature: 'align',
+          model: attempt.model,
+          attempt: i + 1,
+          outcome: i === 0 ? 'success' : 'fallback_success',
+          usage: session.kind,
+          lyricsSource,
+          lineCount: compactInputLines.length,
+        });
+
         return {
           analysis: {
             directionId: dirId,
@@ -722,16 +1038,15 @@ async function performAlignment(params: {
           lyricsSource,
         };
       } catch (err: unknown) {
+        if (isAppError(err)) {
+          throw err;
+        }
         lastErr = err;
         const status = (err as { status?: number })?.status;
         const msg = String((err as Error)?.message || '');
 
-        if (
-          attempt.model === 'gemini-4-hydrogen' &&
-          (status === 429 || msg.includes('RESOURCE_EXHAUSTED')) &&
-          (msg.includes('PerDay') || msg.includes('per day'))
-        ) {
-          hydrogenDailyCooldownUntil = Date.now() + 10 * 60 * 1000;
+        if (attempt.role === 'primary' && isDailyQuota429(err)) {
+          startPrimaryCooldown(session);
           hitHydrogenDaily429 = true;
         }
 
@@ -754,7 +1069,9 @@ async function performAlignment(params: {
 
     if (hitHydrogenDaily429 && lastTransient503Err) {
       const combined = new Error(
-        '主语音对齐模型今日免费配额（20 次/天）已用尽，备用模型当前处于请求高峰（503）。请稍后再试，或在 Settings > Secrets 中切换已开启计费的 API Key。',
+        `主语音对齐模型今日免费配额（20 次/天）已用尽，备用模型当前处于请求高峰（503）。请稍后再试${
+          session.kind === 'byok' ? '，或在右上角「AI 访问」中换用已开启计费的 Gemini API Key' : ''
+        }。`,
       ) as Error & { status?: number };
       combined.status = 503;
       throw combined;
@@ -763,18 +1080,121 @@ async function performAlignment(params: {
     throw lastTransient503Err || lastErr;
   } finally {
     if (uploadedFileName) {
-      ai.files.delete({ name: uploadedFileName }).catch(() => {});
+      session.client.files.delete({ name: uploadedFileName }).catch(() => {});
     }
   }
 }
 
-async function startServer() {
+// ---------------------------------------------------------------------------
+// HTTP 服务
+// ---------------------------------------------------------------------------
+
+function clientIp(req: express.Request): string {
+  return req.ip || req.socket.remoteAddress || 'unknown';
+}
+
+function sendAppError(res: express.Response, err: AppError) {
+  if (err.retryAfterSec) {
+    res.set('Retry-After', String(err.retryAfterSec));
+  }
+  return res.status(err.status).json({ error: err.message, code: err.code });
+}
+
+function rateLimitOrThrow(
+  limiter: WindowRateLimiter,
+  key: string,
+  limit: number,
+  what: string,
+  cost = 1,
+) {
+  const decision = limiter.hit(key, cost);
+  if (!decision.allowed) {
+    throw new AppError(
+      429,
+      'RATE_LIMITED',
+      `${what}过于频繁：每个网络地址每小时最多 ${limit} 次，请 ${formatRetryAfter(decision.retryAfterSec)}后再试。`,
+      decision.retryAfterSec,
+    );
+  }
+}
+
+function parseIndexedLyrics(indexedLyrics: unknown): IndexedPromptLineInput[] {
+  return Array.isArray(indexedLyrics) ? (indexedLyrics as IndexedPromptLineInput[]) : [];
+}
+
+const healthCache: { at: number; data: boolean; temp: boolean } = { at: 0, data: false, temp: false };
+
+function probeWritable(dir: string): boolean {
+  const probe = path.join(dir, '.healthcheck');
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+    const token = `${Date.now()}`;
+    fs.writeFileSync(probe, token);
+    return fs.readFileSync(probe, 'utf-8') === token;
+  } catch {
+    return false;
+  }
+}
+
+/** 数据盘（Fly Volume）剩余空间，只用于部署检查里的容量提示；拿不到时返回 null。 */
+function diskUsage(dir: string): { freeMb: number; totalMb: number } | null {
+  try {
+    const st = fs.statfsSync(dir);
+    const mb = (blocks: number) => Math.round((blocks * st.bsize) / (1024 * 1024));
+    return { freeMb: mb(st.bavail), totalMb: mb(st.blocks) };
+  } catch {
+    return null;
+  }
+}
+
+/** 深度健康检查：数据目录（分享、账本）与临时音频目录都必须可写。结果缓存 30 秒。 */
+function checkStorageWritable(): { data: boolean; temp: boolean } {
+  if (Date.now() - healthCache.at >= 30_000) {
+    healthCache.data = probeWritable(config.stateDir);
+    healthCache.temp = probeWritable(config.tempDir);
+    healthCache.at = Date.now();
+  }
+  return { data: healthCache.data, temp: healthCache.temp };
+}
+
+export async function startServer(): Promise<Server> {
   const app = express();
+  app.disable('x-powered-by');
+  app.set('trust proxy', config.trustProxy);
 
-  app.use(express.json({ limit: '50mb' }));
+  // 生命周期：进行中的请求与对齐任务都算“有活”，有活时不会因空闲退出；健康检查不算活动。
+  const activity = new ActivityTracker();
+  let draining = false;
+  app.use(activity.middleware());
 
-  app.get('/api/health', (_req, res) => {
-    res.json({ ok: true });
+  const uploadLimiter = new WindowRateLimiter(config.limits.uploadChunksPerIpPerHour, 3600_000);
+  const sunoLimiter = new WindowRateLimiter(config.limits.sunoPerIpPerHour, 3600_000);
+  const shareLimiter = new WindowRateLimiter(config.limits.sharesPerIpPerHour, 3600_000);
+
+  app.use(express.json({ limit: config.limits.jsonBodyLimitBytes }));
+
+  app.get('/api/health', (req, res) => {
+    const deep = req.query.deep === '1';
+    const storage = deep ? checkStorageWritable() : undefined;
+    const storageOk = storage ? storage.data && storage.temp : undefined;
+    const ok = deep ? Boolean(storageOk) : true;
+    res.set('Cache-Control', 'no-store');
+    res.status(ok ? 200 : 503).json({
+      ok,
+      version: config.appVersion,
+      commit: config.appCommit,
+      accessMode: config.accessMode,
+      storage: deep ? (storageOk ? 'writable' : 'unavailable') : undefined,
+      dataDir: storage ? (storage.data ? 'writable' : 'unavailable') : undefined,
+      tempDir: storage ? (storage.temp ? 'writable' : 'unavailable') : undefined,
+      disk: deep ? diskUsage(config.dataDir) ?? undefined : undefined,
+      ffmpeg: HAS_FFMPEG,
+    });
+  });
+
+  app.get('/api/config', (_req, res) => {
+    res.set('Cache-Control', 'no-store');
+    res.json(publicConfig(config));
   });
 
   // Chunked binary-safe upload (< 750KB per request) so proxies never hit 413 payload limits
@@ -786,6 +1206,8 @@ async function startServer() {
         !safeId ||
         typeof chunkIndex !== 'number' ||
         typeof totalChunks !== 'number' ||
+        !Number.isInteger(chunkIndex) ||
+        !Number.isInteger(totalChunks) ||
         totalChunks < 1 ||
         chunkIndex < 0 ||
         chunkIndex >= totalChunks ||
@@ -794,8 +1216,29 @@ async function startServer() {
         return res.status(400).json({ error: '音频分片参数无效。' });
       }
 
+      rateLimitOrThrow(
+        uploadLimiter,
+        `upload:${clientIp(req)}`,
+        config.limits.uploadChunksPerIpPerHour,
+        '音频上传',
+      );
+
+      // 每片约 512 KB；按分片数提前拒绝明显超限的文件，避免接收完整文件
+      const MAX_CHUNK_BYTES = 1024 * 1024;
+      if (totalChunks * 512 * 1024 > config.limits.maxAudioBytes + 512 * 1024) {
+        throw new AppError(
+          413,
+          'AUDIO_TOO_LARGE',
+          `音频文件过大（约 ${formatMb(totalChunks * 512 * 1024)} MB），本站上限为 ${formatMb(config.limits.maxAudioBytes)} MB，请压缩或截取后再试。`,
+        );
+      }
+      const chunkBuffer = Buffer.from(chunkBase64, 'base64');
+      if (chunkBuffer.byteLength > MAX_CHUNK_BYTES) {
+        return res.status(400).json({ error: '音频分片过大，请刷新页面后重试。' });
+      }
+
       const partPath = path.join(TEMP_AUDIO_DIR, `part_${safeId}_${chunkIndex}.bin`);
-      fs.writeFileSync(partPath, Buffer.from(chunkBase64, 'base64'));
+      fs.writeFileSync(partPath, chunkBuffer);
 
       if (chunkIndex < totalChunks - 1) {
         return res.json({ complete: false, chunkIndex });
@@ -812,6 +1255,13 @@ async function startServer() {
       }
 
       const merged = Buffer.concat(chunks);
+      if (merged.byteLength > config.limits.maxAudioBytes) {
+        throw new AppError(
+          413,
+          'AUDIO_TOO_LARGE',
+          `音频文件过大（${formatMb(merged.byteLength)} MB），本站上限为 ${formatMb(config.limits.maxAudioBytes)} MB，请压缩或截取后再试。`,
+        );
+      }
       const serverAudioId = saveTempAudio(
         merged,
         typeof mimeType === 'string' ? mimeType : 'audio/mp3',
@@ -824,7 +1274,8 @@ async function startServer() {
         serverAudioUrl: `/api/temp-audio/${serverAudioId}`,
       });
     } catch (err) {
-      console.error('[/api/upload-audio/chunk] error:', err);
+      if (isAppError(err)) return sendAppError(res, err);
+      logEvent('upload_error', { errorKind: classifyError(err) }, 'ERROR');
       return res.status(500).json({ error: '音频分片上传失败，请重试。' });
     }
   });
@@ -850,20 +1301,31 @@ async function startServer() {
       });
     }
 
+    const started = Date.now();
     try {
-      const pageResp = await fetch(validatedUrl.toString(), {
-        redirect: 'follow',
-        headers: {
-          'User-Agent':
-            'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36',
-          Accept: 'text/html,application/xhtml+xml',
+      rateLimitOrThrow(
+        sunoLimiter,
+        `suno:${clientIp(req)}`,
+        config.limits.sunoPerIpPerHour,
+        'Suno 链接解析',
+      );
+
+      const pageResp = await fetchWithTimeout(
+        validatedUrl.toString(),
+        {
+          redirect: 'follow',
+          headers: {
+            'User-Agent': BROWSER_UA,
+            Accept: 'text/html,application/xhtml+xml',
+          },
         },
-      });
+        config.timeouts.sunoPageMs,
+      );
       if (!pageResp.ok) {
         return res.status(502).json({ error: `读取 Suno 页面失败（HTTP ${pageResp.status}）。` });
       }
 
-      const html = await pageResp.text();
+      const html = (await readBodyWithLimit(pageResp, 8 * 1024 * 1024)).toString('utf-8');
       const extracted = extractSunoTrackFromHtml(html, pageResp.url);
 
       if (!extracted.audioUrl || !isAllowedSunoMediaUrl(extracted.audioUrl)) {
@@ -872,19 +1334,25 @@ async function startServer() {
         });
       }
 
-      const audioResp = await fetch(extracted.audioUrl, {
-        headers: {
-          'User-Agent':
-            'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36',
+      const audioResp = await fetchWithTimeout(
+        extracted.audioUrl,
+        {
+          headers: {
+            'User-Agent': BROWSER_UA,
+          },
         },
-      });
+        config.timeouts.sunoAudioMs,
+      );
       if (!audioResp.ok) {
         return res.status(502).json({
           error: `拉取 Suno 音频流失败（HTTP ${audioResp.status}），可尝试下载 MP3 后本地上传。`,
         });
       }
 
-      let rawBuffer: Buffer = Buffer.from(await audioResp.arrayBuffer());
+      let rawBuffer: Buffer = await readBodyWithLimit(
+        audioResp,
+        Math.min(config.timeouts.sunoMaxAudioBytes, config.limits.maxAudioBytes),
+      );
       if (
         extracted.clipId &&
         (extracted.audioEncoding || !hasKnownAudioContainerHeader(rawBuffer))
@@ -902,14 +1370,14 @@ async function startServer() {
       let finalMimeType = 'audio/mp3';
       let finalExt = 'mp3';
 
-      if (needsTranscode && fs.existsSync('/usr/bin/ffmpeg')) {
+      if (needsTranscode && HAS_FFMPEG) {
         const tmpId = crypto.randomBytes(6).toString('hex');
         const tmpIn = path.join(TEMP_AUDIO_DIR, `suno_in_${tmpId}.m4a`);
         const tmpOut = path.join(TEMP_AUDIO_DIR, `suno_out_${tmpId}.mp3`);
         try {
           fs.writeFileSync(tmpIn, rawBuffer);
           await execFileAsync(
-            '/usr/bin/ffmpeg',
+            config.ffmpegPath,
             ['-y', '-i', tmpIn, '-vn', '-c:a', 'libmp3lame', '-b:a', '192k', tmpOut],
             { timeout: 45000 },
           );
@@ -931,9 +1399,9 @@ async function startServer() {
       let coverDataUrl: string | null = null;
       if (extracted.imageUrl && isAllowedSunoMediaUrl(extracted.imageUrl)) {
         try {
-          const imgResp = await fetch(extracted.imageUrl);
+          const imgResp = await fetchWithTimeout(extracted.imageUrl, {}, config.timeouts.sunoCoverMs);
           if (imgResp.ok) {
-            const imgBuf = Buffer.from(await imgResp.arrayBuffer());
+            const imgBuf = await readBodyWithLimit(imgResp, 2 * 1024 * 1024);
             const imgMime = imgResp.headers.get('content-type') || 'image/jpeg';
             if (imgBuf.byteLength < 2 * 1024 * 1024) {
               coverDataUrl = `data:${imgMime};base64,${imgBuf.toString('base64')}`;
@@ -943,6 +1411,8 @@ async function startServer() {
           // Non-fatal
         }
       }
+
+      logEvent('suno_import', { outcome: 'ok', ms: Date.now() - started, transcoded: Boolean(needsTranscode && HAS_FFMPEG) });
 
       return res.json({
         clipId: extracted.clipId,
@@ -956,7 +1426,14 @@ async function startServer() {
         coverDataUrl,
       });
     } catch (err: unknown) {
-      console.error('[/api/import-suno] error:', (err as Error)?.message || err);
+      if (isAppError(err)) return sendAppError(res, err);
+      const kind = classifyError(err);
+      logEvent('suno_import', { outcome: 'error', errorKind: kind, ms: Date.now() - started }, 'WARNING');
+      if (kind === 'timeout') {
+        return res.status(504).json({
+          error: '连接 Suno 超时，请稍后重试或直接上传 MP3 文件。',
+        });
+      }
       return res.status(500).json({
         error: '解析 Suno 链接时发生网络或转码异常，请稍后重试或直接上传 MP3 文件。',
       });
@@ -964,31 +1441,23 @@ async function startServer() {
   });
 
   // Non-blocking async alignment job starter (avoids reverse-proxy 30-60s HTTP timeout HTML errors)
-  app.post('/api/align/start', (req, res) => {
+  app.post('/api/align/start', async (req, res) => {
     try {
+      if (draining) {
+        throw new AppError(503, 'SERVER_RESTARTING', '服务正在更新或进入休眠，请几秒后重新点击生成。', 5);
+      }
       const { serverAudioId, audioBase64, mimeType, duration, indexedLyrics, fileName } =
         req.body ?? {};
 
-      const safeIndexedLyrics: IndexedPromptLineInput[] = Array.isArray(indexedLyrics)
-        ? indexedLyrics
-        : [];
+      const safeIndexedLyrics = parseIndexedLyrics(indexedLyrics);
 
       let audioBuffer: Buffer | null = null;
       let resolvedMime = typeof mimeType === 'string' ? mimeType : 'audio/mp3';
 
-      if (typeof serverAudioId === 'string') {
-        const safeId = sanitizeShareId(serverAudioId);
-        if (safeId) {
-          const binPath = path.join(TEMP_AUDIO_DIR, `${safeId}.bin`);
-          const metaPath = path.join(TEMP_AUDIO_DIR, `${safeId}.json`);
-          if (fs.existsSync(binPath)) {
-            audioBuffer = fs.readFileSync(binPath);
-            if (fs.existsSync(metaPath)) {
-              const meta = JSON.parse(fs.readFileSync(metaPath, 'utf-8'));
-              resolvedMime = meta.mimeType || resolvedMime;
-            }
-          }
-        }
+      const temp = readTempAudio(serverAudioId);
+      if (temp) {
+        audioBuffer = temp.buffer;
+        resolvedMime = temp.mimeType || resolvedMime;
       }
 
       if (!audioBuffer && typeof audioBase64 === 'string' && audioBase64.length >= 16) {
@@ -1001,6 +1470,16 @@ async function startServer() {
           error: '音频未就绪或已过期，请重新选择音频后再试。',
         });
       }
+
+      // 额度保护：先鉴权/限流/熔断，再检查音频上限，最后才创建任务
+      const credential = resolveAiAccess({
+        config,
+        guards,
+        headers: req.headers as Record<string, unknown>,
+        ip: clientIp(req),
+      });
+      await assertAudioWithinLimits(audioBuffer, duration);
+      const session = createGeminiSession(credential);
 
       const jobId = crypto.randomBytes(8).toString('base64url');
       const job: AlignJobState = {
@@ -1020,7 +1499,9 @@ async function startServer() {
         if (v.createdAt < cutoff) alignJobs.delete(k);
       }
 
+      const endWork = activity.beginWork();
       void performAlignment({
+        session,
         audioBuffer,
         mimeType: resolvedMime,
         duration: Number(duration) || 180,
@@ -1034,18 +1515,27 @@ async function startServer() {
           job.status = 'completed';
           job.stage = '对齐完成';
           job.result = result;
+          job.finishedAt = Date.now();
         })
         .catch((err) => {
-          const friendly = formatFriendlyGeminiError(err);
-          console.error('[/api/align/start] job error:', (err as Error)?.message || err);
+          const friendly = formatFriendlyGeminiError(err, session.kind, session.secret);
+          logEvent(
+            'ai_feature',
+            { feature: 'align', outcome: 'failed', errorKind: classifyError(err), usage: session.kind },
+            'WARNING',
+          );
           job.status = 'failed';
           job.statusCode = friendly.status;
+          job.errorCode = friendly.code;
           job.error = friendly.message;
-        });
+          job.finishedAt = Date.now();
+        })
+        .finally(endWork);
 
       return res.status(202).json({ jobId, stage: job.stage });
     } catch (err) {
-      console.error('[/api/align/start] error:', err);
+      if (isAppError(err)) return sendAppError(res, err);
+      logEvent('align_start_error', { errorKind: classifyError(err) }, 'ERROR');
       return res.status(500).json({ error: '创建对齐任务失败，请重试。' });
     }
   });
@@ -1059,36 +1549,32 @@ async function startServer() {
     if (!job) {
       return res.status(404).json({ error: '对齐任务不存在或已过期，请重新生成。' });
     }
+    if (job.status !== 'pending') job.delivered = true;
     return res.json({
       id: job.id,
       status: job.status,
       stage: job.stage,
       result: job.status === 'completed' ? job.result : undefined,
       error: job.status === 'failed' ? job.error : undefined,
+      code: job.status === 'failed' ? job.errorCode : undefined,
       statusCode: job.statusCode,
     });
   });
 
   // Synchronous fallback endpoint (also uses audio downsampling + retry)
   app.post('/api/align', async (req, res) => {
+    let session: GeminiSession | null = null;
     try {
       const { serverAudioId, audioBase64, mimeType, duration, indexedLyrics, fileName } =
         req.body ?? {};
 
-      const safeIndexedLyrics: IndexedPromptLineInput[] = Array.isArray(indexedLyrics)
-        ? indexedLyrics
-        : [];
+      const safeIndexedLyrics = parseIndexedLyrics(indexedLyrics);
 
       let audioBuffer: Buffer | null = null;
-      let resolvedMime = typeof mimeType === 'string' ? mimeType : 'audio/mp3';
+      const resolvedMime = typeof mimeType === 'string' ? mimeType : 'audio/mp3';
 
-      if (typeof serverAudioId === 'string') {
-        const safeId = sanitizeShareId(serverAudioId);
-        if (safeId) {
-          const binPath = path.join(TEMP_AUDIO_DIR, `${safeId}.bin`);
-          if (fs.existsSync(binPath)) audioBuffer = fs.readFileSync(binPath);
-        }
-      }
+      const temp = readTempAudio(serverAudioId);
+      if (temp) audioBuffer = temp.buffer;
       if (!audioBuffer && typeof audioBase64 === 'string' && audioBase64.length >= 16) {
         audioBuffer = Buffer.from(audioBase64, 'base64');
       }
@@ -1096,7 +1582,17 @@ async function startServer() {
         return res.status(400).json({ error: '缺少有效音频数据，请重新选择 MP3 文件。' });
       }
 
+      const credential = resolveAiAccess({
+        config,
+        guards,
+        headers: req.headers as Record<string, unknown>,
+        ip: clientIp(req),
+      });
+      await assertAudioWithinLimits(audioBuffer, duration);
+      session = createGeminiSession(credential);
+
       const result = await performAlignment({
+        session,
         audioBuffer,
         mimeType: resolvedMime,
         duration: Number(duration) || 180,
@@ -1106,25 +1602,19 @@ async function startServer() {
 
       return res.json(result);
     } catch (err: unknown) {
-      const friendly = formatFriendlyGeminiError(err);
-      console.error('[/api/align] error:', (err as Error)?.message || err);
-      return res.status(friendly.status).json({ error: friendly.message });
+      const friendly = formatFriendlyGeminiError(err, session?.kind ?? null, session?.secret);
+      logEvent(
+        'ai_feature',
+        { feature: 'align_sync', outcome: 'failed', errorKind: classifyError(err), usage: session?.kind },
+        'WARNING',
+      );
+      return res.status(friendly.status).json({ error: friendly.message, code: friendly.code });
     }
   });
 
   app.post('/api/translate-lyrics', async (req, res) => {
+    let session: GeminiSession | null = null;
     try {
-      const currentKey = process.env.GEMINI_API_KEY || '';
-      if (!currentKey) {
-        return res.status(503).json({
-          error: '未检测到 GEMINI_API_KEY，请在 Settings > Secrets 面板配置后再使用 AI 翻译。',
-        });
-      }
-      if (currentKey !== lastSeenGeminiKey) {
-        lastSeenGeminiKey = currentKey;
-        hydrogenDailyCooldownUntil = 0;
-      }
-
       const { targetLanguage, fullLyricsContext, lines, knownTranslations } = req.body ?? {};
       const langSpec =
         TRANSLATION_LANGUAGES.find((l) => l.id === targetLanguage) ?? TRANSLATION_LANGUAGES[0];
@@ -1154,6 +1644,15 @@ async function startServer() {
       if (safeTargets.length === 0) {
         return res.status(400).json({ error: '没有可翻译的有效歌词行。' });
       }
+
+      const credential = resolveAiAccess({
+        config,
+        guards,
+        headers: req.headers as Record<string, unknown>,
+        ip: clientIp(req),
+      });
+      const activeSession = createGeminiSession(credential);
+      session = activeSession;
 
       const safeKnown: KnownTranslationPair[] = Array.isArray(knownTranslations)
         ? knownTranslations
@@ -1227,25 +1726,27 @@ async function startServer() {
         required: ['detectedSourceLanguage', 'translations'],
       };
 
-      const hydrogenOnCooldown = Date.now() < hydrogenDailyCooldownUntil;
+      const hydrogenOnCooldown = isPrimaryOnCooldown(activeSession);
       const attempts: Array<{
+        role: 'primary' | 'fallback';
         model: string;
         thinkingLevel: 'low' | 'minimal';
         delayMs: number;
       }> = hydrogenOnCooldown
         ? [
-            { model: 'gemini-3.5-flash-lite', thinkingLevel: 'minimal', delayMs: 0 },
-            { model: 'gemini-3.5-flash-lite', thinkingLevel: 'minimal', delayMs: 1500 },
+            { role: 'fallback', model: models.fallback, thinkingLevel: 'minimal', delayMs: 0 },
+            { role: 'fallback', model: models.fallback, thinkingLevel: 'minimal', delayMs: 1500 },
           ]
         : [
-            { model: 'gemini-4-hydrogen', thinkingLevel: 'low', delayMs: 0 },
-            { model: 'gemini-3.5-flash-lite', thinkingLevel: 'minimal', delayMs: 900 },
-            { model: 'gemini-4-hydrogen', thinkingLevel: 'low', delayMs: 2500 },
+            { role: 'primary', model: models.primary, thinkingLevel: 'low', delayMs: 0 },
+            { role: 'fallback', model: models.fallback, thinkingLevel: 'minimal', delayMs: 900 },
+            { role: 'primary', model: models.primary, thinkingLevel: 'low', delayMs: 2500 },
           ];
 
       let lastErr: unknown = null;
-      for (const attempt of attempts) {
-        if (attempt.model === 'gemini-4-hydrogen' && Date.now() < hydrogenDailyCooldownUntil) {
+      for (let attemptIdx = 0; attemptIdx < attempts.length; attemptIdx += 1) {
+        const attempt = attempts[attemptIdx];
+        if (attempt.role === 'primary' && isPrimaryOnCooldown(activeSession)) {
           continue;
         }
         if (attempt.delayMs > 0) {
@@ -1253,20 +1754,22 @@ async function startServer() {
         }
 
         try {
-          const interaction = await ai.interactions.create({
-            model: attempt.model,
-            input: promptInput,
-            system_instruction: systemInstruction,
-            generation_config: {
-              thinking_level: attempt.thinkingLevel,
-            },
-            store: false,
-            response_format: {
-              type: 'text',
-              mime_type: 'application/json',
-              schema: responseSchema,
-            },
-          });
+          const interaction = await callGemini(activeSession, 'translate', attempt.model, () =>
+            activeSession.client.interactions.create({
+              model: attempt.model,
+              input: promptInput,
+              system_instruction: systemInstruction,
+              generation_config: {
+                thinking_level: attempt.thinkingLevel,
+              },
+              store: false,
+              response_format: {
+                type: 'text',
+                mime_type: 'application/json',
+                schema: responseSchema,
+              },
+            }),
+          );
 
           const jsonText = interaction.output_text?.trim() || '{}';
           const parsed = JSON.parse(jsonText) as {
@@ -1297,6 +1800,16 @@ async function startServer() {
             throw new Error(`翻译返回缺少 ${missing.length} 行译文，请重试。`);
           }
 
+          logEvent('ai_feature', {
+            feature: 'translate',
+            model: attempt.model,
+            attempt: attemptIdx + 1,
+            outcome: attemptIdx === 0 ? 'success' : 'fallback_success',
+            usage: activeSession.kind,
+            targetLanguage: safeTargetLang,
+            lineCount: safeTargets.length,
+          });
+
           return res.json({
             detectedSourceLanguage:
               typeof parsed?.detectedSourceLanguage === 'string'
@@ -1305,15 +1818,14 @@ async function startServer() {
             translations: orderedTranslations,
           });
         } catch (err: unknown) {
+          if (isAppError(err)) {
+            throw err;
+          }
           lastErr = err;
           const status = (err as { status?: number })?.status;
           const msg = String((err as Error)?.message || '');
-          if (
-            attempt.model === 'gemini-4-hydrogen' &&
-            (status === 429 || msg.includes('RESOURCE_EXHAUSTED')) &&
-            (msg.includes('PerDay') || msg.includes('per day'))
-          ) {
-            hydrogenDailyCooldownUntil = Date.now() + 10 * 60 * 1000;
+          if (attempt.role === 'primary' && isDailyQuota429(err)) {
+            startPrimaryCooldown(activeSession);
           }
           const isTransient =
             status === 503 ||
@@ -1330,9 +1842,13 @@ async function startServer() {
 
       throw lastErr || new Error('AI 翻译服务暂时不可用，请重试。');
     } catch (err: unknown) {
-      const friendly = formatFriendlyGeminiError(err);
-      console.error('[/api/translate-lyrics] error:', (err as Error)?.message || err);
-      return res.status(friendly.status).json({ error: friendly.message });
+      const friendly = formatFriendlyGeminiError(err, session?.kind ?? null, session?.secret);
+      logEvent(
+        'ai_feature',
+        { feature: 'translate', outcome: 'failed', errorKind: classifyError(err), usage: session?.kind },
+        'WARNING',
+      );
+      return res.status(friendly.status).json({ error: friendly.message, code: friendly.code });
     }
   });
 
@@ -1359,22 +1875,20 @@ async function startServer() {
         return res.status(400).json({ error: '分享数据不完整。' });
       }
 
+      rateLimitOrThrow(
+        shareLimiter,
+        `share:${clientIp(req)}`,
+        config.limits.sharesPerIpPerHour,
+        '生成分享链接',
+      );
+
       let audioBuffer: Buffer | null = null;
       let resolvedMime = normalizeAudioMimeType(mimeType);
 
-      if (typeof serverAudioId === 'string') {
-        const safeId = sanitizeShareId(serverAudioId);
-        if (safeId) {
-          const binPath = path.join(TEMP_AUDIO_DIR, `${safeId}.bin`);
-          const metaPath = path.join(TEMP_AUDIO_DIR, `${safeId}.json`);
-          if (fs.existsSync(binPath)) {
-            audioBuffer = fs.readFileSync(binPath);
-            if (fs.existsSync(metaPath)) {
-              const meta = JSON.parse(fs.readFileSync(metaPath, 'utf-8'));
-              resolvedMime = meta.mimeType || resolvedMime;
-            }
-          }
-        }
+      const temp = readTempAudio(serverAudioId);
+      if (temp) {
+        audioBuffer = temp.buffer;
+        resolvedMime = temp.mimeType || resolvedMime;
       }
 
       if (!audioBuffer && typeof audioBase64 === 'string') {
@@ -1384,12 +1898,6 @@ async function startServer() {
       if (!audioBuffer) {
         return res.status(400).json({ error: '缺少音频文件，无法生成分享链接。' });
       }
-
-      const id = crypto.randomBytes(6).toString('base64url');
-      const shareFolder = path.join(SHARES_DIR, id);
-      fs.mkdirSync(shareFolder, { recursive: true });
-
-      fs.writeFileSync(path.join(shareFolder, 'audio.bin'), audioBuffer);
 
       const allowedPositions = new Set([
         'center',
@@ -1419,6 +1927,7 @@ async function startServer() {
           ? bilingualDisplayMode
           : 'bilingual';
 
+      const id = crypto.randomBytes(6).toString('base64url');
       const meta = {
         id,
         title: typeof title === 'string' && title.trim() ? title.trim() : '未命名作品',
@@ -1435,12 +1944,32 @@ async function startServer() {
         audioMimeType: resolvedMime,
         createdAt: new Date().toISOString(),
       };
-      fs.writeFileSync(path.join(shareFolder, 'meta.json'), JSON.stringify(meta));
 
-      const baseUrl =
-        process.env.APP_URL && process.env.APP_URL !== 'MY_APP_URL'
-          ? process.env.APP_URL.replace(/\/$/, '')
-          : `${req.protocol}://${req.get('host')}`;
+      // 多图分享体积上限：超限返回 413 与明确的中文提示，而不是 500
+      const metaJson = JSON.stringify(meta);
+      const estimate = estimateSharePayload(metaJson, meta.customBackground);
+      if (estimate.metaBytes > config.limits.shareMaxBytes) {
+        throw new AppError(
+          413,
+          'SHARE_TOO_LARGE',
+          `分享数据约 ${formatMb(estimate.metaBytes)} MB（其中 ${estimate.imageCount} 张背景图约 ${formatMb(
+            estimate.imageBytes,
+          )} MB），超过本站上限 ${formatMb(config.limits.shareMaxBytes)} MB。请在「更换背景」中减少轮播图片数量后重试。`,
+        );
+      }
+
+      const shareFolder = path.join(SHARES_DIR, id);
+      fs.mkdirSync(shareFolder, { recursive: true });
+      fs.writeFileSync(path.join(shareFolder, 'audio.bin'), audioBuffer);
+      fs.writeFileSync(path.join(shareFolder, 'meta.json'), metaJson);
+
+      logEvent('share_created', {
+        imageCount: estimate.imageCount,
+        metaKb: Math.round(estimate.metaBytes / 1024),
+        audioKb: Math.round(audioBuffer.byteLength / 1024),
+      });
+
+      const baseUrl = config.appUrl ?? `${req.protocol}://${req.get('host')}`;
 
       return res.json({
         id,
@@ -1448,7 +1977,8 @@ async function startServer() {
         shareUrl: `${baseUrl}/?share=${id}`,
       });
     } catch (err) {
-      console.error('[/api/shares] POST error:', err);
+      if (isAppError(err)) return sendAppError(res, err);
+      logEvent('share_error', { errorKind: classifyError(err) }, 'ERROR');
       return res.status(500).json({ error: '生成分享链接失败，请重试。' });
     }
   });
@@ -1462,11 +1992,16 @@ async function startServer() {
     if (!fs.existsSync(metaPath)) {
       return res.status(404).json({ error: '该分享作品不存在或已过期。' });
     }
-    const meta = JSON.parse(fs.readFileSync(metaPath, 'utf-8'));
-    return res.json({
-      ...meta,
-      audioUrl: `/api/shares/${id}/audio`,
-    });
+    try {
+      const meta = JSON.parse(fs.readFileSync(metaPath, 'utf-8'));
+      return res.json({
+        ...meta,
+        audioUrl: `/api/shares/${id}/audio`,
+      });
+    } catch (err) {
+      logEvent('share_read_error', { errorKind: classifyError(err) }, 'ERROR');
+      return res.status(500).json({ error: '读取分享作品失败，请稍后重试。' });
+    }
   });
 
   app.get('/api/shares/:id/audio', (req, res) => {
@@ -1485,7 +2020,38 @@ async function startServer() {
     streamAudioFileWithRange(req, res, audioPath, meta.audioMimeType || 'audio/mp3');
   });
 
-  if (process.env.NODE_ENV !== 'production') {
+  // 未知的 /api 路径返回 JSON 404，而不是落到前端 index.html
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: '接口不存在。' });
+  });
+
+  // body 解析错误（如超过 JSON 上限）返回 JSON，而不是 Express 默认的 HTML 错误页
+  app.use(
+    (
+      err: { type?: string; status?: number },
+      req: express.Request,
+      res: express.Response,
+      next: express.NextFunction,
+    ) => {
+      if (!err) return next();
+      if (err.type === 'entity.too.large' || err.status === 413) {
+        const isShare = req.path.startsWith('/api/shares');
+        return res.status(413).json({
+          code: isShare ? 'SHARE_TOO_LARGE' : 'PAYLOAD_TOO_LARGE',
+          error: isShare
+            ? `分享数据超过本站上限 ${formatMb(config.limits.shareMaxBytes)} MB。请在「更换背景」中减少轮播图片数量后重试。`
+            : `请求数据过大（上限 ${formatMb(config.limits.jsonBodyLimitBytes)} MB），请减小文件后重试。`,
+        });
+      }
+      if (err.type === 'entity.parse.failed') {
+        return res.status(400).json({ code: 'BAD_JSON', error: '请求格式无效。' });
+      }
+      logEvent('http_error', { path: req.path, errorKind: classifyError(err) }, 'ERROR');
+      return res.status(500).json({ error: '服务器内部错误，请稍后重试。' });
+    },
+  );
+
+  if (!config.isProduction) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
@@ -1493,15 +2059,95 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else {
-    const distDir = path.resolve(__dirname, 'dist');
-    app.use(express.static(distDir));
+    const distDir = config.staticDir;
+    app.use(
+      '/assets',
+      express.static(path.join(distDir, 'assets'), { immutable: true, maxAge: '365d', fallthrough: false }),
+    );
+    app.use(express.static(distDir, { index: false }));
     app.get('*', (_req, res) => {
+      res.set('Cache-Control', 'no-cache');
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`LyricStage server listening on http://0.0.0.0:${PORT}`);
+  const cleanupTimer = setInterval(cleanupTempDir, 30 * 60 * 1000);
+  cleanupTimer.unref();
+
+  return new Promise((resolve) => {
+    const server = app.listen(PORT, '0.0.0.0', () => {
+      logEvent('server_started', {
+        port: PORT,
+        mode: config.isProduction ? 'production' : 'development',
+        version: config.appVersion,
+        commit: config.appCommit,
+        accessMode: config.accessMode,
+        accessCodes: config.accessCodes.length,
+        ownerKey: config.geminiApiKey ? 'configured' : 'missing',
+        aiDisabled: config.limits.aiDisabled,
+        modelPrimary: models.primary,
+        modelFallback: models.fallback,
+        modelTranscribe: models.transcribe,
+        ffmpeg: HAS_FFMPEG,
+        dataDir: config.dataDir,
+      });
+      for (const warning of config.warnings) {
+        logEvent('config_warning', { message: warning }, 'WARNING');
+      }
+      console.log(`LyricStage server listening on http://0.0.0.0:${PORT}`);
+      resolve(server);
+    });
+
+    // 停机前要等的工作：进行中的对齐任务，以及 2 分钟内结束但结果还没被取走的任务
+    const hasUnfinishedWork = () => {
+      if (activity.snapshot().backgroundWork > 0) return true;
+      const recent = Date.now() - 120_000;
+      for (const job of alignJobs.values()) {
+        if (job.status !== 'pending' && !job.delivered && (job.finishedAt ?? 0) > recent) return true;
+      }
+      return false;
+    };
+
+    const shutdown = async (reason: string) => {
+      if (draining) return;
+      draining = true;
+      const snap = activity.snapshot();
+      logEvent('server_stopping', {
+        signal: reason,
+        inFlight: snap.inFlight,
+        backgroundWork: snap.backgroundWork,
+      });
+      if (config.lifecycle.shutdownGraceSeconds > 0 && hasUnfinishedWork()) {
+        const quiet = await waitUntilQuiet(
+          () => !hasUnfinishedWork(),
+          config.lifecycle.shutdownGraceSeconds * 1000,
+        );
+        logEvent(
+          'server_drained',
+          { waitedForJobs: true, completed: quiet },
+          quiet ? 'INFO' : 'WARNING',
+        );
+      }
+      guards.ledger.flush();
+      server.close(() => process.exit(0));
+      server.closeIdleConnections();
+      setTimeout(() => process.exit(0), 8000).unref();
+    };
+    process.once('SIGTERM', () => void shutdown('SIGTERM'));
+    process.once('SIGINT', () => void shutdown('SIGINT'));
+
+    if (config.lifecycle.idleShutdownMinutes > 0) {
+      startIdleMonitor({
+        tracker: activity,
+        idleMs: config.lifecycle.idleShutdownMinutes * 60_000,
+        onIdle: (snapshot) => {
+          logEvent('idle_shutdown', {
+            idleMinutes: Math.round((snapshot.idleMs / 60_000) * 10) / 10,
+          });
+          void shutdown('idle');
+        },
+      });
+    }
   });
 }
 

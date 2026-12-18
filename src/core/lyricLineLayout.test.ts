@@ -146,7 +146,7 @@ test('short lines never wrap and Chinese translation lines without spaces stay i
 test('all 58 lines of Keep One Chair Beside the Door have zero single-word orphans across top_right and 9:16', () => {
   const samplePath = path.resolve(
     process.cwd(),
-    'public/assets/aistudio/Keep_One_Chair_Beside_the_Door_lyrics_0d1ef6d7.txt',
+    'test/fixtures/lyrics/Keep_One_Chair_Beside_the_Door_lyrics_0d1ef6d7.txt',
   );
   const raw = fs.readFileSync(samplePath, 'utf-8');
   const parsed = parseLyrics(raw).filter((l) => !l.isBlank && !l.isDirective);

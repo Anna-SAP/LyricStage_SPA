@@ -1,15 +1,23 @@
 {
-  "name": "react-example",
+  "name": "lyricstage",
   "private": true,
-  "version": "0.0.0",
+  "version": "1.0.0",
+  "description": "词韵 LyricStage：上传歌词 txt 与音频，生成逐字精确同步、情绪契合的动态歌词视频，支持在线播放、链接分享与视频导出。",
   "type": "module",
+  "engines": {
+    "node": ">=22.12"
+  },
   "scripts": {
     "dev": "tsx server.ts",
-    "start": "node server.ts",
-    "build": "vite build",
+    "build": "vite build && esbuild server.ts --bundle --platform=node --target=node22 --format=esm --packages=external --sourcemap --log-level=warning --outfile=dist-server/server.mjs",
+    "build:client": "vite build",
+    "build:server": "esbuild server.ts --bundle --platform=node --target=node22 --format=esm --packages=external --sourcemap --log-level=warning --outfile=dist-server/server.mjs",
+    "start": "NODE_ENV=production node --enable-source-maps dist-server/server.mjs",
+    "test": "tsx --test \"src/**/*.test.ts\" \"server/**/*.test.ts\"",
+    "typecheck": "tsc --noEmit",
+    "lint": "tsc --noEmit",
     "preview": "vite preview",
-    "clean": "rm -rf dist server.js",
-    "lint": "tsc --noEmit"
+    "clean": "rm -rf dist dist-server"
   },
   "dependencies": {
     "@breezystack/lamejs": "^1.2.7",

@@ -76,7 +76,7 @@ test('enforceRepeatedLineConsistency keeps repeated chorus translations identica
 test('applyTranslationsToRawLyrics and formatBilingualTxtExport preserve directives, blanks, and existing translations', () => {
   const samplePath = path.resolve(
     process.cwd(),
-    'public/assets/aistudio/Keep_One_Chair_Beside_the_Door_lyrics_0d1ef6d7.txt',
+    'test/fixtures/lyrics/Keep_One_Chair_Beside_the_Door_lyrics_0d1ef6d7.txt',
   );
   const raw = fs.readFileSync(samplePath, 'utf-8');
   const parsed = parseLyrics(raw);

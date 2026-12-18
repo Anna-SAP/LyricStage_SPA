@@ -1,0 +1,187 @@
+# 词韵 LyricStage：CI 与自动部署（Fly.io）。
+#
+# CI（job build-test）：每个 PR、每次 push 到 main 都跑——锁定安装、类型检查、全部测试、前端与服务端构建、
+#     生产模式冒烟测试、Docker 镜像构建与冒烟测试（挂数据卷、优雅停机、重启后分享仍可打开）。
+#     任一步失败流水线变红。注意：红灯本身不阻止合并——必须在仓库 Settings 把 build-test 设为 main 的
+#     必需状态检查（见 README「部署」一次性清单第 5 步）。CI 不需要任何真实 API Key：AI 测试走本地模拟的 Gemini。
+#
+# CD（job deploy）：合并进 main（或手动 Run workflow）且 CI 通过后，deploy/fly-deploy.sh 部署到 Fly.io
+#     （sin 单 Machine + Volume）：部署后检查 /api/health、首页、已有分享、额度保护，再做停机唤醒检查；
+#     任一项失败自动回滚到上一个成功版本并让流水线变红。手动运行时勾选 simulate_health_failure 可做回滚演练。
+#
+# 本文件不含任何密钥：FLY_API_TOKEN 只在仓库 Secrets；GEMINI_API_KEY / ACCESS_CODES 只在 Fly Secrets，
+# 流水线既读不到也不会打印它们。
+name: CI/CD
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      simulate_health_failure:
+        description: 回滚演练：新版本照常上线，但部署后健康检查故意失败，验证自动回滚（本次运行会变红，线上回到上一个版本）
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+# 同一个 PR 的新提交会取消旧的 CI；main 上的运行不取消
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  BUN_VERSION: 1.4.4
+  NODE_VERSION: 22
+
+jobs:
+  build-test:
+    name: build-test
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: 安装依赖（bun install --frozen-lockfile）
+        run: bun install --frozen-lockfile
+
+      - name: 类型检查
+        run: bun run typecheck
+
+      - name: 全部测试
+        run: bun run test
+
+      - name: 构建前端与服务端
+        run: bun run build
+
+      - name: 生产模式冒烟测试（bun run start）
+        run: |
+          set -euo pipefail
+          PORT=3100 DATA_DIR="$RUNNER_TEMP/data" APP_COMMIT="$GITHUB_SHA" \
+            bun run start > "$RUNNER_TEMP/server.log" 2>&1 &
+          export HEALTH_CHECK_ATTEMPTS=30 HEALTH_CHECK_DELAY=1
+          bash deploy/health-check.sh http://127.0.0.1:3100 "$GITHUB_SHA"
+          config=$(curl -fsS http://127.0.0.1:3100/api/config)
+          grep -q '"accessMode":"byok"' <<< "$config"
+          echo "生产模式启动正常（默认 ACCESS_MODE=byok）"
+
+      - name: 服务日志
+        if: always()
+        run: cat "$RUNNER_TEMP/server.log" 2>/dev/null || true
+
+      - name: Docker 镜像构建与冒烟测试
+        run: |
+          set -euo pipefail
+          docker build --build-arg APP_COMMIT="$GITHUB_SHA" -t lyricstage:ci .
+          # 与 Fly 相同：数据目录挂一个外部卷（宿主目录归 runner 用户，入口脚本要把它交给容器里的 node 用户）
+          mkdir -p "$RUNNER_TEMP/volume"
+          docker run -d --name lyricstage-ci -p 8080:8080 -v "$RUNNER_TEMP/volume:/app/.data" lyricstage:ci
+          export HEALTH_CHECK_ATTEMPTS=30 HEALTH_CHECK_DELAY=1
+          bash deploy/health-check.sh http://127.0.0.1:8080 "$GITHUB_SHA"
+          health=$(curl -fsS http://127.0.0.1:8080/api/health)
+          grep -q '"ffmpeg":true' <<< "$health"
+          share=$(bash deploy/create-test-share.sh http://127.0.0.1:8080 "$GITHUB_SHA")
+          echo "生成测试分享 $share"
+
+          # 停机（SIGTERM）必须以 0 退出，Fly 才不会把它当崩溃反复重启
+          docker stop lyricstage-ci
+          code=$(docker inspect -f '{{.State.ExitCode}}' lyricstage-ci)
+          [ "$code" = "0" ] || { echo "::error::收到停机信号后退出码为 $code，应为 0"; exit 1; }
+
+          # 重启后（模拟重新部署 / 停机唤醒）同一卷上的分享仍可打开
+          docker start lyricstage-ci
+          SHARE_IDS="$share" bash deploy/health-check.sh http://127.0.0.1:8080 "$GITHUB_SHA"
+          echo "Docker 镜像正常：含 ffmpeg、停机退出码 0、重启后卷上的分享仍可打开"
+
+      - name: 容器日志
+        if: always()
+        run: docker logs lyricstage-ci 2>/dev/null || true
+
+  deploy:
+    name: deploy
+    needs: build-test
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: read
+    # 同一时间只部署一次；排队中的部署不取消，按顺序上线
+    concurrency:
+      group: deploy-production
+      cancel-in-progress: false
+    environment:
+      name: production
+      url: ${{ steps.deploy.outputs.app_url }}
+    env:
+      FLY_APP: ${{ vars.FLY_APP }}
+      APP_URL: ${{ vars.APP_URL }}
+      ACCESS_MODE: ${{ vars.ACCESS_MODE || 'byok' }}
+      OWNER_KEY_APPROVED: ${{ vars.OWNER_KEY_APPROVED }}
+      HEALTH_SHARE_ID: ${{ vars.HEALTH_SHARE_ID }}
+      # 可选的限额覆盖：仓库 Variables 里设置了才传给应用，未设置用默认值
+      AI_DISABLED: ${{ vars.AI_DISABLED }}
+      AI_RATE_LIMIT_PER_IP_PER_HOUR: ${{ vars.AI_RATE_LIMIT_PER_IP_PER_HOUR }}
+      AI_DAILY_LIMIT_PER_CODE: ${{ vars.AI_DAILY_LIMIT_PER_CODE }}
+      AI_DAILY_BUDGET_CALLS: ${{ vars.AI_DAILY_BUDGET_CALLS }}
+      AI_DAILY_BUDGET_TOKENS: ${{ vars.AI_DAILY_BUDGET_TOKENS }}
+      MAX_AUDIO_MB: ${{ vars.MAX_AUDIO_MB }}
+      MAX_AUDIO_MINUTES: ${{ vars.MAX_AUDIO_MINUTES }}
+      SHARE_MAX_MB: ${{ vars.SHARE_MAX_MB }}
+      SUNO_RATE_LIMIT_PER_IP_PER_HOUR: ${{ vars.SUNO_RATE_LIMIT_PER_IP_PER_HOUR }}
+      SHARE_RATE_LIMIT_PER_IP_PER_HOUR: ${{ vars.SHARE_RATE_LIMIT_PER_IP_PER_HOUR }}
+      UPLOAD_CHUNKS_PER_IP_PER_HOUR: ${{ vars.UPLOAD_CHUNKS_PER_IP_PER_HOUR }}
+      IDLE_SHUTDOWN_MINUTES: ${{ vars.IDLE_SHUTDOWN_MINUTES }}
+    steps:
+      - name: 检查部署配置
+        env:
+          HAS_FLY_TOKEN: ${{ secrets.FLY_API_TOKEN != '' }}
+        run: |
+          missing=""
+          [ -n "$FLY_APP" ] || missing="$missing 仓库Variables:FLY_APP"
+          [ "$HAS_FLY_TOKEN" = "true" ] || missing="$missing 仓库Secrets:FLY_API_TOKEN"
+          if [ -n "$missing" ]; then
+            echo "::error title=部署未配置::缺少$missing（见 README「部署」一次性清单）"
+            {
+              echo "## 部署未执行"
+              echo "缺少：\`$missing\`。按 README「部署」一次性清单完成配置后，在 Actions 里重新运行本流水线。"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          echo "配置齐全：app=$FLY_APP accessMode=$ACCESS_MODE"
+
+      # 完整历史：回滚时要取上一个版本当时的 fly.toml
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: superfly/flyctl-actions/setup-flyctl@master
+
+      - name: 查上一次部署成功的提交
+        id: last_good
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci-cd.yml/runs?branch=main&status=success&per_page=30" \
+            --jq '[.workflow_runs[] | select(.event == "push" or .event == "workflow_dispatch") | .head_sha][0] // ""' || true)
+          echo "commit=$sha" >> "$GITHUB_OUTPUT"
+          echo "上一次部署成功的提交：${sha:-无}"
+
+      - name: 部署到 Fly.io（检查失败自动回滚）
+        id: deploy
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+          COMMIT: ${{ github.sha }}
+          LAST_GOOD_COMMIT: ${{ steps.last_good.outputs.commit }}
+          SIMULATE_HEALTH_FAILURE: ${{ inputs.simulate_health_failure && '1' || '0' }}
+        run: bash deploy/fly-deploy.sh

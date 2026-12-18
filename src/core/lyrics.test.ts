@@ -44,7 +44,7 @@ test('tokenizes CJK character-by-character and Latin word-by-word without alteri
 });
 
 test('excludes [bracket] arrangement annotations from sung lyrics while keeping (parentheses) backing vocals', () => {
-  const samplePath = path.resolve(process.cwd(), 'public/assets/aistudio/___lyrics_9f21d23e.txt');
+  const samplePath = path.resolve(process.cwd(), 'test/fixtures/lyrics/___lyrics_9f21d23e.txt');
   const raw = fs.readFileSync(samplePath, 'utf-8');
   const parsed = parseLyrics(raw);
 
@@ -187,7 +187,7 @@ test('splitBilingualLyricLine and parseLyrics handle standard, single-lang, mult
 test('parses attached Keep_One_Chair_Beside_the_Door bilingual fixture cleanly', () => {
   const samplePath = path.resolve(
     process.cwd(),
-    'public/assets/aistudio/Keep_One_Chair_Beside_the_Door_bilingual_lyrics_15854348.txt',
+    'test/fixtures/lyrics/Keep_One_Chair_Beside_the_Door_bilingual_lyrics_15854348.txt',
   );
   const raw = fs.readFileSync(samplePath, 'utf-8');
   const parsed = parseLyrics(raw);

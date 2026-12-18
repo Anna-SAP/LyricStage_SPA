@@ -1,5 +1,7 @@
 import { useCallback, useRef, useState } from 'react';
+import { aiFetch } from '../api/aiAccess';
 import {
+  createFetchTranslateBatch,
   planTranslationBatches,
   runBatchedLyricTranslation,
   type BatchTranslateProgress,
@@ -8,6 +10,9 @@ import {
 import type { AlignedLine, ParsedLine } from '../types/lyricVideo';
 
 type LineLike = ParsedLine | AlignedLine;
+
+// 翻译请求附带「AI 访问」凭证（BYOK Key / 邀请码），并在需要凭证时自动打开「AI 访问」窗口
+const fetchTranslateBatchWithAccess = createFetchTranslateBatch(aiFetch);
 
 export interface LyricTranslationController<TSnapshot> {
   targetLanguage: TranslationTargetLanguage;
@@ -88,6 +93,7 @@ export function useLyricTranslation<TSnapshot>(): LyricTranslationController<TSn
           overwriteExisting,
           initialCachedTranslations: partialCacheRef.current,
           signal: controller.signal,
+          fetchBatch: fetchTranslateBatchWithAccess,
           onProgress: (nextProgress) => setProgress(nextProgress),
           onBatchComplete: (acc) => {
             partialCacheRef.current = new Map(acc);
