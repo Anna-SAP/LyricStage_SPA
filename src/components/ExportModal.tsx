@@ -1,6 +1,101 @@
-import { Download, Loader2, X, CheckCircle2, AlertCircle } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { Download, Loader2, X, CheckCircle2, AlertCircle, TriangleAlert } from 'lucide-react';
+import { getAudioEnergyAtTime } from '../audio/audioUtils';
+import { normalizeBackgroundImages } from '../core/backgroundCarousel';
+import {
+  findHeavilyCroppedImages,
+  getFrameSizeForAspect,
+  updateBackgroundImageFraming,
+} from '../core/backgroundFraming';
 import type { AudioExportResult } from '../export/audioMp3Exporter';
 import type { VideoExportResult } from '../export/videoExporter';
+import { useLoadedImages } from '../hooks/useLoadedImages';
+import { renderLyricVideoFrame } from '../renderer/lyricVideoRenderer';
+import type { LyricVideoProject } from '../types/lyricVideo';
+
+/** 预览默认停在第一句歌词的中间，能同时看到背景构图与歌词排版 */
+function getDefaultPreviewTime(project: LyricVideoProject): number {
+  const first = project.lines.find(
+    (l) => !l.isBlank && !l.isDirective && l.tokens.some((t) => t.isSpeakable),
+  );
+  const duration = Math.max(0, project.duration);
+  if (!first) return Math.min(duration, 1);
+  const t = (first.start + first.end) / 2 + (project.timingOffset || 0);
+  return Math.max(0, Math.min(duration, t));
+}
+
+function formatSeconds(t: number): string {
+  const m = Math.floor(t / 60);
+  const s = Math.floor(t % 60);
+  return `${m}:${String(s).padStart(2, '0')}`;
+}
+
+function ExportFramePreview({
+  project,
+  peaks,
+  aspect,
+  images,
+}: {
+  project: LyricVideoProject;
+  peaks: number[];
+  aspect: '16:9' | '9:16';
+  images: Array<HTMLImageElement | null>;
+}) {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [time, setTime] = useState(() => getDefaultPreviewTime(project));
+  const frame = getFrameSizeForAspect(aspect);
+  const duration = Math.max(0.1, project.duration);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    const ctx = canvas?.getContext('2d');
+    if (!canvas || !ctx) return;
+    // 按导出分辨率渲染，与导出时逐帧调用的是同一个渲染函数
+    canvas.width = frame.width;
+    canvas.height = frame.height;
+    renderLyricVideoFrame({
+      ctx,
+      width: frame.width,
+      height: frame.height,
+      project,
+      currentTime: time,
+      audioEnergy: getAudioEnergyAtTime(peaks, duration, time),
+      peaks,
+      backgroundImages: images,
+    });
+  }, [project, peaks, images, time, frame.width, frame.height, duration]);
+
+  return (
+    <div className="space-y-2">
+      <div className="flex items-center justify-between text-xs text-[#A1A1AA]">
+        <span className="font-medium">成片预览（{frame.width}×{frame.height}）</span>
+        <span className="font-mono tabular-nums">{formatSeconds(time)}</span>
+      </div>
+      <div className="flex justify-center rounded-lg bg-[#0A0A0C] p-2">
+        <canvas
+          ref={canvasRef}
+          data-testid="export-frame-preview"
+          data-aspect={aspect}
+          aria-label={`导出画面预览，${aspect === '9:16' ? '9:16 竖屏' : '16:9 横屏'}`}
+          className={aspect === '9:16' ? 'block h-[300px] w-auto rounded' : 'block h-auto w-full rounded'}
+        />
+      </div>
+      <label htmlFor="export-preview-time" className="sr-only">
+        预览时间点
+      </label>
+      <input
+        id="export-preview-time"
+        type="range"
+        min={0}
+        max={duration}
+        step={0.1}
+        value={Math.min(duration, time)}
+        onChange={(e) => setTime(Number(e.target.value))}
+        className="w-full accent-[#E04F33] cursor-pointer"
+      />
+    </div>
+  );
+}
 
 interface ExportModalProps {
   open: boolean;
@@ -8,6 +103,10 @@ interface ExportModalProps {
   progress: number;
   stageLabel: string;
   aspect: '16:9' | '9:16';
+  /** 用于导出前的单帧预览与裁切检查；为空时不显示预览 */
+  project?: LyricVideoProject | null;
+  peaks?: number[];
+  onUpdateProject?: (updated: LyricVideoProject) => void;
   result: VideoExportResult | null;
   audioResult?: AudioExportResult | null;
   error: string | null;
@@ -24,6 +123,9 @@ export function ExportModal({
   progress,
   stageLabel,
   aspect,
+  project,
+  peaks,
+  onUpdateProject,
   result,
   audioResult,
   error,
@@ -33,7 +135,21 @@ export function ExportModal({
   onDownloadResult,
   onClose,
 }: ExportModalProps) {
+  const bgItems = open && project ? normalizeBackgroundImages(project.customBackground) : [];
+  const bgImages = useLoadedImages(bgItems.map((item) => item.dataUrl));
+
   if (!open) return null;
+
+  const showPreview = Boolean(project) && !isExporting && !result;
+  const cropWarnings =
+    project && showPreview
+      ? findHeavilyCroppedImages(
+          project.customBackground,
+          bgImages.map((img) => (img ? { width: img.naturalWidth, height: img.naturalHeight } : null)),
+          aspect,
+        )
+      : [];
+  const aspectName = aspect === '9:16' ? '9:16 竖屏' : '16:9 横屏';
 
   const percent = Math.round(progress * 100);
 
@@ -44,7 +160,7 @@ export function ExportModal({
       aria-labelledby="export-dialog-title"
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
     >
-      <div className="w-full max-w-md rounded-xl border border-white/15 bg-[#121216] p-6 shadow-2xl">
+      <div className="max-h-[94vh] w-full max-w-md overflow-y-auto rounded-xl border border-white/15 bg-[#121216] p-6 shadow-2xl">
         <div className="flex items-center justify-between">
           <h2 id="export-dialog-title" className="font-display text-lg font-semibold text-[#F4F2ED]">
             导出视频文件
@@ -95,6 +211,63 @@ export function ExportModal({
                 </button>
               </div>
             </div>
+
+            {project && showPreview && (
+              <ExportFramePreview
+                project={project}
+                peaks={peaks ?? []}
+                aspect={aspect}
+                images={bgImages}
+              />
+            )}
+
+            {project && cropWarnings.length > 0 && (
+              <div
+                role="alert"
+                data-testid="export-crop-warning"
+                className="space-y-2 rounded-lg border border-amber-500/35 bg-amber-950/25 p-3 text-xs text-amber-100"
+              >
+                <div className="flex items-start gap-2">
+                  <TriangleAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
+                  <div className="space-y-1">
+                    <div>
+                      {aspectName}下有 {cropWarnings.length} 张背景图会被裁掉超过 40%，画面主体可能出框：
+                    </div>
+                    <ul className="list-disc pl-4 text-amber-200/85">
+                      {cropWarnings.map((w) => (
+                        <li key={w.id} className="truncate">
+                          #{w.index + 1} {w.label} · 裁掉 {Math.round(w.cropFraction * 100)}%
+                        </li>
+                      ))}
+                    </ul>
+                    <div className="text-amber-200/70">
+                      可在“更换背景”里拖动焦点，或改用模糊填充完整保留整张图。
+                    </div>
+                  </div>
+                </div>
+                {onUpdateProject && project.customBackground && (
+                  <div className="flex justify-end">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        project.customBackground &&
+                        onUpdateProject({
+                          ...project,
+                          customBackground: updateBackgroundImageFraming(
+                            project.customBackground,
+                            cropWarnings.map((w) => w.id),
+                            { fit: 'contain_blur' },
+                          ),
+                        })
+                      }
+                      className="rounded-lg bg-amber-500/90 px-3 py-1.5 text-xs font-semibold text-[#1A1206] hover:bg-amber-400 cursor-pointer"
+                    >
+                      一键改用模糊填充
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
 
             {error && (
               <div className="flex items-start gap-2 rounded-lg border border-red-500/30 bg-red-950/30 p-3 text-xs text-red-200">

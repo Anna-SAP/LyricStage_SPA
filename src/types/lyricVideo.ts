@@ -78,10 +78,24 @@ export interface AlignmentApiResponse {
   lyricsSource?: LyricsSource;
 }
 
+/**
+ * 背景图填充方式（缺省为 cover，兼容旧数据）：
+ * - cover：铺满画面，按焦点裁切
+ * - contain_blur：完整显示原图，空白处用同一张图放大、模糊、压暗填充
+ * - contain_solid：完整显示原图，空白处用纯色填充
+ */
+export type BackgroundFitMode = 'cover' | 'contain_blur' | 'contain_solid';
+
 export interface BackgroundImageItem {
   id: string;
   dataUrl: string;
   fileName?: string;
+  /** 焦点横坐标（0 = 最左，1 = 最右），缺省 0.5。旧数据没有该字段，按居中处理。 */
+  focalX?: number;
+  /** 焦点纵坐标（0 = 最上，1 = 最下），缺省 0.5。 */
+  focalY?: number;
+  /** 填充方式，缺省 cover。 */
+  fit?: BackgroundFitMode;
 }
 
 export type CarouselTransitionType =

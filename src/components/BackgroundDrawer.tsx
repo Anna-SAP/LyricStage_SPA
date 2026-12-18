@@ -17,7 +17,9 @@ import {
   MIN_CAROUSEL_INTERVAL_SEC,
   normalizeBackgroundImages,
 } from '../core/backgroundCarousel';
+import { resolveImageFraming } from '../core/backgroundFraming';
 import type { BackgroundImageItem, CustomBackground } from '../types/lyricVideo';
+import { BackgroundFramingEditor, FIT_MODE_OPTIONS } from './BackgroundFramingEditor';
 
 interface BackgroundDrawerProps {
   open: boolean;
@@ -90,6 +92,7 @@ export function BackgroundDrawer({
   const [imageError, setImageError] = useState<string | null>(null);
   const [isProcessingImages, setIsProcessingImages] = useState(false);
   const keepImageTabOnEmptyRef = useRef(false);
+  const [selectedImageId, setSelectedImageId] = useState<string | null>(null);
 
   useEffect(() => {
     if (keepImageTabOnEmptyRef.current && customBackground.type === 'theme') {
@@ -105,6 +108,11 @@ export function BackgroundDrawer({
   if (!open) return null;
 
   const currentImages = normalizeBackgroundImages(customBackground);
+  const selectedIndex = Math.max(
+    0,
+    currentImages.findIndex((item) => item.id === selectedImageId),
+  );
+  const selectedImage = currentImages[selectedIndex] ?? null;
   const currentScrim = customBackground.type === 'image' ? customBackground.scrimOpacity : 0.48;
   const currentBlur = customBackground.type === 'image' ? customBackground.blurPx : 0;
   const currentInterval =
@@ -428,20 +436,41 @@ export function BackgroundDrawer({
             >
               {currentImages.map((item, idx) => {
                 const labelName = item.fileName || `图片 ${idx + 1}`;
+                const isSelected = idx === selectedIndex;
+                const itemFraming = resolveImageFraming(item);
                 return (
                   <div
                     key={item.id}
-                    className="group overflow-hidden rounded-lg border border-white/10 bg-[#0A0A0C]"
+                    className={`group overflow-hidden rounded-lg border bg-[#0A0A0C] ${
+                      isSelected ? 'border-[#E04F33]' : 'border-white/10'
+                    }`}
                   >
                     <div className="relative aspect-video w-full overflow-hidden bg-black/40">
                       <img
                         src={item.dataUrl}
                         alt={labelName}
-                        className="h-full w-full object-cover"
+                        className={`h-full w-full ${itemFraming.fit === 'cover' ? 'object-cover' : 'object-contain'}`}
+                        style={
+                          itemFraming.fit === 'cover'
+                            ? { objectPosition: `${itemFraming.focalX * 100}% ${itemFraming.focalY * 100}%` }
+                            : undefined
+                        }
                       />
-                      <span className="absolute left-2 top-2 rounded bg-black/70 px-1.5 py-0.5 font-mono text-[10px] text-[#F4F2ED]">
+                      <button
+                        type="button"
+                        aria-label={`调整构图 ${labelName}`}
+                        aria-pressed={isSelected}
+                        onClick={() => setSelectedImageId(item.id)}
+                        className="absolute inset-0 cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[#E04F33]"
+                      />
+                      <span className="pointer-events-none absolute left-2 top-2 rounded bg-black/70 px-1.5 py-0.5 font-mono text-[10px] text-[#F4F2ED]">
                         #{idx + 1}
                       </span>
+                      {itemFraming.fit !== 'cover' && (
+                        <span className="pointer-events-none absolute bottom-1.5 left-2 rounded bg-black/70 px-1.5 py-0.5 text-[10px] text-[#F4F2ED]">
+                          {FIT_MODE_OPTIONS.find((o) => o.id === itemFraming.fit)?.label}
+                        </span>
+                      )}
                       <button
                         type="button"
                         aria-label={`移除背景图片 ${labelName}`}
@@ -485,6 +514,17 @@ export function BackgroundDrawer({
                 );
               })}
             </div>
+          )}
+
+          {customBackground.type === 'image' && selectedImage && (
+            <BackgroundFramingEditor
+              key={selectedImage.id}
+              customBackground={customBackground}
+              item={selectedImage}
+              index={selectedIndex}
+              imageCount={currentImages.length}
+              onChange={onChange}
+            />
           )}
 
           {customBackground.type === 'image' && currentImages.length > 0 && (

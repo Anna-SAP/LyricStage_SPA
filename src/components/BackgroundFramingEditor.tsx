@@ -1,0 +1,302 @@
+import { useEffect, useRef, type KeyboardEvent, type PointerEvent } from 'react';
+import { Crosshair, RotateCcw } from 'lucide-react';
+import {
+  CROP_WARNING_THRESHOLD,
+  estimateCoverCropFraction,
+  getFrameSizeForAspect,
+  getVisibleImageRegion,
+  resolveImageFraming,
+  updateBackgroundImageFraming,
+  type FrameAspect,
+} from '../core/backgroundFraming';
+import { renderBackgroundImagePreview } from '../renderer/lyricVideoRenderer';
+import { useLoadedImages } from '../hooks/useLoadedImages';
+import type {
+  BackgroundFitMode,
+  BackgroundImageItem,
+  CustomBackground,
+} from '../types/lyricVideo';
+
+export const FIT_MODE_OPTIONS: ReadonlyArray<{ id: BackgroundFitMode; label: string; hint: string }> = [
+  { id: 'cover', label: '裁切铺满', hint: '按焦点裁切并铺满画面' },
+  { id: 'contain_blur', label: '模糊填充', hint: '完整显示整张图，留边用同一张图放大模糊压暗填充' },
+  { id: 'contain_solid', label: '纯色留边', hint: '完整显示整张图，留边为深色' },
+];
+
+const ASPECTS: ReadonlyArray<{ aspect: FrameAspect; label: string; cssWidth: number }> = [
+  { aspect: '9:16', label: '9:16 竖屏', cssWidth: 117 },
+  { aspect: '16:9', label: '16:9 横屏', cssWidth: 256 },
+];
+
+function roundFocal(v: number): number {
+  return Math.round(Math.max(0, Math.min(1, v)) * 1000) / 1000;
+}
+
+function FramePreview({
+  aspect,
+  label,
+  cssWidth,
+  image,
+  item,
+  scrimOpacity,
+  blurPx,
+}: {
+  aspect: FrameAspect;
+  label: string;
+  cssWidth: number;
+  image: HTMLImageElement | null;
+  item: BackgroundImageItem;
+  scrimOpacity: number;
+  blurPx: number;
+}) {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const frame = getFrameSizeForAspect(aspect);
+  const cssHeight = Math.round((cssWidth * frame.height) / frame.width);
+  const framing = resolveImageFraming(item);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    const ctx = canvas?.getContext('2d');
+    if (!canvas || !ctx) return;
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    canvas.width = Math.round(cssWidth * dpr);
+    canvas.height = Math.round(cssHeight * dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    renderBackgroundImagePreview({
+      ctx,
+      width: cssWidth,
+      height: cssHeight,
+      image,
+      item: framing,
+      scrimOpacity,
+      // 虚化半径按导出分辨率换算，小预览里看到的程度与成片一致
+      blurPx: (blurPx * cssWidth) / frame.width,
+    });
+  }, [image, framing.focalX, framing.focalY, framing.fit, scrimOpacity, blurPx, cssWidth, cssHeight, frame.width]);
+
+  const crop =
+    image && framing.fit === 'cover'
+      ? estimateCoverCropFraction(image.naturalWidth, image.naturalHeight, frame.width, frame.height)
+      : 0;
+  const heavy = crop > CROP_WARNING_THRESHOLD;
+
+  return (
+    <figure className="flex flex-col items-center gap-1.5">
+      <canvas
+        ref={canvasRef}
+        data-testid={`bg-framing-preview-${aspect === '9:16' ? 'portrait' : 'landscape'}`}
+        aria-label={`${label}背景预览`}
+        style={{ width: cssWidth, height: cssHeight }}
+        className="rounded-md border border-white/10 bg-[#09090B]"
+      />
+      <figcaption className={`text-[11px] tabular-nums ${heavy ? 'text-amber-300' : 'text-[#A1A1AA]'}`}>
+        {label}
+        {' · '}
+        {framing.fit !== 'cover' ? '完整显示' : crop < 0.005 ? '无裁切' : `裁掉 ${Math.round(crop * 100)}%`}
+      </figcaption>
+    </figure>
+  );
+}
+
+export function BackgroundFramingEditor({
+  customBackground,
+  item,
+  index,
+  imageCount,
+  onChange,
+}: {
+  customBackground: Extract<CustomBackground, { type: 'image' }>;
+  item: BackgroundImageItem;
+  index: number;
+  imageCount: number;
+  onChange: (next: CustomBackground) => void;
+}) {
+  const [image] = useLoadedImages([item.dataUrl]);
+  const padRef = useRef<HTMLDivElement | null>(null);
+  const framing = resolveImageFraming(item);
+  const labelName = item.fileName || `图片 ${index + 1}`;
+
+  const commit = (patch: Partial<Pick<BackgroundImageItem, 'focalX' | 'focalY' | 'fit'>>) => {
+    onChange(updateBackgroundImageFraming(customBackground, [item.id], patch));
+  };
+
+  const setFocalFromPointer = (e: PointerEvent<HTMLDivElement>) => {
+    const rect = padRef.current?.getBoundingClientRect();
+    if (!rect || rect.width <= 0 || rect.height <= 0) return;
+    commit({
+      focalX: roundFocal((e.clientX - rect.left) / rect.width),
+      focalY: roundFocal((e.clientY - rect.top) / rect.height),
+    });
+  };
+
+  const handleKeyDown = (e: KeyboardEvent<HTMLButtonElement>) => {
+    const step = e.shiftKey ? 0.1 : 0.02;
+    let dx = 0;
+    let dy = 0;
+    if (e.key === 'ArrowLeft') dx = -step;
+    else if (e.key === 'ArrowRight') dx = step;
+    else if (e.key === 'ArrowUp') dy = -step;
+    else if (e.key === 'ArrowDown') dy = step;
+    else if (e.key === 'Home') {
+      e.preventDefault();
+      commit({ focalX: 0.5, focalY: 0.5 });
+      return;
+    } else return;
+    e.preventDefault();
+    commit({ focalX: roundFocal(framing.focalX + dx), focalY: roundFocal(framing.focalY + dy) });
+  };
+
+  const isCover = framing.fit === 'cover';
+  const focalText = `水平 ${Math.round(framing.focalX * 100)}%，垂直 ${Math.round(framing.focalY * 100)}%`;
+  const imgW = image?.naturalWidth ?? 0;
+  const imgH = image?.naturalHeight ?? 0;
+
+  return (
+    <section
+      aria-label={`背景构图：${labelName}`}
+      data-testid="bg-framing-editor"
+      className="rounded-lg border border-white/10 bg-[#0A0A0C] p-4"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="min-w-0">
+          <h3 className="flex items-center gap-1.5 text-xs font-semibold text-[#F4F2ED]">
+            <Crosshair className="h-3.5 w-3.5 text-[#E04F33]" />
+            <span className="truncate">
+              构图 · #{index + 1} {labelName}
+            </span>
+          </h3>
+          <p className="mt-0.5 text-[11px] text-[#A1A1AA]">
+            {isCover
+              ? '拖动圆点标记画面主体，竖屏与横屏都会尽量让它留在画面中央'
+              : '完整显示整张图片，不做裁切'}
+          </p>
+        </div>
+
+        <div role="radiogroup" aria-label="背景填充方式" className="flex items-center rounded-lg border border-white/10 bg-[#111114] p-0.5">
+          {FIT_MODE_OPTIONS.map((opt) => {
+            const selected = framing.fit === opt.id;
+            return (
+              <button
+                key={opt.id}
+                type="button"
+                role="radio"
+                aria-checked={selected}
+                title={opt.hint}
+                onClick={() => commit({ fit: opt.id })}
+                className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                  selected ? 'bg-[#E04F33] text-white' : 'text-[#A1A1AA] hover:text-[#F4F2ED]'
+                }`}
+              >
+                {opt.label}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      <div className="mt-4 flex flex-col gap-5 md:flex-row md:items-start">
+        <div className="flex min-w-0 flex-1 flex-col items-center gap-2">
+          <div
+            ref={padRef}
+            data-testid="bg-focal-pad"
+            className={`relative inline-block max-w-full overflow-hidden rounded-md border border-white/10 select-none ${
+              isCover ? 'cursor-crosshair touch-none' : ''
+            }`}
+            onPointerDown={(e) => {
+              if (!isCover || e.button !== 0) return;
+              e.currentTarget.setPointerCapture(e.pointerId);
+              setFocalFromPointer(e);
+            }}
+            onPointerMove={(e) => {
+              if (!isCover || !e.currentTarget.hasPointerCapture(e.pointerId)) return;
+              setFocalFromPointer(e);
+            }}
+          >
+            <img
+              src={item.dataUrl}
+              alt={labelName}
+              draggable={false}
+              className="block h-auto max-h-56 w-auto max-w-full"
+            />
+            {isCover && imgW > 0 && imgH > 0 &&
+              ASPECTS.map(({ aspect, label }) => {
+                const frame = getFrameSizeForAspect(aspect);
+                const r = getVisibleImageRegion(imgW, imgH, frame.width, frame.height, framing.focalX, framing.focalY);
+                if (r.width > 0.995 && r.height > 0.995) return null;
+                return (
+                  <div
+                    key={aspect}
+                    aria-hidden="true"
+                    className={`pointer-events-none absolute ${
+                      aspect === '9:16' ? 'border-2 border-[#E04F33]' : 'border border-dashed border-white/80'
+                    }`}
+                    style={{
+                      left: `${r.x * 100}%`,
+                      top: `${r.y * 100}%`,
+                      width: `${r.width * 100}%`,
+                      height: `${r.height * 100}%`,
+                    }}
+                  >
+                    <span
+                      className={`absolute left-0.5 top-0.5 rounded px-1 text-[9px] font-mono leading-tight text-white ${
+                        aspect === '9:16' ? 'bg-[#E04F33]/90' : 'bg-black/70'
+                      }`}
+                    >
+                      {label}
+                    </span>
+                  </div>
+                );
+              })}
+            {isCover && (
+              <button
+                type="button"
+                data-testid="bg-focal-handle"
+                aria-label={`画面焦点：${focalText}。方向键移动，Shift 加大步长，Home 回到居中`}
+                onKeyDown={handleKeyDown}
+                className="absolute h-5 w-5 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-white bg-[#E04F33]/80 shadow-[0_0_0_2px_rgba(0,0,0,0.55)] focus:outline-none focus-visible:ring-2 focus-visible:ring-white cursor-grab"
+                style={{ left: `${framing.focalX * 100}%`, top: `${framing.focalY * 100}%` }}
+              />
+            )}
+          </div>
+          <div className="flex flex-wrap items-center justify-center gap-2 text-[11px] text-[#A1A1AA]">
+            {isCover && <span className="tabular-nums">焦点：{focalText}</span>}
+            {isCover && (framing.focalX !== 0.5 || framing.focalY !== 0.5) && (
+              <button
+                type="button"
+                onClick={() => commit({ focalX: 0.5, focalY: 0.5 })}
+                className="inline-flex items-center gap-1 rounded border border-white/10 px-2 py-0.5 text-[#D4D4D8] hover:bg-white/5 cursor-pointer"
+              >
+                <RotateCcw className="h-3 w-3" />
+                <span>焦点回到居中</span>
+              </button>
+            )}
+            {imageCount > 1 && (
+              <button
+                type="button"
+                onClick={() => onChange(updateBackgroundImageFraming(customBackground, 'all', { fit: framing.fit }))}
+                className="rounded border border-white/10 px-2 py-0.5 text-[#D4D4D8] hover:bg-white/5 cursor-pointer"
+              >
+                “{FIT_MODE_OPTIONS.find((o) => o.id === framing.fit)?.label}”应用到全部 {imageCount} 张
+              </button>
+            )}
+          </div>
+        </div>
+
+        <div className="flex items-end justify-center gap-4">
+          {ASPECTS.map(({ aspect, label, cssWidth }) => (
+            <FramePreview
+              key={aspect}
+              aspect={aspect}
+              label={label}
+              cssWidth={cssWidth}
+              image={image}
+              item={item}
+              scrimOpacity={customBackground.scrimOpacity}
+              blurPx={customBackground.blurPx}
+            />
+          ))}
+        </div>
+      </div>
+    </section>
+  );
+}
