@@ -25,6 +25,7 @@ import {
   normalizeTitleTranslation,
   sanitizeTranslatedTitle,
 } from './src/core/songTitle.ts';
+import { readTitleCardControls } from './src/core/titleCard.ts';
 import {
   extractSunoTrackFromHtml,
   isAllowedSunoMediaUrl,
@@ -1928,6 +1929,10 @@ export async function startServer(): Promise<Server> {
         lyricPosition,
         bilingualDisplayMode,
         customBackground,
+        moodLabel,
+        showMoodLabel,
+        showTitleCard,
+        titleCardPosition,
         serverAudioId,
         audioBase64,
         mimeType,
@@ -2010,6 +2015,9 @@ export async function startServer(): Promise<Server> {
         lyricPosition: safeLyricPosition,
         bilingualDisplayMode: safeBilingualDisplayMode,
         customBackground: customBackground || { type: 'theme' },
+        // 显示控制（新字段，只追加）：手动改过的情绪标签（没改过时不写该字段）、情绪标签与
+        // 中央歌名卡的显隐、歌名卡纵向位置。旧分享没有这些字段，读取端按默认值显示
+        ...readTitleCardControls({ moodLabel, showMoodLabel, showTitleCard, titleCardPosition }),
         audioMimeType: resolvedMime,
         createdAt: new Date().toISOString(),
       };

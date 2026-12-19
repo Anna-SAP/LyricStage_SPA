@@ -129,6 +129,9 @@ export type CustomBackground =
 
 export type BilingualDisplayMode = 'bilingual' | 'original' | 'translation';
 
+/** 中央歌名卡（片头 / 间奏 / 片尾大标题）的纵向位置，缺省 center。 */
+export type TitleCardPosition = 'top' | 'center' | 'bottom';
+
 export interface LyricVideoProject {
   id?: string;
   title: string;
@@ -144,6 +147,17 @@ export interface LyricVideoProject {
   lyricPosition?: LyricPosition;
   bilingualDisplayMode?: BilingualDisplayMode;
   customBackground?: CustomBackground;
+  /**
+   * 用户手动改过的情绪标签（可选）。缺省 = 没改过，显示 AI 生成的 `analysis.moodLabelZh`；
+   * 空字符串 = 用户清空，不显示。旧项目 / 旧分享没有该字段。
+   */
+  moodLabel?: string;
+  /** 是否显示情绪标签（中央歌名卡下方与页面信息行），缺省 true。 */
+  showMoodLabel?: boolean;
+  /** 是否显示中央歌名卡（片头 / 间奏 / 片尾的大标题、歌名译文、情绪标签与倒计时），缺省 true。 */
+  showTitleCard?: boolean;
+  /** 中央歌名卡的纵向位置，缺省 center。 */
+  titleCardPosition?: TitleCardPosition;
   createdAt: string;
 }
 

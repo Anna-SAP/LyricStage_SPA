@@ -15,6 +15,8 @@ interface TimingDrawerProps {
   songTitle?: string;
   /** 歌名译文编辑行（输入框 + 单独重译按钮） */
   titleTranslationField?: ReactNode;
+  /** 情绪标签与中央歌名卡的显示控制（与歌名译文同一区域） */
+  titleCardControls?: ReactNode;
   onClose: () => void;
   onChangeOffset: (newOffset: number) => void;
   onNudgeLine: (lineIndex: number, deltaStart: number, deltaEnd: number) => void;
@@ -31,6 +33,7 @@ export function TimingDrawer({
   translationToolbar,
   songTitle,
   titleTranslationField,
+  titleCardControls,
   onClose,
   onChangeOffset,
   onNudgeLine,
@@ -121,6 +124,7 @@ export function TimingDrawer({
               <span className="min-w-0 break-words text-sm text-[#F4F2ED]">{songTitle}</span>
             </div>
             {titleTranslationField}
+            {titleCardControls}
           </div>
         )}
         {spokenLines.map((line) => {
