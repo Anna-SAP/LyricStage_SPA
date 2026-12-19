@@ -1,5 +1,9 @@
 import { getVisibleLyricLineText, parseLyrics } from './lyrics.ts';
-import { SONG_TITLE_SOURCE_MAX_LENGTH, sanitizeTranslatedTitle } from './songTitle.ts';
+import {
+  SONG_TITLE_SOURCE_MAX_LENGTH,
+  getEffectiveTitleTranslation,
+  sanitizeTranslatedTitle,
+} from './songTitle.ts';
 import type { AlignedLine, ParsedLine } from '../types/lyricVideo';
 
 export type TranslationTargetLanguage = 'zh-Hans' | 'zh-Hant' | 'en' | 'ja' | 'ko';
@@ -330,6 +334,54 @@ export function formatBilingualTxtExport(lines: LineLike[]): string {
     })
     .join('')
     .replace(/\n$/, '');
+}
+
+/** 下载的双语 TXT 首行歌名标注：`[歌名：原文 / 译文]`（无译文时只有原文）。 */
+const TXT_TITLE_HEADER_RE = /^\s*\[歌名[:：][^\]\r\n]*\]\s*$/;
+
+export function isBilingualTxtTitleHeader(rawText: string | undefined | null): boolean {
+  return typeof rawText === 'string' && TXT_TITLE_HEADER_RE.test(rawText);
+}
+
+/**
+ * 首行歌名标注。写成整行方括号标注，是为了让这份 TXT 再次上传时被歌词解析器当作标注行过滤掉，
+ * 不会被当成一句要演唱、要对齐的歌词。没有歌名时返回空串。
+ */
+export function formatBilingualTxtTitleHeader(
+  title: string | undefined | null,
+  titleTranslation?: string | null,
+): string {
+  const clean = (value: string) => value.replace(/\s+/g, ' ').replace(/\]/g, '］').trim();
+  const original = clean(typeof title === 'string' ? title : '');
+  if (!original) return '';
+  const translation = clean(getEffectiveTitleTranslation(original, titleTranslation) ?? '');
+  return translation ? `[歌名：${original} / ${translation}]` : `[歌名：${original}]`;
+}
+
+/**
+ * 「下载双语歌词 TXT」的文件内容：首行歌名（双语），空一行，然后是 `formatBilingualTxtExport` 的歌词正文。
+ * 歌词里已有的首行歌名标注（之前导出后又上传回来的）会被替换，不会重复出现。
+ * 只用于下载；项目里的 `rawLyrics` 仍用 `formatBilingualTxtExport`，不带歌名行。
+ */
+export function formatBilingualTxtDownload(
+  lines: LineLike[],
+  title: string | undefined | null,
+  titleTranslation?: string | null,
+): string {
+  const header = formatBilingualTxtTitleHeader(title, titleTranslation);
+  if (!header) {
+    return formatBilingualTxtExport(lines);
+  }
+  let bodyLines = lines;
+  const firstContent = lines.findIndex((line) => !line.isBlank);
+  if (firstContent >= 0 && lines[firstContent].isDirective && isBilingualTxtTitleHeader(lines[firstContent].rawText)) {
+    let next = firstContent + 1;
+    while (next < lines.length && lines[next].isBlank) next += 1;
+    bodyLines = lines.slice(next);
+  }
+  const lineBreak = lines.find((line) => line.lineBreak)?.lineBreak ?? '\n';
+  const body = formatBilingualTxtExport(bodyLines);
+  return body ? `${header}${lineBreak}${lineBreak}${body}` : header;
 }
 
 export function buildBilingualTxtFileName(titleOrFileName?: string): string {

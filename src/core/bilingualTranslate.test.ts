@@ -7,6 +7,9 @@ import {
   applyTranslationsToAlignedLines,
   applyTranslationsToRawLyrics,
   buildBilingualTxtFileName,
+  formatBilingualTxtDownload,
+  formatBilingualTxtTitleHeader,
+  isBilingualTxtTitleHeader,
   enforceRepeatedLineConsistency,
   formatBilingualTxtExport,
   planTitleTranslation,
@@ -447,4 +450,69 @@ test('translating the title never touches alignment: line timings and tokens are
   assert.equal(after, before);
   assert.equal(result.titleTranslation, '有话直说');
   assert.equal(updated.filter((l) => l.translation).length, 57);
+});
+
+test('bilingual TXT download starts with the bilingual title line, then the unchanged lyric body', () => {
+  const raw = fs.readFileSync(
+    path.resolve(process.cwd(), 'test/fixtures/lyrics/Say_It_Straight_lyrics.txt'),
+    'utf-8',
+  );
+  const parsed = parseLyrics(raw);
+  const body = formatBilingualTxtExport(parsed);
+
+  const txt = formatBilingualTxtDownload(parsed, 'Say It Straight', '有话直说');
+  const rows = txt.split('\n');
+  assert.equal(rows[0], '[歌名：Say It Straight / 有话直说]');
+  assert.equal(rows[1], '');
+  assert.equal(rows[2], '[Intro]');
+  assert.equal(rows.slice(2).join('\n'), body, 'lyric body is exactly the existing export');
+
+  // 歌名没有译文（或译文与原文相同）：首行只有原文
+  assert.equal(formatBilingualTxtDownload(parsed, 'Say It Straight').split('\n')[0], '[歌名：Say It Straight]');
+  assert.equal(
+    formatBilingualTxtDownload(parsed, 'Say It Straight', ' say it straight ').split('\n')[0],
+    '[歌名：Say It Straight]',
+  );
+  // 没有歌名：与原来的导出完全一致
+  assert.equal(formatBilingualTxtDownload(parsed, ''), body);
+  assert.equal(formatBilingualTxtDownload(parsed, undefined, '有话直说'), body);
+});
+
+test('the title line of a downloaded TXT is never treated as a sung lyric when the file is uploaded again', () => {
+  const raw = fs.readFileSync(
+    path.resolve(process.cwd(), 'test/fixtures/lyrics/Say_It_Straight_lyrics.txt'),
+    'utf-8',
+  );
+  const parsed = parseLyrics(raw);
+  const before = planTranslationBatches(parsed, { overwriteExisting: true });
+
+  const txt = formatBilingualTxtDownload(parsed, 'Say It Straight', '有话直说');
+  const reparsed = parseLyrics(txt);
+  assert.equal(reparsed[0].isDirective, true);
+  assert.ok(isBilingualTxtTitleHeader(reparsed[0].rawText));
+  const after = planTranslationBatches(reparsed, { overwriteExisting: true });
+  assert.equal(after.totalTranslatableCount, before.totalTranslatableCount);
+  assert.deepEqual(
+    after.targets.map((t) => t.originalText),
+    before.targets.map((t) => t.originalText),
+  );
+  // 第一句歌词的段落标注仍是 [Intro]，不是歌名行
+  const firstSung = reparsed.find((l) => !l.isBlank && !l.isDirective)!;
+  assert.equal(firstSung.sectionHint, '[Intro]');
+
+  // 再次下载：旧的歌名行被新的替换，不会出现两行
+  const again = formatBilingualTxtDownload(reparsed, 'Say It Straight', '把话说直');
+  const againRows = again.split('\n');
+  assert.equal(againRows[0], '[歌名：Say It Straight / 把话说直]');
+  assert.equal(againRows.filter((row) => isBilingualTxtTitleHeader(row)).length, 1);
+  assert.equal(againRows.slice(2).join('\n'), formatBilingualTxtExport(parsed));
+});
+
+test('formatBilingualTxtTitleHeader keeps the line a single bracket annotation', () => {
+  assert.equal(formatBilingualTxtTitleHeader('  ', '译'), '');
+  const header = formatBilingualTxtTitleHeader('Rain [Live]\nSession', '雨 ]现场');
+  assert.equal(header, '[歌名：Rain [Live］ Session / 雨 ］现场]');
+  assert.equal(parseLyrics(header)[0].isDirective, true);
+  assert.equal(isBilingualTxtTitleHeader('[Intro]'), false);
+  assert.equal(isBilingualTxtTitleHeader('[歌名: Say It Straight]'), true);
 });

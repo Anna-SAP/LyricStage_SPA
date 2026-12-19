@@ -17,6 +17,7 @@ import { UploadStage } from './components/UploadStage';
 import { applyAlignmentResponse } from './core/alignment';
 import { normalizeLyricPosition } from './core/lyricPosition';
 import { estimateSharePayload } from './core/shareLimits';
+import { buildSharePayload } from './core/sharePayload';
 import { getEffectiveTitleTranslation, normalizeTitleTranslation } from './core/songTitle';
 import {
   buildIndexedLyricsPromptPayload,
@@ -654,27 +655,10 @@ export default function App() {
         }
       }
 
-      const shareTitleTranslation = normalizeTitleTranslation(project.titleTranslation);
-      const sharePayload = {
-        title: project.title,
-        titleTranslation: shareTitleTranslation ?? '',
-        artist: project.artist,
-        rawLyrics: project.rawLyrics,
-        lyricsSource: project.lyricsSource || 'user',
-        duration: project.duration,
-        lines: project.lines,
-        analysis: project.analysis,
-        timingOffset: project.timingOffset,
-        lyricPosition: normalizeLyricPosition(project.lyricPosition),
-        bilingualDisplayMode: resolveBilingualDisplayMode(
-          project.bilingualDisplayMode,
-          project.lines,
-          getEffectiveTitleTranslation(project.title, shareTitleTranslation),
-        ),
-        customBackground: project.customBackground || { type: 'theme' },
+      const sharePayload = buildSharePayload(project, {
         serverAudioId,
         mimeType: activeAudioBlob.type || 'audio/mp3',
-      };
+      });
       const shareBody = JSON.stringify(sharePayload);
       const shareMaxBytes = serverConfig?.limits.shareMaxBytes;
       if (shareMaxBytes) {

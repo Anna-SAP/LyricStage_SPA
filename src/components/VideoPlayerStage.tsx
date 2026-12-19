@@ -21,6 +21,7 @@ import type { FrameAspect } from '../core/backgroundFraming';
 import {
   applyTranslationsToAlignedLines,
   buildBilingualTxtFileName,
+  formatBilingualTxtDownload,
   formatBilingualTxtExport,
 } from '../core/bilingualTranslate';
 import { getLyricPositionLabel, normalizeLyricPosition } from '../core/lyricPosition';
@@ -453,7 +454,7 @@ export function VideoPlayerStage({
   };
 
   const handleDownloadPlayerBilingualTxt = () => {
-    const content = formatBilingualTxtExport(project.lines);
+    const content = formatBilingualTxtDownload(project.lines, project.title, project.titleTranslation);
     const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -522,9 +523,12 @@ export function VideoPlayerStage({
           <h1 className="font-display text-2xl font-bold tracking-tight text-[#F4F2ED] sm:text-3xl">
             <span>{titleDisplay.primary}</span>
             {titleDisplay.secondary && (
-              <span className="ml-3 text-lg font-medium text-[#A1A1AA] sm:text-xl">
-                {titleDisplay.secondary}
-              </span>
+              <>
+                <span className="sr-only"> / </span>
+                <span className="ml-3 text-lg font-medium text-[#A1A1AA] sm:text-xl">
+                  {titleDisplay.secondary}
+                </span>
+              </>
             )}
           </h1>
           <div className="mt-1.5 flex flex-wrap items-center gap-2 text-xs text-[#A1A1AA]">

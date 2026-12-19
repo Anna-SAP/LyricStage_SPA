@@ -16,7 +16,7 @@ import { buildSampleProject } from '../audio/sampleSong';
 import {
   applyTranslationsToRawLyrics,
   buildBilingualTxtFileName,
-  formatBilingualTxtExport,
+  formatBilingualTxtDownload,
 } from '../core/bilingualTranslate';
 import { countDirectiveLines, countSpeakableUnits, parseLyrics } from '../core/lyrics';
 import { normalizeTitleTranslation } from '../core/songTitle';
@@ -246,7 +246,7 @@ export function UploadStage({
 
   const handleDownloadUploadBilingualTxt = () => {
     if (!lyricFile || !lyricStats) return;
-    const content = formatBilingualTxtExport(lyricStats.parsed);
+    const content = formatBilingualTxtDownload(lyricStats.parsed, songTitle, songTitleTranslation);
     const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');

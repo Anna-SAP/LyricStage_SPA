@@ -14,6 +14,8 @@ import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { buildSharePayload } from '../src/core/sharePayload.ts';
+import type { LyricVideoProject } from '../src/types/lyricVideo';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
 const OWNER_KEY = 'AIzaSyOWNERkeyForIntegrationTests000000-FAKE';
@@ -746,6 +748,32 @@ test('server integration with mock Gemini', async (t) => {
         fs.readFileSync(path.join(app.dataDir, 'shares', String(created.json.id), 'meta.json'), 'utf-8'),
       ) as Record<string, unknown>;
       assert.equal(onDisk.titleTranslation, '有话 直说');
+
+      // 两端白名单往返：前端真正提交的 sharePayload（buildSharePayload）→ 服务端 meta → 读回。
+      // 任何一端漏掉 titleTranslation，这里都会读不回来。只有歌名有译文时，双语模式也不被打回仅原文。
+      const clientPayload = buildSharePayload(
+        {
+          id: 'local',
+          title: 'Say It Straight',
+          titleTranslation: '把话说直',
+          artist: 'Demo Artist',
+          rawLyrics: LYRIC_LINE,
+          duration: 1,
+          lines: untranslatedLines,
+          timingOffset: 0,
+          bilingualDisplayMode: 'bilingual',
+          createdAt: new Date(0).toISOString(),
+        } as unknown as LyricVideoProject,
+        { serverAudioId: audioId, mimeType: 'audio/mpeg' },
+      );
+      assert.equal(clientPayload.titleTranslation, '把话说直');
+      assert.equal(clientPayload.bilingualDisplayMode, 'bilingual');
+      const viaClient = await postJson(`${app.base}/api/shares`, clientPayload);
+      assert.equal(viaClient.status, 200, JSON.stringify(viaClient.json));
+      const viaClientMeta = await readMeta(String(viaClient.json.id));
+      assert.equal(viaClientMeta.titleTranslation, '把话说直');
+      assert.equal(viaClientMeta.artist, 'Demo Artist', 'artist is stored as typed, never translated');
+      assert.equal(viaClientMeta.bilingualDisplayMode, 'bilingual');
 
       // 旧客户端不带歌名译文：字段取默认值（空），没有任何译文时仍是仅原文
       const withoutField = await postJson(`${app.base}/api/shares`, {
