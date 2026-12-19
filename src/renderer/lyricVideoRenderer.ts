@@ -20,6 +20,12 @@ import {
 import { resolveBilingualDisplayMode, tokenizeLine } from '../core/lyrics';
 import { getEffectiveTitleTranslation, resolveTitleDisplay } from '../core/songTitle';
 import {
+  computeTitleCardLayout,
+  normalizeTitleCardPosition,
+  placePreviewClearOfTitleCard,
+  resolveMoodLabel,
+} from '../core/titleCard';
+import {
   applySolidBackgroundContrast,
   getVisualTheme,
   type VisualThemeSpec,
@@ -1043,75 +1049,80 @@ export function renderLyricVideoFrame({
   if (state.isInstrumentalGap && state.activeLineIndex === null) {
     ctx.save();
     const centerX = width / 2;
-    const centerY = height * 0.46;
     const approachFade =
       state.nextEntryIn > 0 && state.nextEntryIn < 0.7 ? clamp(state.nextEntryIn / 0.7, 0.15, 1) : 1;
 
     // 片头 / 间奏 / 片尾大标题。双语时译文作为副行紧跟在原文下方（小一号，与歌词双语排版一致）；
     // 标题与呼吸圆环整体上移一个副行的高度，主题小字（情绪标签 / 开唱倒计时）位置保持不变，
     // 因此「原文 + 译文」是一组，主题小字仍是单独一行，两者不会混在一起。
-    const titleFontPx = Math.round((isPortrait ? 38 : 44) * unit);
+    // 整张卡片可隐藏（showTitleCard）、可上 / 中 / 下移动（titleCardPosition）：排版集中在
+    // computeTitleCardLayout，缺省值（显示、居中）下各元素位置与改动前逐项相同。
+    const showTitleCard = project.showTitleCard !== false;
+    const titleCardPosition = normalizeTitleCardPosition(project.titleCardPosition);
     const subTitleText = titleDisplay.secondary;
-    const subTitleFontPx = Math.round(titleFontPx * 0.58);
-    const subTitleGap = Math.round(titleFontPx * 0.16);
-    const titleLift = subTitleText ? subTitleFontPx + subTitleGap : 0;
-    const titleY = centerY - titleLift;
+    const card = computeTitleCardLayout({
+      width,
+      height,
+      position: titleCardPosition,
+      letterbox: theme.letterbox,
+      hasSubTitle: Boolean(subTitleText),
+    });
 
-    // Breathing kinetic pulse ring neatly positioned above title (never colliding with text)
-    const ringY = titleY - 76 * unit;
-    const ringRadius = (20 + audioEnergy * 8 + Math.sin(currentTime * 2) * 2) * unit;
-    ctx.globalAlpha = approachFade;
+    if (showTitleCard) {
+      // Breathing kinetic pulse ring neatly positioned above title (never colliding with text)
+      const ringY = card.ringY;
+      const ringRadius = (20 + audioEnergy * 8 + Math.sin(currentTime * 2) * 2) * unit;
+      ctx.globalAlpha = approachFade;
 
-    ctx.beginPath();
-    ctx.arc(centerX, ringY, ringRadius, 0, Math.PI * 2);
-    ctx.strokeStyle = theme.accentSoft;
-    ctx.lineWidth = 2 * unit;
-    ctx.stroke();
-
-    // Countdown entry arc in final 3.5 seconds before next lyric
-    if (state.nextEntryIn > 0 && state.nextEntryIn <= 3.5) {
-      const arcProgress = clamp(1 - state.nextEntryIn / 3.5, 0, 1);
       ctx.beginPath();
-      ctx.arc(
-        centerX,
-        ringY,
-        ringRadius,
-        -Math.PI / 2,
-        -Math.PI / 2 + arcProgress * Math.PI * 2,
-      );
-      ctx.strokeStyle = theme.accent;
-      ctx.lineWidth = 2.5 * unit;
+      ctx.arc(centerX, ringY, ringRadius, 0, Math.PI * 2);
+      ctx.strokeStyle = theme.accentSoft;
+      ctx.lineWidth = 2 * unit;
       ctx.stroke();
+
+      // Countdown entry arc in final 3.5 seconds before next lyric
+      if (state.nextEntryIn > 0 && state.nextEntryIn <= 3.5) {
+        const arcProgress = clamp(1 - state.nextEntryIn / 3.5, 0, 1);
+        ctx.beginPath();
+        ctx.arc(
+          centerX,
+          ringY,
+          ringRadius,
+          -Math.PI / 2,
+          -Math.PI / 2 + arcProgress * Math.PI * 2,
+        );
+        ctx.strokeStyle = theme.accent;
+        ctx.lineWidth = 2.5 * unit;
+        ctx.stroke();
+      }
+
+      // Center title
+      ctx.font = `700 ${card.titleFontPx}px ${theme.fontDisplay}`;
+      ctx.fillStyle = theme.inkActive;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(titleDisplay.primary, centerX, card.titleY);
+
+      if (subTitleText) {
+        ctx.save();
+        ctx.font = `500 ${card.subTitleFontPx}px ${theme.fontDisplay}`;
+        ctx.fillStyle = theme.inkPast;
+        ctx.globalAlpha = approachFade * 0.78;
+        ctx.fillText(subTitleText, centerX, card.subTitleY, width - sidePad * 2);
+        ctx.restore();
+      }
+
+      // 主题小字：最后 3.5 秒是开唱倒计时，其余时间是情绪标签（可手动编辑；关掉或清空则这一行留空）
+      ctx.font = `400 ${card.subCopyFontPx}px ${theme.fontDisplay}`;
+      ctx.fillStyle = theme.inkSecondary;
+      const subCopy =
+        state.nextEntryIn > 0 && state.nextEntryIn <= 3.5
+          ? `即将开唱 · ${Math.ceil(state.nextEntryIn)}`
+          : resolveMoodLabel(project, '纯音乐间奏');
+      if (subCopy) {
+        ctx.fillText(subCopy, centerX, card.subCopyY);
+      }
     }
-
-    // Center title
-    ctx.font = `700 ${titleFontPx}px ${theme.fontDisplay}`;
-    ctx.fillStyle = theme.inkActive;
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.fillText(titleDisplay.primary, centerX, titleY);
-
-    if (subTitleText) {
-      ctx.save();
-      ctx.font = `500 ${subTitleFontPx}px ${theme.fontDisplay}`;
-      ctx.fillStyle = theme.inkPast;
-      ctx.globalAlpha = approachFade * 0.78;
-      ctx.fillText(
-        subTitleText,
-        centerX,
-        titleY + titleFontPx / 2 + subTitleGap + subTitleFontPx / 2,
-        width - sidePad * 2,
-      );
-      ctx.restore();
-    }
-
-    ctx.font = `400 ${Math.round(15 * unit)}px ${theme.fontDisplay}`;
-    ctx.fillStyle = theme.inkSecondary;
-    const subCopy =
-      state.nextEntryIn > 0 && state.nextEntryIn <= 3.5
-        ? `即将开唱 · ${Math.ceil(state.nextEntryIn)}`
-        : project.analysis?.moodLabelZh || '纯音乐间奏';
-    ctx.fillText(subCopy, centerX, centerY + 42 * unit);
     ctx.globalAlpha = 1;
 
     // Preview upcoming line gliding smoothly toward its configured position in the final 2.5s
@@ -1146,10 +1157,27 @@ export function renderLyricVideoFrame({
           nextHeight: 0,
           entryEase: 1,
         });
-        const previewY =
+        let previewY =
           lyricPosition === 'center'
             ? height * (0.69 - approach * 0.08)
             : previewLayout.activeCenterY;
+        // 歌名卡移到上 / 下档后可能压到下一句预告：重叠时把预告固定放到卡片靠画面中间的一侧。
+        // 居中档（缺省）不做避让，预告位置与改动前相同。
+        if (showTitleCard && titleCardPosition !== 'center') {
+          const sweepCenterTop = lyricPosition === 'center' ? height * 0.61 : previewY;
+          const sweepCenterBottom = lyricPosition === 'center' ? height * 0.69 : previewY;
+          const clearY = placePreviewClearOfTitleCard({
+            sweepTop: sweepCenterTop - previewH / 2,
+            sweepBottom: sweepCenterBottom + previewH / 2,
+            blockHeight: previewH,
+            card,
+            frameHeight: height,
+            safeTop: previewLayout.safeTop,
+            safeBottom: previewLayout.safeBottom,
+            gap: 14 * unit,
+          });
+          if (clearY !== null) previewY = clearY;
+        }
         drawLyricLineBlock(
           ctx,
           nextLine,

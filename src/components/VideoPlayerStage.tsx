@@ -38,6 +38,12 @@ import {
   resolveTitleDisplay,
 } from '../core/songTitle';
 import { getVisualTheme } from '../core/themes';
+import {
+  isMoodLabelEdited,
+  nextMoodLabelAfterEdit,
+  normalizeTitleCardPosition,
+  resolveMoodLabel,
+} from '../core/titleCard';
 import { useLyricTranslation, type TranslationApplyExtras } from '../hooks/useLyricTranslation';
 import { renderLyricVideoFrame } from '../renderer/lyricVideoRenderer';
 import type {
@@ -51,6 +57,7 @@ import { BackgroundDrawer } from './BackgroundDrawer';
 import { LyricPositionDrawer } from './LyricPositionDrawer';
 import { LyricTranslationToolbar } from './LyricTranslationToolbar';
 import { TimingDrawer } from './TimingDrawer';
+import { TitleCardControls } from './TitleCardControls';
 import { TitleTranslationField } from './TitleTranslationField';
 
 const STAGE_ASPECT_OPTIONS: ReadonlyArray<{ id: FrameAspect; label: string; title: string }> = [
@@ -394,6 +401,14 @@ export function VideoPlayerStage({
     });
   };
 
+  // 手动编辑情绪标签：只改 moodLabel（清空 = 隐藏；改回 AI 原标签 = 视为没改过），不动 analysis
+  const handleUpdateMoodLabel = (nextLabel: string) => {
+    onUpdateProject({
+      ...project,
+      moodLabel: nextMoodLabelAfterEdit(nextLabel, project.analysis?.moodLabelZh),
+    });
+  };
+
   const handleApplyProjectTranslations = (
     translations: Map<number, string>,
     overwriteExisting: boolean,
@@ -492,6 +507,8 @@ export function VideoPlayerStage({
     project.titleTranslation,
     effectiveDisplayMode,
   );
+  // 页面信息行里的情绪标签：与画面里的中央歌名卡同一来源，关掉或清空后两处都不显示
+  const pageMoodLabel = resolveMoodLabel(project, '情绪适配');
   const activeModeLabel =
     BILINGUAL_MODE_OPTIONS.find((opt) => opt.id === effectiveDisplayMode)?.label || '仅原文';
 
@@ -557,8 +574,12 @@ export function VideoPlayerStage({
                 <span>字幕：{activeModeLabel}</span>
               </>
             )}
-            <span aria-hidden="true">·</span>
-            <span>{project.analysis?.moodLabelZh || '情绪适配'}</span>
+            {pageMoodLabel && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span data-testid="page-mood-label">{pageMoodLabel}</span>
+              </>
+            )}
             <span aria-hidden="true">·</span>
             <span className="tabular-nums">{Math.round(project.analysis?.bpmEstimate || 88)} BPM</span>
             <span aria-hidden="true">·</span>
@@ -942,6 +963,24 @@ export function VideoPlayerStage({
               }
               isTranslatingTitle={translationCtrl.translatingScope === 'title'}
               aiDisabled={translationCtrl.isTranslating}
+            />
+          }
+          titleCardControls={
+            <TitleCardControls
+              idPrefix="player"
+              moodLabelValue={project.moodLabel ?? project.analysis?.moodLabelZh ?? ''}
+              moodLabelEdited={isMoodLabelEdited(project)}
+              showMoodLabel={project.showMoodLabel !== false}
+              showTitleCard={project.showTitleCard !== false}
+              titleCardPosition={normalizeTitleCardPosition(project.titleCardPosition)}
+              onChangeMoodLabel={handleUpdateMoodLabel}
+              onCommitMoodLabel={handleUpdateMoodLabel}
+              onResetMoodLabel={() => onUpdateProject({ ...project, moodLabel: undefined })}
+              onToggleMoodLabel={(show) => onUpdateProject({ ...project, showMoodLabel: show })}
+              onToggleTitleCard={(show) => onUpdateProject({ ...project, showTitleCard: show })}
+              onChangeTitleCardPosition={(position) =>
+                onUpdateProject({ ...project, titleCardPosition: position })
+              }
             />
           }
           onClose={() => setTimingOpen(false)}

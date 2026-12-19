@@ -15,6 +15,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { buildSharePayload } from '../src/core/sharePayload.ts';
+import { readTitleCardControls, resolveMoodLabel } from '../src/core/titleCard.ts';
 import type { LyricVideoProject } from '../src/types/lyricVideo';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
@@ -830,6 +831,125 @@ test('server integration with mock Gemini', async (t) => {
       assert.ok(!('titleTranslation' in oldJson), 'legacy meta is returned untouched');
       assert.equal(oldJson.bilingualDisplayMode, 'bilingual');
       assert.equal((await fetch(`${app.base}/api/shares/${oldId}/audio`)).status, 200);
+    } finally {
+      await app.stop();
+    }
+  });
+
+  await t.test('shares keep the mood label and title card controls; shares written before them open with defaults', async () => {
+    const app = await startApp({ GEMINI_BASE_URL: mock.baseUrl });
+    try {
+      const audioId = await uploadAudio(app.base);
+      const lines = [{ lineIndex: 0, rawText: LYRIC_LINE, isBlank: false, isDirective: false, tokens: [] }];
+      const analysis = { directionId: 'nocturne_editorial', moodLabelZh: '深夜守候' };
+      const readMeta = async (id: string) =>
+        (await (await fetch(`${app.base}/api/shares/${id}`)).json()) as Record<string, unknown>;
+      const project = (extra: Record<string, unknown>) =>
+        ({
+          id: 'local',
+          title: 'Porch Lamp',
+          rawLyrics: LYRIC_LINE,
+          duration: 1,
+          lines,
+          analysis,
+          timingOffset: 0,
+          createdAt: new Date(0).toISOString(),
+          ...extra,
+        }) as unknown as LyricVideoProject;
+
+      // 两端白名单往返：前端 buildSharePayload → 服务端 meta.json → 读回 → 读取端规范化。
+      // 任何一端漏掉某个字段，这里都会读不回来。
+      const tuned = buildSharePayload(
+        project({ moodLabel: '  门廊   灯火 ', showMoodLabel: false, showTitleCard: false, titleCardPosition: 'bottom' }),
+        { serverAudioId: audioId, mimeType: 'audio/mpeg' },
+      );
+      const created = await postJson(`${app.base}/api/shares`, tuned);
+      assert.equal(created.status, 200, JSON.stringify(created.json));
+      const meta = await readMeta(String(created.json.id));
+      assert.equal(meta.moodLabel, '门廊 灯火');
+      assert.equal(meta.showMoodLabel, false);
+      assert.equal(meta.showTitleCard, false);
+      assert.equal(meta.titleCardPosition, 'bottom');
+      assert.deepEqual(meta.analysis, analysis, 'the AI analysis is stored untouched');
+      const onDisk = JSON.parse(
+        fs.readFileSync(path.join(app.dataDir, 'shares', String(created.json.id), 'meta.json'), 'utf-8'),
+      ) as Record<string, unknown>;
+      assert.equal(onDisk.moodLabel, '门廊 灯火');
+      assert.equal(onDisk.titleCardPosition, 'bottom');
+      assert.deepEqual(readTitleCardControls(meta), {
+        moodLabel: '门廊 灯火',
+        showMoodLabel: false,
+        showTitleCard: false,
+        titleCardPosition: 'bottom',
+      });
+
+      // 清空的标签（空字符串）也要原样往返，才能在分享页继续隐藏
+      const cleared = await postJson(
+        `${app.base}/api/shares`,
+        buildSharePayload(project({ moodLabel: '', titleCardPosition: 'top' }), { serverAudioId: audioId, mimeType: 'audio/mpeg' }),
+      );
+      assert.equal(cleared.status, 200);
+      const clearedMeta = await readMeta(String(cleared.json.id));
+      assert.equal(clearedMeta.moodLabel, '');
+      assert.equal(clearedMeta.titleCardPosition, 'top');
+      assert.equal(resolveMoodLabel(clearedMeta, '占位'), undefined);
+
+      // 旧客户端不带这些字段 / 带了非法值：存默认值，没改过的标签不写 moodLabel
+      for (const extra of [{}, { moodLabel: { text: 'x' }, showMoodLabel: 'no', showTitleCard: 0, titleCardPosition: 'left' }]) {
+        const r = await postJson(`${app.base}/api/shares`, {
+          title: 'Porch Lamp',
+          rawLyrics: LYRIC_LINE,
+          lines,
+          analysis,
+          serverAudioId: audioId,
+          ...extra,
+        });
+        assert.equal(r.status, 200);
+        const m = await readMeta(String(r.json.id));
+        assert.ok(!('moodLabel' in m));
+        assert.equal(m.showMoodLabel, true);
+        assert.equal(m.showTitleCard, true);
+        assert.equal(m.titleCardPosition, 'center');
+        assert.equal(resolveMoodLabel(m, '占位'), '深夜守候');
+      }
+
+      // 这些字段出现之前写入的分享：原样可读、不补字段，读取端按默认显示原标签、居中、显示
+      const oldId = 'OldCard001';
+      const oldDir = path.join(app.dataDir, 'shares', oldId);
+      fs.mkdirSync(oldDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(oldDir, 'meta.json'),
+        JSON.stringify({
+          id: oldId,
+          title: 'Porch Lamp',
+          titleTranslation: '门廊的灯',
+          artist: '',
+          rawLyrics: LYRIC_LINE,
+          lyricsSource: 'user',
+          duration: 1,
+          lines,
+          analysis,
+          timingOffset: 0,
+          lyricPosition: 'center',
+          bilingualDisplayMode: 'bilingual',
+          customBackground: { type: 'theme' },
+          audioMimeType: 'audio/wav',
+          createdAt: '2026-12-19T00:00:00Z',
+        }),
+      );
+      fs.writeFileSync(path.join(oldDir, 'audio.bin'), silentWav());
+      const old = await fetch(`${app.base}/api/shares/${oldId}`);
+      assert.equal(old.status, 200);
+      const oldJson = (await old.json()) as Record<string, unknown>;
+      for (const field of ['moodLabel', 'showMoodLabel', 'showTitleCard', 'titleCardPosition']) {
+        assert.ok(!(field in oldJson), `legacy meta is returned untouched (${field})`);
+      }
+      assert.deepEqual(readTitleCardControls(oldJson), {
+        showMoodLabel: true,
+        showTitleCard: true,
+        titleCardPosition: 'center',
+      });
+      assert.equal(resolveMoodLabel({ ...oldJson, ...readTitleCardControls(oldJson) }, '占位'), '深夜守候');
     } finally {
       await app.stop();
     }

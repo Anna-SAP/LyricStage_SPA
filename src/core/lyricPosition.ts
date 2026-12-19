@@ -130,6 +130,20 @@ export interface LyricStageLayout {
   safeBottom: number;
 }
 
+/** Safe vertical bounds clearing top-left title watermark / top-right disclaimer & bottom waveform bar */
+export function computeLyricSafeBounds(params: {
+  width: number;
+  height: number;
+  letterbox: boolean;
+}): { safeTop: number; safeBottom: number } {
+  const { width, height, letterbox } = params;
+  const unit = Math.min(width, height) / 720;
+  return {
+    safeTop: letterbox ? height * 0.11 + 32 * unit : 74 * unit,
+    safeBottom: height - (letterbox ? 106 * unit : 76 * unit),
+  };
+}
+
 export function computeLyricStageLayout(params: {
   width: number;
   height: number;
@@ -162,9 +176,7 @@ export function computeLyricStageLayout(params: {
   const metrics = computeLyricFontMetrics({ width, height, position, fontScale });
   const { unit, sidePad, maxTextWidth } = metrics;
 
-  // Safe vertical bounds clearing top-left title watermark / top-right disclaimer & bottom waveform bar
-  const safeTop = letterbox ? height * 0.11 + 32 * unit : 74 * unit;
-  const safeBottom = height - (letterbox ? 106 * unit : 76 * unit);
+  const { safeTop, safeBottom } = computeLyricSafeBounds({ width, height, letterbox });
 
   if (position === 'center') {
     const activeCenterY = height * 0.49 + (1 - entryEase) * 18 * unit;

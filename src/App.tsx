@@ -19,6 +19,7 @@ import { normalizeLyricPosition } from './core/lyricPosition';
 import { estimateSharePayload } from './core/shareLimits';
 import { buildSharePayload } from './core/sharePayload';
 import { getEffectiveTitleTranslation, normalizeTitleTranslation } from './core/songTitle';
+import { carryOverMoodLabelControls, readTitleCardControls } from './core/titleCard';
 import {
   buildIndexedLyricsPromptPayload,
   parseLyrics,
@@ -201,6 +202,11 @@ export default function App() {
             lyricPosition?: LyricVideoProject['lyricPosition'];
             bilingualDisplayMode?: LyricVideoProject['bilingualDisplayMode'];
             customBackground?: LyricVideoProject['customBackground'];
+            /** 新字段：旧分享没有，按默认值显示（AI 标签、显示、居中） */
+            moodLabel?: string;
+            showMoodLabel?: boolean;
+            showTitleCard?: boolean;
+            titleCardPosition?: LyricVideoProject['titleCardPosition'];
             createdAt: string;
             audioUrl: string;
             error?: string;
@@ -236,6 +242,7 @@ export default function App() {
               getEffectiveTitleTranslation(data.title, sharedTitleTranslation),
             ),
             customBackground: data.customBackground || { type: 'theme' },
+            ...readTitleCardControls(data),
             createdAt: data.createdAt,
           });
         } catch (err: unknown) {
@@ -454,6 +461,10 @@ export default function App() {
       return;
     }
 
+    // 重新对齐同一首歌（音频没换）时，用户手动改过或关掉的情绪标签要保留
+    const realignedFrom =
+      project && activeAudioBlob === audioFileState.blob ? project : null;
+
     setIsGenerating(true);
 
     try {
@@ -600,6 +611,8 @@ export default function App() {
           getEffectiveTitleTranslation(resolvedTitle, resolvedTitleTranslation),
         ),
         customBackground: { type: 'theme' },
+        // 没改过的情绪标签照常用这次 AI 新生成的；改过 / 关掉的不被覆盖
+        ...carryOverMoodLabelControls(realignedFrom),
         createdAt: new Date().toISOString(),
       };
 
