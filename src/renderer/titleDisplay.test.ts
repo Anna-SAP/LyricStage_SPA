@@ -359,7 +359,19 @@ test('mood label fallback copy is unchanged when the AI gave none and the user n
   const project = buildProject();
   project.analysis = { ...project.analysis, moodLabelZh: '' };
   assert.ok(centeredTexts(render(project, 1280, 720, INTRO_T)).includes('纯音乐间奏'));
-  assert.ok(!centeredTexts(render({ ...project, moodLabel: '' }, 1280, 720, INTRO_T)).includes('纯音乐间奏'));
+  // 清空或关掉：这一行留空，不回退任何占位词；倒计时小字照常
+  for (const hidden of [{ moodLabel: '' }, { showMoodLabel: false }, { moodLabel: '', showMoodLabel: false }]) {
+    for (const { width, height } of FRAMES) {
+      for (const t of [INTRO_T, OUTRO_T]) {
+        const texts = render({ ...project, ...hidden }, width, height, t);
+        assert.deepEqual(centeredTexts(texts), [TITLE, TITLE_ZH], JSON.stringify(hidden));
+        assert.ok(!texts.some((c) => c.text === '纯音乐间奏' || c.text === '情绪适配'));
+      }
+      assert.ok(
+        centeredTexts(render({ ...project, ...hidden }, width, height, COUNTDOWN_T)).includes('即将开唱 · 2'),
+      );
+    }
+  }
 });
 
 test('title card off: intro / interlude / outro draw no centre title, translation, mood label, countdown or ring', () => {
@@ -478,35 +490,141 @@ test('title card position: top / centre / bottom move the whole card, same place
   }
 });
 
-test('moved title card never sits on the upcoming-line preview', () => {
-  const isCardText = (c: TextCall) =>
-    c.align === 'center' && ([TITLE, TITLE_ZH, MOOD_LABEL].includes(c.text) || c.text.startsWith('即将开唱'));
+/** 在第 10 句之后插入一段 20 秒的间奏，返回间奏结束（下一句开唱）的时刻 */
+function withInterlude(project: LyricVideoProject): { project: LyricVideoProject; nextStart: number } {
+  const spoken = project.lines.filter((l) => !l.isBlank && !l.isDirective);
+  const pivot = spoken[10].start;
+  const shift = 20;
+  return {
+    nextStart: pivot + shift,
+    project: {
+      ...project,
+      duration: project.duration + shift,
+      lines: project.lines.map((l) =>
+        l.start >= pivot
+          ? {
+              ...l,
+              start: l.start + shift,
+              end: l.end + shift,
+              tokens: l.tokens.map((tok) => ({ ...tok, start: tok.start + shift, end: tok.end + shift })),
+            }
+          : l,
+      ),
+    },
+  };
+}
+
+const isCardText = (c: TextCall) =>
+  c.align === 'center' && ([TITLE, TITLE_ZH, MOOD_LABEL].includes(c.text) || c.text.startsWith('即将开唱'));
+
+test('moved title card never sits on the upcoming-line preview (end of the intro and end of an interlude)', () => {
   for (const { width, height } of FRAMES) {
     const unit = Math.min(width, height) / 720;
     const topPad = 38 * unit;
     for (const position of ['top', 'bottom'] as const) {
       for (const lyricPosition of ['center', 'top_center', 'top_left', 'bottom_center', 'bottom_right'] as const) {
         const card = computeTitleCardLayout({ width, height, position, letterbox: false, hasSubTitle: true });
-        // 预告在最后 2.5 秒出现；居中歌词位的预告会滑动，取首尾和中间几帧
-        for (const t of [9.6, 10, 10.8, 11.6]) {
-          const texts = render(buildProject({ titleCardPosition: position, lyricPosition }), width, height, t);
-          const preview = texts.filter(
-            (c) => !isCardText(c) && Math.abs(c.y - topPad) > 0.01,
-          );
-          assert.ok(preview.length > 0, 'the upcoming line is previewed');
-          for (const c of preview) {
-            // 预告文字按 alphabetic 基线绘制：字身大约在 [y - fontPx, y + 0.3 * fontPx]
-            const clear = c.y + 0.3 * c.fontPx <= card.top || c.y - c.fontPx >= card.bottom;
-            assert.ok(
-              clear,
-              `[${width}x${height}] card ${position} / lyrics ${lyricPosition} @${t}s: "${c.text}" y=${c.y} inside card ${card.top}..${card.bottom}`,
-            );
-            assert.ok(
-              c.y - 0.7 * c.fontPx >= 74 * unit && c.y <= height - 76 * unit,
-              `[${width}x${height}] card ${position} / lyrics ${lyricPosition} @${t}s: "${c.text}" y=${c.y} font=${c.fontPx} outside the safe area`,
-            );
+        const base = buildProject({ titleCardPosition: position, lyricPosition });
+        const interlude = withInterlude(base);
+        const gaps: Array<{ name: string; project: LyricVideoProject; nextStart: number }> = [
+          { name: 'intro', project: base, nextStart: 12 },
+          { name: 'interlude', ...interlude },
+        ];
+        for (const gap of gaps) {
+          // 间奏中段：卡片在选定的位置，还没有预告
+          const mid = render(gap.project, width, height, gap.nextStart - 6);
+          const midMood = mid.find((c) => c.align === 'center' && c.text === MOOD_LABEL);
+          assert.ok(midMood, `${gap.name}: card is drawn mid-gap`);
+          assert.ok(Math.abs(midMood.y - card.subCopyY) < 1e-6);
+          assert.equal(mid.filter((c) => !isCardText(c) && Math.abs(c.y - topPad) > 0.01).length, 0);
+
+          // 预告在最后 2.5 秒出现；居中歌词位的预告会滑动，取首尾和中间几帧
+          for (const before of [2.4, 2, 1.2, 0.4]) {
+            const t = gap.nextStart - before;
+            const texts = render(gap.project, width, height, t);
+            const title = texts.find((c) => c.align === 'center' && c.text === TITLE);
+            assert.ok(title && Math.abs(title.y - card.titleY) < 1e-6, `${gap.name}: card stays put while the preview is up`);
+            const preview = texts.filter((c) => !isCardText(c) && Math.abs(c.y - topPad) > 0.01);
+            assert.ok(preview.length > 0, `${gap.name}: the upcoming line is previewed`);
+            const where = `[${width}x${height}] ${gap.name}, card ${position} / lyrics ${lyricPosition}, ${before}s before entry`;
+            for (const c of preview) {
+              // 预告文字按 alphabetic 基线绘制：字身大约在 [y - fontPx, y + 0.3 * fontPx]
+              const clear = c.y + 0.3 * c.fontPx <= card.top || c.y - c.fontPx >= card.bottom;
+              assert.ok(clear, `${where}: "${c.text}" y=${c.y} inside card ${card.top}..${card.bottom}`);
+              assert.ok(
+                c.y - 0.7 * c.fontPx >= 74 * unit && c.y <= height - 76 * unit,
+                `${where}: "${c.text}" y=${c.y} font=${c.fontPx} outside the safe area`,
+              );
+            }
           }
         }
+      }
+    }
+  }
+});
+
+test('title card group (ring, countdown arc, title, translation, small copy) shows, hides and moves as one', () => {
+  for (const { width, height } of FRAMES) {
+    for (const position of ['top', 'center', 'bottom'] as const) {
+      const card = computeTitleCardLayout({ width, height, position, letterbox: false, hasSubTitle: true });
+      const atRing = (arcs: Array<{ x: number; y: number }>) =>
+        arcs.filter((a) => a.x === width / 2 && Math.abs(a.y - card.ringY) < 1e-6).length;
+
+      // 片头中段：圆环一个；倒计时阶段：圆环 + 倒计时弧，两者同圆心
+      const mid = renderAll(buildProject({ titleCardPosition: position }), width, height, INTRO_T);
+      assert.equal(atRing(mid.arcs), 1, `${position}: ring`);
+      const counting = renderAll(buildProject({ titleCardPosition: position }), width, height, COUNTDOWN_T);
+      assert.equal(atRing(counting.arcs), 2, `${position}: ring + countdown arc`);
+      const ys = (texts: TextCall[]) => ({
+        title: texts.find((c) => c.align === 'center' && c.text === TITLE)?.y,
+        sub: texts.find((c) => c.align === 'center' && c.text === TITLE_ZH)?.y,
+        small: texts.find((c) => c.align === 'center' && c.text === '即将开唱 · 2')?.y,
+      });
+      assert.deepEqual(ys(counting.texts), { title: card.titleY, sub: card.subTitleY, small: card.subCopyY });
+
+      // 关掉：五样一起消失，与位置无关
+      for (const t of [INTRO_T, COUNTDOWN_T, OUTRO_T]) {
+        const hidden = renderAll(buildProject({ titleCardPosition: position, showTitleCard: false }), width, height, t);
+        assert.equal(atRing(hidden.arcs), 0, `${position} @${t}s: no ring or countdown arc`);
+        assert.equal(hidden.texts.filter(isCardText).length, 0, `${position} @${t}s: no card text`);
+      }
+    }
+  }
+});
+
+test('top preset never presses on the corner title (plain and letterbox themes, with the auto-lyrics badge)', () => {
+  for (const { width, height } of FRAMES) {
+    const unit = Math.min(width, height) / 720;
+    for (const directionId of ['nocturne_editorial', 'velvet_cinema'] as const) {
+      const letterbox = directionId === 'velvet_cinema';
+      const topPad = letterbox ? height * 0.11 : 38 * unit;
+      const base = buildProject({ titleCardPosition: 'top', lyricsSource: 'auto', artist: 'Demo Artist' });
+      const project = { ...base, analysis: { ...base.analysis, directionId } };
+      const card = computeTitleCardLayout({ width, height, position: 'top', letterbox, hasSubTitle: true });
+
+      for (const t of [INTRO_T, COUNTDOWN_T, OUTRO_T]) {
+        const { texts, arcs } = renderAll(project, width, height, t);
+        // 左上角小标题与右上角「歌词仅供参考」都还在原位
+        const header = texts.filter((c) => c.align !== 'center' && Math.abs(c.y - topPad) < 0.01);
+        assert.equal(header.map((h) => h.text).join(''), `${TITLE} / ${TITLE_ZH}  ·  Demo Artist`);
+        const badge = texts.find((c) => c.text === '歌词仅供参考');
+        assert.ok(badge);
+        // 小标题一行的下沿（基线下留 0.3 倍字号）与徽标下沿
+        const headerBottom = Math.max(topPad + 0.3 * 15 * unit, topPad + 7 * unit);
+
+        // 卡片最高处是呼吸圆环（半径最大 30u）：整组都在小标题下方，且与它留有间距
+        const ring = arcs.filter((a) => a.x === width / 2 && Math.abs(a.y - card.ringY) < 1e-6);
+        assert.ok(ring.length >= 1, `${directionId} @${t}s: ring drawn at the card`);
+        const ringTop = card.ringY - 30 * unit;
+        assert.ok(
+          ringTop - headerBottom >= 20 * unit,
+          `[${width}x${height}] ${directionId} @${t}s: ring top ${ringTop} vs corner title bottom ${headerBottom}`,
+        );
+        for (const c of texts.filter(isCardText)) {
+          assert.ok(c.y - c.fontPx / 2 > ringTop, `"${c.text}" sits below the ring`);
+        }
+        // 上档确实比居中更靠上
+        assert.ok(card.anchorY < height * 0.46 - 40 * unit);
       }
     }
   }

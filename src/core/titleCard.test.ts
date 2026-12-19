@@ -44,6 +44,12 @@ test('resolveMoodLabel: AI label by default, edit wins, cleared or switched off 
   assert.equal(resolveMoodLabel({ analysis: { moodLabelZh: '' } }, '占位'), '占位');
   assert.equal(resolveMoodLabel({}, '占位'), '占位');
   assert.equal(resolveMoodLabel({ analysis: null, moodLabel: '自定' }, '占位'), '自定');
+  // 清空 / 关掉时绝不回退占位文案，哪怕 AI 标签本身是空的
+  for (const analysis of [{ moodLabelZh: '' }, { moodLabelZh: AI_LABEL }, null, undefined]) {
+    assert.equal(resolveMoodLabel({ analysis, moodLabel: '' }, '占位'), undefined);
+    assert.equal(resolveMoodLabel({ analysis, showMoodLabel: false }, '占位'), undefined);
+    assert.equal(resolveMoodLabel({ analysis, showMoodLabel: false, moodLabel: '自定' }, '占位'), undefined);
+  }
 });
 
 test('nextMoodLabelAfterEdit: retyping the AI label counts as not edited; clearing is kept as an edit', () => {
