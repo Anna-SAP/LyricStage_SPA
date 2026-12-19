@@ -132,6 +132,8 @@ export type BilingualDisplayMode = 'bilingual' | 'original' | 'translation';
 export interface LyricVideoProject {
   id?: string;
   title: string;
+  /** 歌名译文（可选）。旧项目 / 旧分享没有该字段，按仅原文显示。 */
+  titleTranslation?: string;
   artist?: string;
   rawLyrics: string;
   lyricsSource?: LyricsSource;

@@ -11,6 +11,10 @@ interface TimingDrawerProps {
   timingOffset: number;
   activeLineIndex: number | null;
   translationToolbar?: ReactNode;
+  /** 歌名原文（只读展示） */
+  songTitle?: string;
+  /** 歌名译文编辑行（输入框 + 单独重译按钮） */
+  titleTranslationField?: ReactNode;
   onClose: () => void;
   onChangeOffset: (newOffset: number) => void;
   onNudgeLine: (lineIndex: number, deltaStart: number, deltaEnd: number) => void;
@@ -25,6 +29,8 @@ export function TimingDrawer({
   timingOffset,
   activeLineIndex,
   translationToolbar,
+  songTitle,
+  titleTranslationField,
   onClose,
   onChangeOffset,
   onNudgeLine,
@@ -106,6 +112,17 @@ export function TimingDrawer({
       )}
 
       <div className="mt-4 max-h-80 overflow-y-auto divide-y divide-white/5">
+        {titleTranslationField && songTitle && (
+          <div data-testid="title-translation-row" className="space-y-1.5 py-3 px-2">
+            <div className="flex items-baseline gap-2">
+              <span className="shrink-0 rounded border border-white/10 px-1.5 py-0.5 text-[11px] text-[#A1A1AA]">
+                歌名
+              </span>
+              <span className="min-w-0 break-words text-sm text-[#F4F2ED]">{songTitle}</span>
+            </div>
+            {titleTranslationField}
+          </div>
+        )}
         {spokenLines.map((line) => {
           const isCurrent = line.lineIndex === activeLineIndex;
           const originalLineText = line.originalText ?? getVisibleLyricLineText(line.tokens);

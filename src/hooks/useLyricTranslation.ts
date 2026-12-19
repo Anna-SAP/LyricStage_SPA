@@ -2,9 +2,11 @@ import { useCallback, useRef, useState } from 'react';
 import { aiFetch } from '../api/aiAccess';
 import {
   createFetchTranslateBatch,
+  planTitleTranslation,
   planTranslationBatches,
   runBatchedLyricTranslation,
   type BatchTranslateProgress,
+  type TitleTranslationInput,
   type TranslationTargetLanguage,
 } from '../core/bilingualTranslate';
 import type { AlignedLine, ParsedLine } from '../types/lyricVideo';
@@ -14,62 +16,106 @@ type LineLike = ParsedLine | AlignedLine;
 // 翻译请求附带「AI 访问」凭证（BYOK Key / 邀请码），并在需要凭证时自动打开「AI 访问」窗口
 const fetchTranslateBatchWithAccess = createFetchTranslateBatch(aiFetch);
 
+/** 一次翻译运行除歌词行以外的结果 */
+export interface TranslationApplyExtras {
+  /** 新的歌名译文；undefined 表示这次没有新的歌名译文（保留原值） */
+  titleTranslation?: string;
+}
+
+export type TranslationApplyHandler = (
+  translations: Map<number, string>,
+  overwriteExisting: boolean,
+  extras: TranslationApplyExtras,
+) => void;
+
+/** 当前正在翻译的范围：歌词（可能连同歌名）或只译歌名 */
+export type TranslationScope = 'lyrics' | 'title';
+
+interface RunParams<TSnapshot> {
+  lines: LineLike[];
+  /** 歌名（可选）：批量翻译时一并翻译，已有译文不覆盖 */
+  title?: TitleTranslationInput | null;
+  captureSnapshot: () => TSnapshot;
+  onApply: TranslationApplyHandler;
+}
+
 export interface LyricTranslationController<TSnapshot> {
   targetLanguage: TranslationTargetLanguage;
   setTargetLanguage: (lang: TranslationTargetLanguage) => void;
   isTranslating: boolean;
+  translatingScope: TranslationScope | null;
+  /** 最近一次运行的范围：「重试」要沿用它（只译歌名的重试不能去动歌词行） */
+  lastRunScope: TranslationScope;
   progress: BatchTranslateProgress | null;
   error: string | null;
+  /** 非阻断提示（例如歌词已译完但歌名没译出来） */
+  notice: string | null;
   canUndo: boolean;
-  startTranslation: (params: {
-    lines: LineLike[];
-    overwriteExisting: boolean;
-    captureSnapshot: () => TSnapshot;
-    onApply: (translations: Map<number, string>, overwriteExisting: boolean) => void;
-  }) => Promise<void>;
-  retry: (params: {
-    lines: LineLike[];
-    captureSnapshot: () => TSnapshot;
-    onApply: (translations: Map<number, string>, overwriteExisting: boolean) => void;
-  }) => Promise<void>;
+  startTranslation: (params: RunParams<TSnapshot> & { overwriteExisting: boolean }) => Promise<void>;
+  /** 单独重译歌名：用户主动触发，替换现有歌名译文；不动歌词行 */
+  retranslateTitle: (params: RunParams<TSnapshot>) => Promise<void>;
+  retry: (params: RunParams<TSnapshot>) => Promise<void>;
   cancel: () => void;
   undo: () => TSnapshot | null;
   clearError: () => void;
+  clearNotice: () => void;
   resetHistory: () => void;
 }
+
+const TITLE_FAILED_NOTICE = '歌词已翻译完成，但歌名这次没有译出来。可点击歌名旁的「AI 翻译歌名」重试，或手动填写。';
 
 export function useLyricTranslation<TSnapshot>(): LyricTranslationController<TSnapshot> {
   const [targetLanguage, setTargetLanguage] = useState<TranslationTargetLanguage>('zh-Hans');
   const [isTranslating, setIsTranslating] = useState(false);
+  const [translatingScope, setTranslatingScope] = useState<TranslationScope | null>(null);
+  const [lastRunScope, setLastRunScope] = useState<TranslationScope>('lyrics');
   const [progress, setProgress] = useState<BatchTranslateProgress | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
   const [undoSnapshot, setUndoSnapshot] = useState<TSnapshot | null>(null);
 
   const abortRef = useRef<AbortController | null>(null);
   const partialCacheRef = useRef<Map<number, string>>(new Map());
-  const lastOverwriteRef = useRef<boolean>(false);
+  const partialTitleRef = useRef<string | undefined>(undefined);
+  const lastRunRef = useRef<{ overwriteExisting: boolean; titleOnly: boolean }>({
+    overwriteExisting: false,
+    titleOnly: false,
+  });
   const pendingSnapshotRef = useRef<TSnapshot | null>(null);
 
   const execute = useCallback(
-    async (params: {
-      lines: LineLike[];
-      overwriteExisting: boolean;
-      captureSnapshot: () => TSnapshot;
-      onApply: (translations: Map<number, string>, overwriteExisting: boolean) => void;
-      isRetry?: boolean;
-    }) => {
-      const { lines, overwriteExisting, captureSnapshot, onApply, isRetry } = params;
+    async (
+      params: RunParams<TSnapshot> & {
+        overwriteExisting: boolean;
+        titleOnly: boolean;
+        isRetry?: boolean;
+      },
+    ) => {
+      const { lines, title, overwriteExisting, titleOnly, captureSnapshot, onApply, isRetry } = params;
       if (isTranslating) return;
 
       const plan = planTranslationBatches(lines, { overwriteExisting });
-      if (plan.targets.length === 0) {
-        setError('当前歌词均已有译文；如需重新生成，请点击「重新翻译全部」。');
+      const lineTargetCount = titleOnly ? 0 : plan.targets.length;
+      const titlePlan = planTitleTranslation(title, { force: titleOnly });
+
+      if (titleOnly && !titlePlan.originalText) {
+        setError('请先填写歌曲标题，再翻译歌名。');
+        return;
+      }
+      if (lineTargetCount === 0 && !titlePlan.needsTranslation) {
+        setError(
+          titlePlan.originalText
+            ? '当前歌词与歌名均已有译文；如需重新生成，请点击「重新翻译全部」或歌名旁的「重译歌名」。'
+            : '当前歌词均已有译文；如需重新生成，请点击「重新翻译全部」。',
+        );
         return;
       }
 
       if (!isRetry) {
         partialCacheRef.current = new Map();
-        lastOverwriteRef.current = overwriteExisting;
+        partialTitleRef.current = undefined;
+        lastRunRef.current = { overwriteExisting, titleOnly };
+        setLastRunScope(titleOnly ? 'title' : 'lyrics');
         pendingSnapshotRef.current = captureSnapshot();
       } else if (!pendingSnapshotRef.current) {
         pendingSnapshotRef.current = captureSnapshot();
@@ -78,44 +124,74 @@ export function useLyricTranslation<TSnapshot>(): LyricTranslationController<TSn
       const controller = new AbortController();
       abortRef.current = controller;
       setError(null);
+      setNotice(null);
       setIsTranslating(true);
-      setProgress({
-        currentBatch: 1,
-        totalBatches: Math.max(1, plan.batches.length),
-        completedLines: partialCacheRef.current.size,
-        totalLines: plan.targets.length,
-      });
+      setTranslatingScope(titleOnly ? 'title' : 'lyrics');
+      setProgress(
+        titleOnly
+          ? null
+          : {
+              currentBatch: 1,
+              totalBatches: Math.max(1, plan.batches.length),
+              completedLines: partialCacheRef.current.size,
+              totalLines: plan.targets.length,
+            },
+      );
 
       try {
         const result = await runBatchedLyricTranslation({
           lines,
           targetLanguage,
           overwriteExisting,
+          title,
+          titleOnly,
+          forceTitle: titleOnly,
           initialCachedTranslations: partialCacheRef.current,
+          initialCachedTitleTranslation: partialTitleRef.current,
           signal: controller.signal,
           fetchBatch: fetchTranslateBatchWithAccess,
-          onProgress: (nextProgress) => setProgress(nextProgress),
+          onProgress: (nextProgress) => {
+            if (!titleOnly) setProgress(nextProgress);
+          },
           onBatchComplete: (acc) => {
             partialCacheRef.current = new Map(acc);
+          },
+          onTitleComplete: (titleTranslation) => {
+            partialTitleRef.current = titleTranslation;
           },
         });
 
         const snapshotToSave = pendingSnapshotRef.current;
         partialCacheRef.current = new Map();
+        partialTitleRef.current = undefined;
         pendingSnapshotRef.current = null;
+
+        if (titleOnly && !result.titleTranslation) {
+          // 只译歌名却没有拿到译文：什么都不改，提示重试
+          setError('歌名译文未能生成，请重试。');
+          return;
+        }
+
         if (snapshotToSave !== null) {
           setUndoSnapshot(snapshotToSave);
         }
-        onApply(result.translations, overwriteExisting);
+        onApply(result.translations, overwriteExisting, {
+          titleTranslation: result.titleTranslation,
+        });
+        if (result.titleFailed) {
+          setNotice(TITLE_FAILED_NOTICE);
+        }
       } catch (err: unknown) {
         if ((err as { name?: string })?.name === 'AbortError') {
           partialCacheRef.current = new Map();
+          partialTitleRef.current = undefined;
           pendingSnapshotRef.current = null;
           return;
         }
         setError((err as Error)?.message || 'AI 翻译失败，请重试。');
       } finally {
         setIsTranslating(false);
+        setTranslatingScope(null);
         setProgress(null);
         abortRef.current = null;
       }
@@ -124,26 +200,25 @@ export function useLyricTranslation<TSnapshot>(): LyricTranslationController<TSn
   );
 
   const startTranslation = useCallback(
-    async (params: {
-      lines: LineLike[];
-      overwriteExisting: boolean;
-      captureSnapshot: () => TSnapshot;
-      onApply: (translations: Map<number, string>, overwriteExisting: boolean) => void;
-    }) => {
-      await execute({ ...params, isRetry: false });
+    async (params: RunParams<TSnapshot> & { overwriteExisting: boolean }) => {
+      await execute({ ...params, titleOnly: false, isRetry: false });
+    },
+    [execute],
+  );
+
+  const retranslateTitle = useCallback(
+    async (params: RunParams<TSnapshot>) => {
+      await execute({ ...params, overwriteExisting: false, titleOnly: true, isRetry: false });
     },
     [execute],
   );
 
   const retry = useCallback(
-    async (params: {
-      lines: LineLike[];
-      captureSnapshot: () => TSnapshot;
-      onApply: (translations: Map<number, string>, overwriteExisting: boolean) => void;
-    }) => {
+    async (params: RunParams<TSnapshot>) => {
       await execute({
         ...params,
-        overwriteExisting: lastOverwriteRef.current,
+        overwriteExisting: lastRunRef.current.overwriteExisting,
+        titleOnly: lastRunRef.current.titleOnly,
         isRetry: true,
       });
     },
@@ -159,18 +234,23 @@ export function useLyricTranslation<TSnapshot>(): LyricTranslationController<TSn
     const restored = undoSnapshot;
     setUndoSnapshot(null);
     setError(null);
+    setNotice(null);
     return restored;
   }, [undoSnapshot]);
 
   const clearError = useCallback(() => setError(null), []);
+  const clearNotice = useCallback(() => setNotice(null), []);
 
   const resetHistory = useCallback(() => {
     abortRef.current?.abort();
     partialCacheRef.current = new Map();
+    partialTitleRef.current = undefined;
     pendingSnapshotRef.current = null;
     setUndoSnapshot(null);
     setError(null);
+    setNotice(null);
     setIsTranslating(false);
+    setTranslatingScope(null);
     setProgress(null);
   }, []);
 
@@ -178,14 +258,19 @@ export function useLyricTranslation<TSnapshot>(): LyricTranslationController<TSn
     targetLanguage,
     setTargetLanguage,
     isTranslating,
+    translatingScope,
+    lastRunScope,
     progress,
     error,
+    notice,
     canUndo: undoSnapshot !== null,
     startTranslation,
+    retranslateTitle,
     retry,
     cancel,
     undo,
     clearError,
+    clearNotice,
     resetHistory,
   };
 }

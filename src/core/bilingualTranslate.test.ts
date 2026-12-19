@@ -9,6 +9,7 @@ import {
   buildBilingualTxtFileName,
   enforceRepeatedLineConsistency,
   formatBilingualTxtExport,
+  planTitleTranslation,
   planTranslationBatches,
   runBatchedLyricTranslation,
   sanitizeTranslatedLine,
@@ -172,4 +173,278 @@ test('runBatchedLyricTranslation reports multi-batch progress and resumes from c
   });
 
   assert.equal(retryResult.translations.size, 25);
+});
+
+// ---- 歌名翻译（与歌词行同等对待）----
+
+const SAY_IT_STRAIGHT_PATH = path.resolve(
+  process.cwd(),
+  'test/fixtures/lyrics/Say_It_Straight_lyrics.txt',
+);
+const SAY_IT_STRAIGHT_TITLE = 'Say It Straight';
+
+type FetchPayload = Parameters<
+  NonNullable<Parameters<typeof runBatchedLyricTranslation>[0]['fetchBatch']>
+>[0];
+
+function echoLines(payload: FetchPayload) {
+  return payload.lines.map((l) => ({ lineIndex: l.lineIndex, translation: `译:${l.originalText}` }));
+}
+
+test('planTitleTranslation: existing title translation is kept unless the user forces a re-translation', () => {
+  assert.deepEqual(planTitleTranslation(undefined), { originalText: '', needsTranslation: false });
+  assert.deepEqual(planTitleTranslation({ originalText: '   ' }), {
+    originalText: '',
+    needsTranslation: false,
+  });
+  assert.deepEqual(planTitleTranslation({ originalText: ' Say It  Straight ' }), {
+    originalText: 'Say It Straight',
+    needsTranslation: true,
+  });
+  assert.deepEqual(
+    planTitleTranslation({ originalText: 'Say It Straight', existingTranslation: '有话直说' }),
+    { originalText: 'Say It Straight', needsTranslation: false, keptTranslation: '有话直说' },
+  );
+  assert.deepEqual(
+    planTitleTranslation(
+      { originalText: 'Say It Straight', existingTranslation: '有话直说' },
+      { force: true },
+    ),
+    { originalText: 'Say It Straight', needsTranslation: true },
+  );
+});
+
+test('Say It Straight: the title is translated once, with the first batch, and section tags are never sent', async () => {
+  const parsed = parseLyrics(fs.readFileSync(SAY_IT_STRAIGHT_PATH, 'utf-8'));
+  const payloads: FetchPayload[] = [];
+
+  const result = await runBatchedLyricTranslation({
+    lines: parsed,
+    targetLanguage: 'zh-Hans',
+    overwriteExisting: false,
+    title: { originalText: SAY_IT_STRAIGHT_TITLE },
+    fetchBatch: async (payload) => {
+      payloads.push(payload);
+      return {
+        detectedSourceLanguage: 'English',
+        translations: echoLines(payload),
+        titleTranslation: payload.translateTitle ? '《有话直说》' : undefined,
+      };
+    },
+  });
+
+  // 57 行演唱歌词分 3 批（20 / 20 / 17），10 个段落标记不参与翻译
+  assert.deepEqual(payloads.map((p) => p.lines.length), [20, 20, 17]);
+  assert.equal(result.translations.size, 57);
+  assert.ok(payloads.every((p) => p.lines.every((l) => !l.originalText.startsWith('['))));
+
+  // 歌名只随第一批请求翻译；每一批都带歌名作为语境
+  assert.deepEqual(payloads.map((p) => p.translateTitle === true), [true, false, false]);
+  assert.ok(payloads.every((p) => p.songTitle === SAY_IT_STRAIGHT_TITLE));
+  assert.ok(payloads[0].fullLyricsContext.includes('[Chorus]'));
+  assert.ok(payloads[0].fullLyricsContext.includes('Say it to me, say it straight'));
+
+  // 译出的歌名经过清洗，并作为术语参考带给后续批次
+  assert.equal(result.titleTranslation, '有话直说');
+  assert.equal(result.titleRequested, true);
+  assert.equal(result.titleFailed, false);
+  assert.deepEqual(payloads[1].knownTranslations[0], {
+    originalText: SAY_IT_STRAIGHT_TITLE,
+    translation: '有话直说',
+  });
+});
+
+test('batch translation never overwrites an existing title translation, even in overwrite-all mode', async () => {
+  const parsed = parseLyrics(fs.readFileSync(SAY_IT_STRAIGHT_PATH, 'utf-8'));
+
+  for (const overwriteExisting of [false, true]) {
+    const payloads: FetchPayload[] = [];
+    const result = await runBatchedLyricTranslation({
+      lines: parsed,
+      targetLanguage: 'zh-Hans',
+      overwriteExisting,
+      title: { originalText: SAY_IT_STRAIGHT_TITLE, existingTranslation: '直说无妨' },
+      fetchBatch: async (payload) => {
+        payloads.push(payload);
+        return { translations: echoLines(payload), titleTranslation: '不该被采用' };
+      },
+    });
+
+    assert.ok(payloads.every((p) => p.translateTitle !== true), 'title must not be requested');
+    assert.equal(result.titleTranslation, undefined, 'no new title translation is produced');
+    assert.equal(result.titleRequested, false);
+    // 现有歌名译文作为一致性参考发给模型
+    assert.deepEqual(payloads[0].knownTranslations[0], {
+      originalText: SAY_IT_STRAIGHT_TITLE,
+      translation: '直说无妨',
+    });
+    assert.equal(result.translations.size, 57);
+  }
+});
+
+test('re-translate title: only the title is requested, lyric lines are context and stay untouched', async () => {
+  const raw = [
+    '[Chorus]',
+    'Say it to me, say it straight / 对我说吧，有话直说',
+    'We can mend what we don’t name',
+  ].join('\n');
+  const parsed = parseLyrics(raw);
+  const payloads: FetchPayload[] = [];
+
+  const result = await runBatchedLyricTranslation({
+    lines: parsed,
+    targetLanguage: 'zh-Hans',
+    overwriteExisting: false,
+    title: { originalText: SAY_IT_STRAIGHT_TITLE, existingTranslation: '旧译名' },
+    titleOnly: true,
+    forceTitle: true,
+    fetchBatch: async (payload) => {
+      payloads.push(payload);
+      return { translations: [], titleTranslation: '有话直说' };
+    },
+  });
+
+  assert.equal(payloads.length, 1);
+  assert.deepEqual(payloads[0].lines, []);
+  assert.equal(payloads[0].translateTitle, true);
+  assert.equal(payloads[0].songTitle, SAY_IT_STRAIGHT_TITLE);
+  // 旧译名不作为参考（用户要的是重译）；已有的歌词译文作为语境
+  assert.deepEqual(payloads[0].knownTranslations, [
+    { originalText: 'Say it to me, say it straight', translation: '对我说吧，有话直说' },
+  ]);
+  assert.equal(result.titleTranslation, '有话直说');
+  // 歌词行一行都没动：返回的行译文为空，尚无译文的那一行也不会被顺带翻译
+  assert.equal(result.translations.size, 0);
+  assert.equal(result.totalTargets, 0);
+});
+
+test('a failed title translation does not fail the lyric lines; the title stays empty and can be retried', async () => {
+  const parsed = parseLyrics(fs.readFileSync(SAY_IT_STRAIGHT_PATH, 'utf-8'));
+
+  for (const badTitle of [undefined, '', '   ', '""']) {
+    const result = await runBatchedLyricTranslation({
+      lines: parsed,
+      targetLanguage: 'zh-Hans',
+      overwriteExisting: false,
+      title: { originalText: SAY_IT_STRAIGHT_TITLE },
+      fetchBatch: async (payload) => ({
+        translations: echoLines(payload),
+        titleTranslation: badTitle,
+      }),
+    });
+    assert.equal(result.translations.size, 57, 'lyric lines are still returned');
+    assert.equal(result.titleTranslation, undefined);
+    assert.equal(result.titleRequested, true);
+    assert.equal(result.titleFailed, true);
+  }
+});
+
+test('missing lyric lines still fail the batch (existing rule); retry reuses the cached title translation', async () => {
+  const parsed = parseLyrics(fs.readFileSync(SAY_IT_STRAIGHT_PATH, 'utf-8'));
+  const partialCache = new Map<number, string>();
+  let cachedTitle: string | undefined;
+  let callCount = 0;
+
+  await assert.rejects(
+    runBatchedLyricTranslation({
+      lines: parsed,
+      targetLanguage: 'zh-Hans',
+      overwriteExisting: false,
+      title: { originalText: SAY_IT_STRAIGHT_TITLE },
+      initialCachedTranslations: partialCache,
+      onBatchComplete: (acc) => {
+        for (const [k, v] of acc) partialCache.set(k, v);
+      },
+      onTitleComplete: (t) => {
+        cachedTitle = t;
+      },
+      fetchBatch: async (payload) => {
+        callCount += 1;
+        if (callCount === 2) {
+          // 第二批没有返回任何行（重复的副歌行可由已知译文补齐，其余行缺失）：按现有规则整批报错
+          return { translations: [] };
+        }
+        return { translations: echoLines(payload), titleTranslation: '有话直说' };
+      },
+    }),
+    /第 2\/3 批翻译结果缺少第 \d+ 行译文/,
+  );
+  assert.equal(partialCache.size, 20);
+  assert.equal(cachedTitle, '有话直说');
+
+  const retryPayloads: FetchPayload[] = [];
+  const retry = await runBatchedLyricTranslation({
+    lines: parsed,
+    targetLanguage: 'zh-Hans',
+    overwriteExisting: false,
+    title: { originalText: SAY_IT_STRAIGHT_TITLE },
+    initialCachedTranslations: partialCache,
+    initialCachedTitleTranslation: cachedTitle,
+    fetchBatch: async (payload) => {
+      retryPayloads.push(payload);
+      return { translations: echoLines(payload) };
+    },
+  });
+  assert.deepEqual(retryPayloads.map((p) => p.lines.length), [20, 17]);
+  assert.ok(retryPayloads.every((p) => p.translateTitle !== true), 'title is not requested twice');
+  assert.equal(retry.titleTranslation, '有话直说');
+  assert.equal(retry.titleFailed, false);
+  assert.equal(retry.translations.size, 57);
+});
+
+test('when every lyric line already has a translation, AI translate still fills in a missing title', async () => {
+  const parsed = parseLyrics('Say it to me, say it straight / 对我说吧，有话直说');
+  const payloads: FetchPayload[] = [];
+  const result = await runBatchedLyricTranslation({
+    lines: parsed,
+    targetLanguage: 'zh-Hans',
+    overwriteExisting: false,
+    title: { originalText: SAY_IT_STRAIGHT_TITLE },
+    fetchBatch: async (payload) => {
+      payloads.push(payload);
+      return { translations: [], titleTranslation: '有话直说' };
+    },
+  });
+  assert.equal(payloads.length, 1);
+  assert.deepEqual(payloads[0].lines, []);
+  assert.equal(result.titleTranslation, '有话直说');
+
+  // 没有歌名、歌词也都译完：不发任何请求（与改动前一致）
+  const none = await runBatchedLyricTranslation({
+    lines: parsed,
+    targetLanguage: 'zh-Hans',
+    overwriteExisting: false,
+    fetchBatch: async () => {
+      throw new Error('must not be called');
+    },
+  });
+  assert.equal(none.totalTargets, 0);
+  assert.equal(none.titleRequested, false);
+});
+
+test('translating the title never touches alignment: line timings and tokens are identical afterwards', async () => {
+  const parsed = parseLyrics(fs.readFileSync(SAY_IT_STRAIGHT_PATH, 'utf-8'));
+  const spoken = parsed.filter((l) => !l.isBlank && !l.isDirective);
+  const aligned = applyAlignmentResponse(
+    parsed,
+    spoken.map((l, i) => ({ lineIndex: l.lineIndex, start: 5 + i * 3, end: 7.5 + i * 3 })),
+    200,
+  );
+  const before = JSON.stringify(aligned.map((l) => ({ s: l.start, e: l.end, t: l.tokens })));
+
+  const result = await runBatchedLyricTranslation({
+    lines: aligned,
+    targetLanguage: 'zh-Hans',
+    overwriteExisting: false,
+    title: { originalText: SAY_IT_STRAIGHT_TITLE },
+    fetchBatch: async (payload) => ({
+      translations: echoLines(payload),
+      titleTranslation: payload.translateTitle ? '有话直说' : undefined,
+    }),
+  });
+  const updated = applyTranslationsToAlignedLines(aligned, result.translations, false);
+  const after = JSON.stringify(updated.map((l) => ({ s: l.start, e: l.end, t: l.tokens })));
+  assert.equal(after, before);
+  assert.equal(result.titleTranslation, '有话直说');
+  assert.equal(updated.filter((l) => l.translation).length, 57);
 });

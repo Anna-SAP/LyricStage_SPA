@@ -18,6 +18,7 @@ import {
   type WrappedVisualLine,
 } from '../core/lyricLineLayout';
 import { resolveBilingualDisplayMode, tokenizeLine } from '../core/lyrics';
+import { getEffectiveTitleTranslation, resolveTitleDisplay } from '../core/songTitle';
 import {
   applySolidBackgroundContrast,
   getVisualTheme,
@@ -983,21 +984,54 @@ export function renderLyricVideoFrame({
     ctx.restore();
   }
 
-  ctx.font = `500 ${15 * unit}px ${theme.fontDisplay}`;
+  // 标题跟随双语显示模式：双语 = 原文 + 译文（小一号），仅原文 / 仅译文各显示一种（无译文回退原文）
+  const displayMode = resolveBilingualDisplayMode(
+    project.bilingualDisplayMode,
+    project.lines,
+    getEffectiveTitleTranslation(project.title, project.titleTranslation),
+  );
+  const titleDisplay = resolveTitleDisplay(project.title, project.titleTranslation, displayMode);
+
+  const headerFont = `500 ${15 * unit}px ${theme.fontDisplay}`;
+  ctx.font = headerFont;
   ctx.fillStyle = theme.inkSecondary;
   ctx.globalAlpha = 0.72;
-  const headerLabel = project.artist
-    ? `${project.title}  ·  ${project.artist}`
-    : project.title;
-  ctx.fillText(headerLabel, sidePad, topPad, leftMaxWidth);
+  if (!titleDisplay.secondary) {
+    const headerLabel = project.artist
+      ? `${titleDisplay.primary}  ·  ${project.artist}`
+      : titleDisplay.primary;
+    ctx.fillText(headerLabel, sidePad, topPad, leftMaxWidth);
+  } else {
+    // 「原文 / 译文  ·  歌手」同一行；译文小一号。超宽时各段按同一比例横向压缩（与单语标题的 maxWidth 行为一致）
+    const segments: Array<{ text: string; font: string }> = [
+      { text: `${titleDisplay.primary} / `, font: headerFont },
+      { text: titleDisplay.secondary, font: `400 ${13 * unit}px ${theme.fontDisplay}` },
+    ];
+    if (project.artist) {
+      segments.push({ text: `  ·  ${project.artist}`, font: headerFont });
+    }
+    const widths = segments.map((seg) => {
+      ctx.font = seg.font;
+      return ctx.measureText(seg.text).width;
+    });
+    const totalWidth = widths.reduce((acc, w) => acc + w, 0);
+    const squeeze = totalWidth > leftMaxWidth && totalWidth > 0 ? leftMaxWidth / totalWidth : 1;
+    let headerX = sidePad;
+    segments.forEach((seg, i) => {
+      const segWidth = widths[i] * squeeze;
+      ctx.font = seg.font;
+      if (squeeze < 1) {
+        ctx.fillText(seg.text, headerX, topPad, segWidth);
+      } else {
+        ctx.fillText(seg.text, headerX, topPad);
+      }
+      headerX += segWidth;
+    });
+  }
   ctx.restore();
 
   const state = getActiveLyricState(project.lines, currentTime, project.timingOffset);
   const lyricPosition = normalizeLyricPosition(project.lyricPosition);
-  const displayMode = resolveBilingualDisplayMode(
-    project.bilingualDisplayMode,
-    project.lines,
-  );
   const metrics = computeLyricFontMetrics({
     width,
     height,
@@ -1013,8 +1047,18 @@ export function renderLyricVideoFrame({
     const approachFade =
       state.nextEntryIn > 0 && state.nextEntryIn < 0.7 ? clamp(state.nextEntryIn / 0.7, 0.15, 1) : 1;
 
+    // 片头 / 间奏 / 片尾大标题。双语时译文作为副行紧跟在原文下方（小一号，与歌词双语排版一致）；
+    // 标题与呼吸圆环整体上移一个副行的高度，主题小字（情绪标签 / 开唱倒计时）位置保持不变，
+    // 因此「原文 + 译文」是一组，主题小字仍是单独一行，两者不会混在一起。
+    const titleFontPx = Math.round((isPortrait ? 38 : 44) * unit);
+    const subTitleText = titleDisplay.secondary;
+    const subTitleFontPx = Math.round(titleFontPx * 0.58);
+    const subTitleGap = Math.round(titleFontPx * 0.16);
+    const titleLift = subTitleText ? subTitleFontPx + subTitleGap : 0;
+    const titleY = centerY - titleLift;
+
     // Breathing kinetic pulse ring neatly positioned above title (never colliding with text)
-    const ringY = centerY - 76 * unit;
+    const ringY = titleY - 76 * unit;
     const ringRadius = (20 + audioEnergy * 8 + Math.sin(currentTime * 2) * 2) * unit;
     ctx.globalAlpha = approachFade;
 
@@ -1041,11 +1085,25 @@ export function renderLyricVideoFrame({
     }
 
     // Center title
-    ctx.font = `700 ${Math.round((isPortrait ? 38 : 44) * unit)}px ${theme.fontDisplay}`;
+    ctx.font = `700 ${titleFontPx}px ${theme.fontDisplay}`;
     ctx.fillStyle = theme.inkActive;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    ctx.fillText(project.title, centerX, centerY);
+    ctx.fillText(titleDisplay.primary, centerX, titleY);
+
+    if (subTitleText) {
+      ctx.save();
+      ctx.font = `500 ${subTitleFontPx}px ${theme.fontDisplay}`;
+      ctx.fillStyle = theme.inkPast;
+      ctx.globalAlpha = approachFade * 0.78;
+      ctx.fillText(
+        subTitleText,
+        centerX,
+        titleY + titleFontPx / 2 + subTitleGap + subTitleFontPx / 2,
+        width - sidePad * 2,
+      );
+      ctx.restore();
+    }
 
     ctx.font = `400 ${Math.round(15 * unit)}px ${theme.fontDisplay}`;
     ctx.fillStyle = theme.inkSecondary;

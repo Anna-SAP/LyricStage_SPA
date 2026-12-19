@@ -19,12 +19,16 @@ import {
   formatBilingualTxtExport,
 } from '../core/bilingualTranslate';
 import { countDirectiveLines, countSpeakableUnits, parseLyrics } from '../core/lyrics';
-import { useLyricTranslation } from '../hooks/useLyricTranslation';
+import { normalizeTitleTranslation } from '../core/songTitle';
+import { useLyricTranslation, type TranslationApplyExtras } from '../hooks/useLyricTranslation';
 import { renderLyricVideoFrame } from '../renderer/lyricVideoRenderer';
 import { LyricTranslationToolbar } from './LyricTranslationToolbar';
+import { TitleTranslationField } from './TitleTranslationField';
 
 interface UploadStageProps {
   songTitle: string;
+  /** 歌名译文（初始为空；手动填写或由 AI 翻译写入） */
+  songTitleTranslation: string;
   lyricFile: { name: string; rawText: string } | null;
   audioFile: {
     name: string;
@@ -39,6 +43,7 @@ interface UploadStageProps {
   generationStage: string;
   errorMessage: string | null;
   onChangeSongTitle: (title: string) => void;
+  onChangeSongTitleTranslation: (translation: string) => void;
   onSelectLyricFile: (file: File) => void;
   onUpdateLyricRawText: (rawText: string) => void;
   onClearLyricFile: () => void;
@@ -52,6 +57,7 @@ interface UploadStageProps {
 
 export function UploadStage({
   songTitle,
+  songTitleTranslation,
   lyricFile,
   audioFile,
   isImportingSuno,
@@ -60,6 +66,7 @@ export function UploadStage({
   generationStage,
   errorMessage,
   onChangeSongTitle,
+  onChangeSongTitleTranslation,
   onSelectLyricFile,
   onUpdateLyricRawText,
   onClearLyricFile,
@@ -79,7 +86,10 @@ export function UploadStage({
   const [isAudioPlaying, setIsAudioPlaying] = useState(false);
   const [audioPreviewTime, setAudioPreviewTime] = useState(0);
 
-  const translationCtrl = useLyricTranslation<string>();
+  const translationCtrl = useLyricTranslation<{
+    rawText: string | null;
+    titleTranslation: string;
+  }>();
   const lastInternalRawRef = useRef<string | null>(null);
 
   const sampleShowcase = useMemo(() => buildSampleProject(), []);
@@ -196,7 +206,12 @@ export function UploadStage({
   const handleApplyRawTranslations = (
     translations: Map<number, string>,
     overwriteExisting: boolean,
+    extras: TranslationApplyExtras,
   ) => {
+    // 歌名还没有译文时，批量翻译会一并带回歌名译文；已有的歌名译文不会被覆盖
+    if (extras.titleTranslation) {
+      onChangeSongTitleTranslation(extras.titleTranslation);
+    }
     if (!lyricFile) return;
     const nextRaw = applyTranslationsToRawLyrics(
       lyricFile.rawText,
@@ -206,6 +221,28 @@ export function UploadStage({
     lastInternalRawRef.current = nextRaw;
     onUpdateLyricRawText(nextRaw);
   };
+
+  // 单独（重）译歌名：只写歌名译文，不动歌词
+  const handleApplyTitleRetranslation = (
+    _translations: Map<number, string>,
+    _overwriteExisting: boolean,
+    extras: TranslationApplyExtras,
+  ) => {
+    if (extras.titleTranslation) {
+      onChangeSongTitleTranslation(extras.titleTranslation);
+    }
+  };
+
+  const captureTranslationSnapshot = () => ({
+    rawText: lyricFile?.rawText ?? null,
+    titleTranslation: songTitleTranslation,
+  });
+
+  const titleTranslationInput = {
+    originalText: songTitle,
+    existingTranslation: normalizeTitleTranslation(songTitleTranslation),
+  };
+  const hasSongTitle = songTitle.trim().length > 0;
 
   const handleDownloadUploadBilingualTxt = () => {
     if (!lyricFile || !lyricStats) return;
@@ -260,6 +297,48 @@ export function UploadStage({
                 maxLength={80}
                 className="w-full rounded-xl border border-white/10 bg-[#111114] px-4 py-3 text-sm text-[#F4F2ED] placeholder:text-[#71717A] transition-colors focus:border-[#E04F33] focus:outline-none"
               />
+              {hasSongTitle && (
+                <div className="mt-2 space-y-1.5">
+                  <label
+                    htmlFor="song-title-translation-input"
+                    className="block text-xs font-medium text-[#A1A1AA]"
+                  >
+                    歌名译文（可选，双语模式下与原文标题一起显示）
+                  </label>
+                  <TitleTranslationField
+                    inputId="song-title-translation-input"
+                    variant="form"
+                    originalTitle={songTitle}
+                    value={songTitleTranslation}
+                    onChange={(next) => onChangeSongTitleTranslation(next ?? '')}
+                    onRetranslate={() =>
+                      translationCtrl.retranslateTitle({
+                        lines: lyricStats?.parsed ?? [],
+                        title: titleTranslationInput,
+                        captureSnapshot: captureTranslationSnapshot,
+                        onApply: handleApplyTitleRetranslation,
+                      })
+                    }
+                    isTranslatingTitle={translationCtrl.translatingScope === 'title'}
+                    aiDisabled={translationCtrl.isTranslating || isGenerating}
+                  />
+                  {!lyricFile && translationCtrl.error && (
+                    <div
+                      role="alert"
+                      className="flex items-center justify-between gap-2 rounded-lg border border-red-500/30 bg-red-950/35 px-3 py-2 text-xs text-red-200"
+                    >
+                      <span>{translationCtrl.error}</span>
+                      <button
+                        type="button"
+                        onClick={translationCtrl.clearError}
+                        className="shrink-0 text-xs text-red-300 underline hover:text-white cursor-pointer"
+                      >
+                        关闭
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
 
             {/* Lyric TXT Dropzone */}
@@ -363,22 +442,28 @@ export function UploadStage({
                     totalTranslatableCount={lyricStats.nonBlankLines}
                     existingTranslationCount={lyricStats.bilingualCount}
                     isTranslating={translationCtrl.isTranslating}
+                    translatingScope={translationCtrl.translatingScope}
                     progress={translationCtrl.progress}
                     error={translationCtrl.error}
+                    notice={translationCtrl.notice}
+                    titlePending={hasSongTitle && !titleTranslationInput.existingTranslation}
+                    hasTitleTranslation={Boolean(titleTranslationInput.existingTranslation)}
                     canUndo={translationCtrl.canUndo}
                     onTranslateMissing={() =>
                       translationCtrl.startTranslation({
                         lines: lyricStats.parsed,
+                        title: titleTranslationInput,
                         overwriteExisting: false,
-                        captureSnapshot: () => lyricFile.rawText,
+                        captureSnapshot: captureTranslationSnapshot,
                         onApply: handleApplyRawTranslations,
                       })
                     }
                     onTranslateOverwriteAll={() =>
                       translationCtrl.startTranslation({
                         lines: lyricStats.parsed,
+                        title: titleTranslationInput,
                         overwriteExisting: true,
-                        captureSnapshot: () => lyricFile.rawText,
+                        captureSnapshot: captureTranslationSnapshot,
                         onApply: handleApplyRawTranslations,
                       })
                     }
@@ -386,16 +471,24 @@ export function UploadStage({
                     onRetry={() =>
                       translationCtrl.retry({
                         lines: lyricStats.parsed,
-                        captureSnapshot: () => lyricFile.rawText,
-                        onApply: handleApplyRawTranslations,
+                        title: titleTranslationInput,
+                        captureSnapshot: captureTranslationSnapshot,
+                        onApply:
+                          translationCtrl.lastRunScope === 'title'
+                            ? handleApplyTitleRetranslation
+                            : handleApplyRawTranslations,
                       })
                     }
                     onClearError={translationCtrl.clearError}
+                    onClearNotice={translationCtrl.clearNotice}
                     onUndo={() => {
-                      const prevRaw = translationCtrl.undo();
-                      if (prevRaw !== null) {
-                        lastInternalRawRef.current = prevRaw;
-                        onUpdateLyricRawText(prevRaw);
+                      const snap = translationCtrl.undo();
+                      if (snap !== null) {
+                        onChangeSongTitleTranslation(snap.titleTranslation);
+                        if (snap.rawText !== null) {
+                          lastInternalRawRef.current = snap.rawText;
+                          onUpdateLyricRawText(snap.rawText);
+                        }
                       }
                     }}
                     onDownloadBilingualTxt={handleDownloadUploadBilingualTxt}

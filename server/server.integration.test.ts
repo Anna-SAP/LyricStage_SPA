@@ -560,6 +560,253 @@ test('server integration with mock Gemini', async (t) => {
     }
   });
 
+  await t.test('translate: song title is translated with the lyrics; title failure never fails the lyric lines', async () => {
+    const app = await startApp({ GEMINI_BASE_URL: mock.baseUrl });
+    const interaction = (payload: unknown) => ({
+      status: 200,
+      body: {
+        id: 'it',
+        status: 'completed',
+        steps: [{ type: 'model_output', content: [{ type: 'text', text: JSON.stringify(payload) }] }],
+        usage: { total_tokens: 40 },
+      },
+    });
+    const visitorHeaders = { 'x-gemini-api-key': VISITOR_KEY };
+    const lines = [
+      { lineIndex: 21, originalText: 'Say it to me, say it straight', sectionHint: '[Chorus]' },
+      { lineIndex: 22, originalText: 'We can mend what we don’t name', sectionHint: '[Chorus]' },
+    ];
+    const lineTranslations = [
+      { lineIndex: 21, translation: '对我说吧，有话直说' },
+      { lineIndex: 22, translation: '不必点破，也能修补' },
+    ];
+    let lastBody: Record<string, unknown> = {};
+    const schemaOf = (body: Record<string, unknown>) =>
+      (body.response_format as { schema: { properties: Record<string, unknown>; required: string[] } }).schema;
+
+    try {
+      // 1) 歌词 + 歌名一起翻译：一次模型调用，结构化输出里多一个必填的 titleTranslation
+      mock.calls.length = 0;
+      behavior.current = (_call, body) => {
+        lastBody = body;
+        return interaction({
+          detectedSourceLanguage: 'English',
+          translations: lineTranslations,
+          titleTranslation: '《有话直说》',
+        });
+      };
+      const both = await postJson(
+        `${app.base}/api/translate-lyrics`,
+        {
+          targetLanguage: 'zh-Hans',
+          fullLyricsContext: '[Chorus]\nSay it to me, say it straight\nWe can mend what we don’t name',
+          lines,
+          songTitle: '  Say It   Straight ',
+          translateTitle: true,
+        },
+        visitorHeaders,
+      );
+      assert.equal(both.status, 200, JSON.stringify(both.json));
+      assert.deepEqual(both.json.translations, lineTranslations);
+      assert.equal(both.json.titleTranslation, '有话直说', 'book-title marks are stripped');
+      assert.equal(mock.calls.length, 1, 'title rides along with the batch: no extra model call');
+      assert.deepEqual(
+        mock.calls.map((c) => `${c.model}/${c.thinking}`),
+        ['gemini-4-hydrogen/LOW'],
+        'model and thinking level are unchanged',
+      );
+      assert.ok('titleTranslation' in schemaOf(lastBody).properties);
+      assert.ok(schemaOf(lastBody).required.includes('titleTranslation'));
+      assert.match(String(lastBody.input), /=== SONG TITLE ===\nSay It Straight\n/);
+      assert.match(String(lastBody.system_instruction), /SONG TITLE/);
+
+      // 2) 旧客户端（不带歌名字段）：请求与响应都和以前一样，没有 titleTranslation
+      const legacy = await postJson(`${app.base}/api/translate-lyrics`, { targetLanguage: 'zh-Hans', lines }, visitorHeaders);
+      assert.equal(legacy.status, 200);
+      assert.deepEqual(Object.keys(legacy.json).sort(), ['detectedSourceLanguage', 'translations']);
+      assert.ok(!('titleTranslation' in schemaOf(lastBody).properties));
+      assert.deepEqual(schemaOf(lastBody).required, ['detectedSourceLanguage', 'translations']);
+      assert.doesNotMatch(String(lastBody.input), /SONG TITLE/);
+      assert.doesNotMatch(String(lastBody.system_instruction), /SONG TITLE/);
+
+      // 只带歌名作语境、不要求翻译：不改变输出结构
+      const contextOnly = await postJson(
+        `${app.base}/api/translate-lyrics`,
+        { lines, songTitle: 'Say It Straight' },
+        visitorHeaders,
+      );
+      assert.equal(contextOnly.status, 200);
+      assert.ok(!('titleTranslation' in contextOnly.json));
+      assert.match(String(lastBody.input), /=== SONG TITLE ===\nSay It Straight\n/);
+
+      // 3) 歌名译文缺失 / 无效：歌词照常返回，歌名留空（前端提示可重试）
+      for (const badTitle of [undefined, '', '  ', '“”', 42]) {
+        behavior.current = () =>
+          interaction({ detectedSourceLanguage: 'English', translations: lineTranslations, titleTranslation: badTitle });
+        const partial = await postJson(
+          `${app.base}/api/translate-lyrics`,
+          { lines, songTitle: 'Say It Straight', translateTitle: true },
+          visitorHeaders,
+        );
+        assert.equal(partial.status, 200, `bad title ${JSON.stringify(badTitle)}`);
+        assert.deepEqual(partial.json.translations, lineTranslations);
+        assert.equal(partial.json.titleTranslation, '');
+      }
+      assert.match(app.logs(), /"feature":"translate".*"titleOutcome":"missing"/);
+      assert.match(app.logs(), /"feature":"translate".*"titleOutcome":"translated"/);
+
+      // 歌词行缺失仍按原规则整批报错（歌名译文再好也不放行）
+      behavior.current = () =>
+        interaction({ detectedSourceLanguage: 'English', translations: lineTranslations.slice(0, 1), titleTranslation: '有话直说' });
+      const missingLine = await postJson(
+        `${app.base}/api/translate-lyrics`,
+        { lines, songTitle: 'Say It Straight', translateTitle: true },
+        visitorHeaders,
+      );
+      assert.equal(missingLine.status, 500);
+      assert.match(String(missingLine.json.error), /缺少 1 行译文/);
+
+      // 4) 单独重译歌名：不带歌词行也能调用
+      behavior.current = (_call, body) => {
+        lastBody = body;
+        return interaction({ detectedSourceLanguage: 'English', translations: [], titleTranslation: '直言不讳' });
+      };
+      const titleOnly = await postJson(
+        `${app.base}/api/translate-lyrics`,
+        {
+          targetLanguage: 'zh-Hans',
+          fullLyricsContext: 'Say it to me, say it straight',
+          lines: [],
+          knownTranslations: [{ originalText: 'Say it to me, say it straight', translation: '对我说吧，有话直说' }],
+          songTitle: 'Say It Straight',
+          translateTitle: true,
+        },
+        visitorHeaders,
+      );
+      assert.equal(titleOnly.status, 200, JSON.stringify(titleOnly.json));
+      assert.deepEqual(titleOnly.json.translations, []);
+      assert.equal(titleOnly.json.titleTranslation, '直言不讳');
+      assert.match(String(lastBody.input), /对我说吧，有话直说/, 'existing lyric translations are sent as context');
+
+      // 只译歌名却没有译文：没有别的可返回，报错让用户重试
+      behavior.current = () => interaction({ detectedSourceLanguage: 'English', translations: [] });
+      const titleOnlyFailed = await postJson(
+        `${app.base}/api/translate-lyrics`,
+        { lines: [], songTitle: 'Say It Straight', translateTitle: true },
+        visitorHeaders,
+      );
+      assert.equal(titleOnlyFailed.status, 500);
+      assert.match(String(titleOnlyFailed.json.error), /缺少歌名译文/);
+
+      // 5) 既没有歌词行也没有要翻译的歌名：与以前一样 400，且不调用模型
+      const before = mock.calls.length;
+      for (const body of [{ lines: [] }, { lines: [], songTitle: 'Say It Straight' }, { lines: [], translateTitle: true }, { songTitle: '   ', translateTitle: true }]) {
+        const r = await postJson(`${app.base}/api/translate-lyrics`, body, visitorHeaders);
+        assert.equal(r.status, 400, JSON.stringify(body));
+        assert.match(String(r.json.error), /缺少待翻译的歌词行/);
+      }
+      assert.equal(mock.calls.length, before);
+
+      // 日志里不出现歌名、歌词或译文
+      const logs = app.logs();
+      for (const secret of ['Say It Straight', 'say it straight', '有话直说', '直言不讳', VISITOR_KEY]) {
+        assert.ok(!logs.includes(secret), `"${secret}" must not be logged`);
+      }
+    } finally {
+      behavior.current = () => okGenerate(alignmentJson(2));
+      await app.stop();
+    }
+  });
+
+  await t.test('shares keep the title translation; shares written before the field existed open as original-only', async () => {
+    const app = await startApp({ GEMINI_BASE_URL: mock.baseUrl });
+    try {
+      const audioId = await uploadAudio(app.base);
+      const untranslatedLines = [
+        { lineIndex: 0, rawText: LYRIC_LINE, isBlank: false, isDirective: false, tokens: [] },
+      ];
+      const readMeta = async (id: string) =>
+        (await (await fetch(`${app.base}/api/shares/${id}`)).json()) as Record<string, unknown>;
+
+      // 手动改过的歌名译文随分享保存；只有歌名有译文时也保留双语显示模式
+      const created = await postJson(`${app.base}/api/shares`, {
+        title: 'Say It Straight',
+        titleTranslation: '  有话   直说  ',
+        rawLyrics: LYRIC_LINE,
+        lines: untranslatedLines,
+        bilingualDisplayMode: 'bilingual',
+        serverAudioId: audioId,
+      });
+      assert.equal(created.status, 200, JSON.stringify(created.json));
+      const meta = await readMeta(String(created.json.id));
+      assert.equal(meta.title, 'Say It Straight');
+      assert.equal(meta.titleTranslation, '有话 直说');
+      assert.equal(meta.bilingualDisplayMode, 'bilingual');
+      const onDisk = JSON.parse(
+        fs.readFileSync(path.join(app.dataDir, 'shares', String(created.json.id), 'meta.json'), 'utf-8'),
+      ) as Record<string, unknown>;
+      assert.equal(onDisk.titleTranslation, '有话 直说');
+
+      // 旧客户端不带歌名译文：字段取默认值（空），没有任何译文时仍是仅原文
+      const withoutField = await postJson(`${app.base}/api/shares`, {
+        title: 'Say It Straight',
+        rawLyrics: LYRIC_LINE,
+        lines: untranslatedLines,
+        bilingualDisplayMode: 'bilingual',
+        serverAudioId: audioId,
+      });
+      assert.equal(withoutField.status, 200);
+      const plainMeta = await readMeta(String(withoutField.json.id));
+      assert.equal(plainMeta.titleTranslation, '');
+      assert.equal(plainMeta.bilingualDisplayMode, 'original');
+
+      // 非字符串 / 与原文相同的歌名译文不会让分享进入双语模式
+      for (const bogus of [{ text: '有话直说' }, 123, 'say it straight']) {
+        const r = await postJson(`${app.base}/api/shares`, {
+          title: 'Say It Straight',
+          titleTranslation: bogus,
+          rawLyrics: LYRIC_LINE,
+          lines: untranslatedLines,
+          bilingualDisplayMode: 'translation',
+          serverAudioId: audioId,
+        });
+        assert.equal(r.status, 200);
+        assert.equal((await readMeta(String(r.json.id))).bilingualDisplayMode, 'original');
+      }
+
+      // 歌名译文字段出现之前写入的分享（有歌词译文、没有 titleTranslation）：原样可读，不补字段
+      const oldId = 'OldTitle01';
+      const oldDir = path.join(app.dataDir, 'shares', oldId);
+      fs.mkdirSync(oldDir, { recursive: true });
+      const oldMeta = {
+        id: oldId,
+        title: 'Keep One Chair Beside the Door',
+        artist: '',
+        rawLyrics: `${LYRIC_LINE} / 蓝色的杯沿`,
+        lyricsSource: 'user',
+        duration: 1,
+        lines: [{ lineIndex: 0, rawText: LYRIC_LINE, translation: '蓝色的杯沿', isBlank: false, isDirective: false, tokens: [] }],
+        timingOffset: 0,
+        lyricPosition: 'center',
+        bilingualDisplayMode: 'bilingual',
+        customBackground: { type: 'theme' },
+        audioMimeType: 'audio/wav',
+        createdAt: '2026-12-18T00:00:00Z',
+      };
+      fs.writeFileSync(path.join(oldDir, 'meta.json'), JSON.stringify(oldMeta));
+      fs.writeFileSync(path.join(oldDir, 'audio.bin'), silentWav());
+      const old = await fetch(`${app.base}/api/shares/${oldId}`);
+      assert.equal(old.status, 200);
+      const oldJson = (await old.json()) as Record<string, unknown>;
+      assert.equal(oldJson.title, 'Keep One Chair Beside the Door');
+      assert.ok(!('titleTranslation' in oldJson), 'legacy meta is returned untouched');
+      assert.equal(oldJson.bilingualDisplayMode, 'bilingual');
+      assert.equal((await fetch(`${app.base}/api/shares/${oldId}/audio`)).status, 200);
+    } finally {
+      await app.stop();
+    }
+  });
+
   const isRunning = (child: ChildProcess) => child.exitCode === null && child.signalCode === null;
   const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
   const visitor = { 'x-gemini-api-key': VISITOR_KEY };

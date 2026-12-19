@@ -20,6 +20,12 @@ import {
   type TranslationTargetLanguage,
 } from './src/core/bilingualTranslate.ts';
 import {
+  SONG_TITLE_SOURCE_MAX_LENGTH,
+  getEffectiveTitleTranslation,
+  normalizeTitleTranslation,
+  sanitizeTranslatedTitle,
+} from './src/core/songTitle.ts';
+import {
   extractSunoTrackFromHtml,
   isAllowedSunoMediaUrl,
   validateSunoShareUrl,
@@ -1615,19 +1621,29 @@ export async function startServer(): Promise<Server> {
   app.post('/api/translate-lyrics', async (req, res) => {
     let session: GeminiSession | null = null;
     try {
-      const { targetLanguage, fullLyricsContext, lines, knownTranslations } = req.body ?? {};
+      const { targetLanguage, fullLyricsContext, lines, knownTranslations, songTitle, translateTitle } =
+        req.body ?? {};
       const langSpec =
         TRANSLATION_LANGUAGES.find((l) => l.id === targetLanguage) ?? TRANSLATION_LANGUAGES[0];
       const safeTargetLang: TranslationTargetLanguage = langSpec.id;
 
-      if (!Array.isArray(lines) || lines.length === 0) {
+      // 歌名（可选，旧客户端不带）：作为全曲语境；translateTitle=true 时一并翻译
+      const safeSongTitle =
+        typeof songTitle === 'string'
+          ? songTitle.replace(/\s+/g, ' ').trim().slice(0, SONG_TITLE_SOURCE_MAX_LENGTH)
+          : '';
+      const wantsTitle = translateTitle === true && safeSongTitle.length > 0;
+
+      const hasLineInput = Array.isArray(lines) && lines.length > 0;
+      if (!hasLineInput && !wantsTitle) {
         return res.status(400).json({ error: '缺少待翻译的歌词行。' });
       }
-      if (lines.length > 60) {
+      const inputLines: unknown[] = hasLineInput ? lines : [];
+      if (inputLines.length > 60) {
         return res.status(400).json({ error: '单批翻译行数过多，请分批提交。' });
       }
 
-      const safeTargets: TranslatableLineTarget[] = lines
+      const safeTargets: TranslatableLineTarget[] = inputLines
         .filter(
           (l: unknown): l is TranslatableLineTarget =>
             Boolean(l) &&
@@ -1641,7 +1657,7 @@ export async function startServer(): Promise<Server> {
           sectionHint: typeof l.sectionHint === 'string' ? l.sectionHint : undefined,
         }));
 
-      if (safeTargets.length === 0) {
+      if (safeTargets.length === 0 && !wantsTitle) {
         return res.status(400).json({ error: '没有可翻译的有效歌词行。' });
       }
 
@@ -1671,7 +1687,7 @@ export async function startServer(): Promise<Server> {
           ? fullLyricsContext.trim().slice(0, 16_000)
           : safeTargets.map((t) => t.originalText).join('\n');
 
-      const systemInstruction = [
+      const systemInstructionLines = [
         'You are a literary song-lyric translator adhering strictly to 信、达、雅 (faithfulness, expressiveness, elegance).',
         `Your task is to detect the original language automatically and translate ONLY the requested batch lines into ${langSpec.promptName}.`,
         'Rules you MUST follow:',
@@ -1680,14 +1696,23 @@ export async function startServer(): Promise<Server> {
         '3. Preserve concrete imagery and details (e.g., porch light -> 门廊的灯, chipped coffee cup -> 磕缺的咖啡杯); never omit visual details or invent ideas absent from the original.',
         '4. Natural, restrained, poetic phrasing suitable as a clean lyric-video subtitle sub-line — concise, no wordy padding, no footnotes, no parentheses explanations, no wrapping quotes, and never repeat the original text or " / ".',
         '5. Keep proper nouns unified across the whole song using conventional translations (e.g., Miller -> 米勒), keep pronouns and tense consistent throughout, and keep repeated chorus/refrain lines strictly identical to the reference translations provided.',
-      ].join('\n');
+      ];
+      if (wantsTitle) {
+        systemInstructionLines.push(
+          `6. Also translate the SONG TITLE into ${langSpec.promptName} and return it in \`titleTranslation\`. Translate it as a title, with the whole song in mind: concise and evocative, faithful to the song's theme, no trailing punctuation, no wrapping quotes or book-title marks (《》), no explanation, and never repeat the original title. If the title phrase also appears in the lyrics, keep its wording consistent with how that phrase is translated there.`,
+        );
+      }
+      const systemInstruction = systemInstructionLines.join('\n');
 
-      const promptParts = [
-        `Target language: ${langSpec.promptName} (${safeTargetLang})`,
+      const promptParts = [`Target language: ${langSpec.promptName} (${safeTargetLang})`];
+      if (safeSongTitle) {
+        promptParts.push('', '=== SONG TITLE ===', safeSongTitle);
+      }
+      promptParts.push(
         '',
         '=== FULL SONG LYRICS CONTEXT (read completely first for tone, imagery, pronouns, and proper nouns) ===',
-        safeContext,
-      ];
+        safeContext || '(no lyrics provided)',
+      );
 
       if (safeKnown.length > 0) {
         promptParts.push(
@@ -1697,33 +1722,57 @@ export async function startServer(): Promise<Server> {
         );
       }
 
-      promptParts.push(
-        '',
-        `=== BATCH LINES TO TRANSLATE (${safeTargets.length} lines — output strictly matching lineIndex) ===`,
-        JSON.stringify(safeTargets),
-      );
+      if (safeTargets.length > 0) {
+        promptParts.push(
+          '',
+          `=== BATCH LINES TO TRANSLATE (${safeTargets.length} lines — output strictly matching lineIndex) ===`,
+          JSON.stringify(safeTargets),
+        );
+      } else {
+        promptParts.push(
+          '',
+          '=== BATCH LINES TO TRANSLATE (0 lines — return an empty `translations` array) ===',
+          '[]',
+        );
+      }
+      if (wantsTitle) {
+        promptParts.push(
+          '',
+          '=== SONG TITLE TO TRANSLATE (return it in `titleTranslation`) ===',
+          JSON.stringify({ songTitle: safeSongTitle }),
+        );
+      }
 
       const promptInput = promptParts.join('\n');
-      const responseSchema = {
-        type: 'object',
-        properties: {
-          detectedSourceLanguage: {
-            type: 'string',
-            description: 'Detected source language of the lyrics, e.g. English, Japanese, Chinese.',
-          },
-          translations: {
-            type: 'array',
-            items: {
-              type: 'object',
-              properties: {
-                lineIndex: { type: 'integer' },
-                translation: { type: 'string' },
-              },
-              required: ['lineIndex', 'translation'],
+      const responseProperties: Record<string, unknown> = {
+        detectedSourceLanguage: {
+          type: 'string',
+          description: 'Detected source language of the lyrics, e.g. English, Japanese, Chinese.',
+        },
+        translations: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              lineIndex: { type: 'integer' },
+              translation: { type: 'string' },
             },
+            required: ['lineIndex', 'translation'],
           },
         },
-        required: ['detectedSourceLanguage', 'translations'],
+      };
+      const responseRequired = ['detectedSourceLanguage', 'translations'];
+      if (wantsTitle) {
+        responseProperties.titleTranslation = {
+          type: 'string',
+          description: `The song title translated into ${langSpec.promptName}: concise, title-like, no quotes.`,
+        };
+        responseRequired.push('titleTranslation');
+      }
+      const responseSchema = {
+        type: 'object',
+        properties: responseProperties,
+        required: responseRequired,
       };
 
       const hydrogenOnCooldown = isPrimaryOnCooldown(activeSession);
@@ -1775,6 +1824,7 @@ export async function startServer(): Promise<Server> {
           const parsed = JSON.parse(jsonText) as {
             detectedSourceLanguage?: string;
             translations?: Array<{ lineIndex: number; translation: string }>;
+            titleTranslation?: string;
           };
 
           const rawMap = new Map<number, string>();
@@ -1800,6 +1850,15 @@ export async function startServer(): Promise<Server> {
             throw new Error(`翻译返回缺少 ${missing.length} 行译文，请重试。`);
           }
 
+          // 歌名译文与歌词行一起校验。缺失 / 无效时：有歌词行则歌词照常返回、歌名留空（前端提示可重试）；
+          // 只译歌名的请求没有别的可返回，按缺行同样的方式报错。
+          const titleTranslation = wantsTitle
+            ? sanitizeTranslatedTitle(parsed?.titleTranslation, safeSongTitle)
+            : '';
+          if (wantsTitle && !titleTranslation && safeTargets.length === 0) {
+            throw new Error('翻译返回缺少歌名译文，请重试。');
+          }
+
           logEvent('ai_feature', {
             feature: 'translate',
             model: attempt.model,
@@ -1808,6 +1867,7 @@ export async function startServer(): Promise<Server> {
             usage: activeSession.kind,
             targetLanguage: safeTargetLang,
             lineCount: safeTargets.length,
+            ...(wantsTitle ? { titleOutcome: titleTranslation ? 'translated' : 'missing' } : {}),
           });
 
           return res.json({
@@ -1816,6 +1876,7 @@ export async function startServer(): Promise<Server> {
                 ? parsed.detectedSourceLanguage
                 : '',
             translations: orderedTranslations,
+            ...(wantsTitle ? { titleTranslation } : {}),
           });
         } catch (err: unknown) {
           if (isAppError(err)) {
@@ -1856,6 +1917,7 @@ export async function startServer(): Promise<Server> {
     try {
       const {
         title,
+        titleTranslation,
         artist,
         rawLyrics,
         lyricsSource,
@@ -1913,13 +1975,19 @@ export async function startServer(): Promise<Server> {
           ? lyricPosition
           : 'center';
 
-      const hasAnyTranslation = lines.some(
-        (l: { isBlank?: boolean; isDirective?: boolean; translation?: unknown }) =>
-          !l?.isBlank &&
-          !l?.isDirective &&
-          typeof l?.translation === 'string' &&
-          l.translation.trim().length > 0,
-      );
+      const safeTitle = typeof title === 'string' && title.trim() ? title.trim() : '未命名作品';
+      // 歌名译文（新字段，只追加）：没有时存空字符串；旧分享没有该字段，读取端按仅原文显示
+      const safeTitleTranslation = normalizeTitleTranslation(titleTranslation) ?? '';
+
+      const hasAnyTranslation =
+        Boolean(getEffectiveTitleTranslation(safeTitle, safeTitleTranslation)) ||
+        lines.some(
+          (l: { isBlank?: boolean; isDirective?: boolean; translation?: unknown }) =>
+            !l?.isBlank &&
+            !l?.isDirective &&
+            typeof l?.translation === 'string' &&
+            l.translation.trim().length > 0,
+        );
       const allowedDisplayModes = new Set(['bilingual', 'original', 'translation']);
       const safeBilingualDisplayMode = !hasAnyTranslation
         ? 'original'
@@ -1930,7 +1998,8 @@ export async function startServer(): Promise<Server> {
       const id = crypto.randomBytes(6).toString('base64url');
       const meta = {
         id,
-        title: typeof title === 'string' && title.trim() ? title.trim() : '未命名作品',
+        title: safeTitle,
+        titleTranslation: safeTitleTranslation,
         artist: typeof artist === 'string' ? artist.trim() : '',
         rawLyrics,
         lyricsSource: lyricsSource === 'auto' ? 'auto' : 'user',

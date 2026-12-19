@@ -39,9 +39,17 @@ export function splitBilingualLyricLine(rawText: string): {
   };
 }
 
+/**
+ * 项目里是否有可显示的译文：任意一行歌词有译文，或歌名有译文。
+ * `titleTranslation` 可省略（旧调用方 / 旧数据），省略时只看歌词行。
+ */
 export function hasBilingualTranslations(
   lines: Array<{ isBlank?: boolean; isDirective?: boolean; translation?: string }>,
+  titleTranslation?: string | null,
 ): boolean {
+  if (typeof titleTranslation === 'string' && titleTranslation.trim().length > 0) {
+    return true;
+  }
   return lines.some(
     (l) => !l.isBlank && !l.isDirective && Boolean(l.translation && l.translation.trim().length > 0),
   );
@@ -50,8 +58,9 @@ export function hasBilingualTranslations(
 export function resolveBilingualDisplayMode(
   requestedMode: BilingualDisplayMode | string | undefined | null,
   lines: Array<{ isBlank?: boolean; isDirective?: boolean; translation?: string }>,
+  titleTranslation?: string | null,
 ): BilingualDisplayMode {
-  if (!hasBilingualTranslations(lines)) {
+  if (!hasBilingualTranslations(lines, titleTranslation)) {
     return 'original';
   }
   if (
