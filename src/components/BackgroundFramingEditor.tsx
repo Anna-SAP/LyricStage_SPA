@@ -1,5 +1,5 @@
-import { useEffect, useRef, type KeyboardEvent, type PointerEvent } from 'react';
-import { Crosshair, RotateCcw } from 'lucide-react';
+import { useEffect, useRef, useState, type KeyboardEvent, type PointerEvent } from 'react';
+import { ArrowLeft, ArrowRight, Crosshair, RotateCcw } from 'lucide-react';
 import {
   CROP_WARNING_THRESHOLD,
   estimateCoverCropFraction,
@@ -9,8 +9,8 @@ import {
   updateBackgroundImageFraming,
   type FrameAspect,
 } from '../core/backgroundFraming';
+import { getImageNavState, stepImageIndex, type ImageNavDirection } from '../core/backgroundImageNav';
 import { renderBackgroundImagePreview } from '../renderer/lyricVideoRenderer';
-import { useLoadedImages } from '../hooks/useLoadedImages';
 import type {
   BackgroundFitMode,
   BackgroundImageItem,
@@ -31,6 +31,31 @@ const ASPECTS: ReadonlyArray<{ aspect: FrameAspect; label: string; cssWidth: num
 function roundFocal(v: number): number {
   return Math.round(Math.max(0, Math.min(1, v)) * 1000) / 1000;
 }
+
+/**
+ * 解码当前这一张图给两个画幅预览用。切到另一张时编辑器不重新挂载（导航按钮要留住键盘焦点），
+ * 所以这里按 URL 对账：新图解码完成前返回 null，不会把上一张图配上这一张的构图画出来。
+ */
+function useDecodedImage(url: string): HTMLImageElement | null {
+  const [loaded, setLoaded] = useState<{ url: string; image: HTMLImageElement } | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    const image = new Image();
+    image.onload = () => {
+      if (!cancelled) setLoaded({ url, image });
+    };
+    image.src = url;
+    return () => {
+      cancelled = true;
+    };
+  }, [url]);
+
+  return loaded && loaded.url === url ? loaded.image : null;
+}
+
+const NAV_BUTTON_CLASS =
+  'inline-flex min-h-11 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-white/10 bg-[#111114] px-4 text-xs font-medium text-[#D4D4D8] transition-colors hover:bg-white/5 hover:text-white cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-[#E04F33] aria-disabled:cursor-default aria-disabled:opacity-35 aria-disabled:hover:bg-[#111114] aria-disabled:hover:text-[#D4D4D8] sm:min-h-8 sm:px-3';
 
 function FramePreview({
   aspect,
@@ -104,17 +129,26 @@ export function BackgroundFramingEditor({
   index,
   imageCount,
   onChange,
+  onNavigate,
 }: {
   customBackground: Extract<CustomBackground, { type: 'image' }>;
   item: BackgroundImageItem;
   index: number;
   imageCount: number;
   onChange: (next: CustomBackground) => void;
+  /** 切到第 nextIndex 张（从 0 开始）来调构图；只换当前调整对象，不改任何背景数据 */
+  onNavigate: (nextIndex: number) => void;
 }) {
-  const [image] = useLoadedImages([item.dataUrl]);
+  const image = useDecodedImage(item.dataUrl);
   const padRef = useRef<HTMLDivElement | null>(null);
   const framing = resolveImageFraming(item);
   const labelName = item.fileName || `图片 ${index + 1}`;
+  const nav = getImageNavState(index, imageCount);
+
+  const navigate = (direction: ImageNavDirection) => {
+    const target = stepImageIndex(index, imageCount, direction);
+    if (target !== null) onNavigate(target);
+  };
 
   const commit = (patch: Partial<Pick<BackgroundImageItem, 'focalX' | 'focalY' | 'fit'>>) => {
     onChange(updateBackgroundImageFraming(customBackground, [item.id], patch));
@@ -196,68 +230,115 @@ export function BackgroundFramingEditor({
 
       <div className="mt-4 flex flex-col gap-5 md:flex-row md:items-start">
         <div className="flex min-w-0 flex-1 flex-col items-center gap-2">
-          <div
-            ref={padRef}
-            data-testid="bg-focal-pad"
-            className={`relative inline-block max-w-full overflow-hidden rounded-md border border-white/10 select-none ${
-              isCover ? 'cursor-crosshair touch-none' : ''
-            }`}
-            onPointerDown={(e) => {
-              if (!isCover || e.button !== 0) return;
-              e.currentTarget.setPointerCapture(e.pointerId);
-              setFocalFromPointer(e);
-            }}
-            onPointerMove={(e) => {
-              if (!isCover || !e.currentTarget.hasPointerCapture(e.pointerId)) return;
-              setFocalFromPointer(e);
-            }}
-          >
-            <img
-              src={item.dataUrl}
-              alt={labelName}
-              draggable={false}
-              className="block h-auto max-h-56 w-auto max-w-full"
-            />
-            {isCover && imgW > 0 && imgH > 0 &&
-              ASPECTS.map(({ aspect, label }) => {
-                const frame = getFrameSizeForAspect(aspect);
-                const r = getVisibleImageRegion(imgW, imgH, frame.width, frame.height, framing.focalX, framing.focalY);
-                if (r.width > 0.995 && r.height > 0.995) return null;
-                return (
-                  <div
-                    key={aspect}
-                    aria-hidden="true"
-                    className={`pointer-events-none absolute ${
-                      aspect === '9:16' ? 'border-2 border-[#E04F33]' : 'border border-dashed border-white/80'
-                    }`}
-                    style={{
-                      left: `${r.x * 100}%`,
-                      top: `${r.y * 100}%`,
-                      width: `${r.width * 100}%`,
-                      height: `${r.height * 100}%`,
-                    }}
-                  >
-                    <span
-                      className={`absolute left-0.5 top-0.5 rounded px-1 text-[9px] font-mono leading-tight text-white ${
-                        aspect === '9:16' ? 'bg-[#E04F33]/90' : 'bg-black/70'
+          {/* 固定高度（图片最高 14rem + 上下边框）：横图竖图来回切时，下面的「前一张 / 后一张」不会上下跳 */}
+          <div className="flex min-h-[calc(14rem+2px)] w-full items-center justify-center">
+            <div
+              ref={padRef}
+              data-testid="bg-focal-pad"
+              className={`relative inline-block max-w-full overflow-hidden rounded-md border border-white/10 select-none ${
+                isCover ? 'cursor-crosshair touch-none' : ''
+              }`}
+              onPointerDown={(e) => {
+                if (!isCover || e.button !== 0) return;
+                e.currentTarget.setPointerCapture(e.pointerId);
+                setFocalFromPointer(e);
+              }}
+              onPointerMove={(e) => {
+                if (!isCover || !e.currentTarget.hasPointerCapture(e.pointerId)) return;
+                setFocalFromPointer(e);
+              }}
+            >
+              <img
+                src={item.dataUrl}
+                alt={labelName}
+                draggable={false}
+                className="block h-auto max-h-56 w-auto max-w-full"
+              />
+              {isCover && imgW > 0 && imgH > 0 &&
+                ASPECTS.map(({ aspect, label }) => {
+                  const frame = getFrameSizeForAspect(aspect);
+                  const r = getVisibleImageRegion(imgW, imgH, frame.width, frame.height, framing.focalX, framing.focalY);
+                  if (r.width > 0.995 && r.height > 0.995) return null;
+                  return (
+                    <div
+                      key={aspect}
+                      aria-hidden="true"
+                      className={`pointer-events-none absolute ${
+                        aspect === '9:16' ? 'border-2 border-[#E04F33]' : 'border border-dashed border-white/80'
                       }`}
+                      style={{
+                        left: `${r.x * 100}%`,
+                        top: `${r.y * 100}%`,
+                        width: `${r.width * 100}%`,
+                        height: `${r.height * 100}%`,
+                      }}
                     >
-                      {label}
-                    </span>
-                  </div>
-                );
-              })}
-            {isCover && (
+                      <span
+                        className={`absolute left-0.5 top-0.5 rounded px-1 text-[9px] font-mono leading-tight text-white ${
+                          aspect === '9:16' ? 'bg-[#E04F33]/90' : 'bg-black/70'
+                        }`}
+                      >
+                        {label}
+                      </span>
+                    </div>
+                  );
+                })}
+              {isCover && (
+                <button
+                  type="button"
+                  data-testid="bg-focal-handle"
+                  data-arrow-keys="own"
+                  aria-label={`画面焦点：${focalText}。方向键移动，Shift 加大步长，Home 回到居中`}
+                  onKeyDown={handleKeyDown}
+                  className="absolute h-5 w-5 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-white bg-[#E04F33]/80 shadow-[0_0_0_2px_rgba(0,0,0,0.55)] focus:outline-none focus-visible:ring-2 focus-visible:ring-white cursor-grab"
+                  style={{ left: `${framing.focalX * 100}%`, top: `${framing.focalY * 100}%` }}
+                />
+              )}
+            </div>
+          </div>
+
+          {nav.count > 1 && (
+            <nav
+              aria-label="切换要调整构图的图片"
+              data-testid="bg-framing-nav"
+              className="flex items-center justify-center gap-3"
+            >
+              {/* 到头用 aria-disabled 而不是 disabled：按钮不会丢焦点，键盘还能往回切 */}
               <button
                 type="button"
-                data-testid="bg-focal-handle"
-                aria-label={`画面焦点：${focalText}。方向键移动，Shift 加大步长，Home 回到居中`}
-                onKeyDown={handleKeyDown}
-                className="absolute h-5 w-5 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-white bg-[#E04F33]/80 shadow-[0_0_0_2px_rgba(0,0,0,0.55)] focus:outline-none focus-visible:ring-2 focus-visible:ring-white cursor-grab"
-                style={{ left: `${framing.focalX * 100}%`, top: `${framing.focalY * 100}%` }}
-              />
-            )}
-          </div>
+                data-testid="bg-framing-prev"
+                aria-disabled={!nav.canPrev}
+                aria-keyshortcuts="ArrowLeft"
+                title={nav.canPrev ? '前一张（键盘 ←）' : '已经是第一张'}
+                onClick={() => navigate(-1)}
+                className={NAV_BUTTON_CLASS}
+              >
+                <ArrowLeft className="h-3.5 w-3.5" />
+                <span>前一张</span>
+              </button>
+              <span
+                data-testid="bg-framing-counter"
+                aria-live="polite"
+                aria-label={`第 ${nav.position} 张，共 ${nav.count} 张`}
+                className="min-w-[4.5rem] text-center font-mono text-xs tabular-nums text-[#F4F2ED]"
+              >
+                #{nav.position} / {nav.count}
+              </span>
+              <button
+                type="button"
+                data-testid="bg-framing-next"
+                aria-disabled={!nav.canNext}
+                aria-keyshortcuts="ArrowRight"
+                title={nav.canNext ? '后一张（键盘 →）' : '已经是最后一张'}
+                onClick={() => navigate(1)}
+                className={NAV_BUTTON_CLASS}
+              >
+                <span>后一张</span>
+                <ArrowRight className="h-3.5 w-3.5" />
+              </button>
+            </nav>
+          )}
+
           <div className="flex flex-wrap items-center justify-center gap-2 text-[11px] text-[#A1A1AA]">
             {isCover && <span className="tabular-nums">焦点：{focalText}</span>}
             {isCover && (framing.focalX !== 0.5 || framing.focalY !== 0.5) && (
