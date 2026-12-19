@@ -21,6 +21,7 @@ import type { FrameAspect } from '../core/backgroundFraming';
 import {
   applyTranslationsToAlignedLines,
   buildBilingualTxtFileName,
+  formatBilingualTxtDownload,
   formatBilingualTxtExport,
 } from '../core/bilingualTranslate';
 import { getLyricPositionLabel, normalizeLyricPosition } from '../core/lyricPosition';
@@ -29,8 +30,15 @@ import {
   hasBilingualTranslations,
   resolveBilingualDisplayMode,
 } from '../core/lyrics';
+import {
+  formatTitleDisplayText,
+  getEffectiveTitleTranslation,
+  nextBilingualModeAfterEdit,
+  normalizeTitleTranslation,
+  resolveTitleDisplay,
+} from '../core/songTitle';
 import { getVisualTheme } from '../core/themes';
-import { useLyricTranslation } from '../hooks/useLyricTranslation';
+import { useLyricTranslation, type TranslationApplyExtras } from '../hooks/useLyricTranslation';
 import { renderLyricVideoFrame } from '../renderer/lyricVideoRenderer';
 import type {
   AlignedLine,
@@ -43,6 +51,7 @@ import { BackgroundDrawer } from './BackgroundDrawer';
 import { LyricPositionDrawer } from './LyricPositionDrawer';
 import { LyricTranslationToolbar } from './LyricTranslationToolbar';
 import { TimingDrawer } from './TimingDrawer';
+import { TitleTranslationField } from './TitleTranslationField';
 
 const STAGE_ASPECT_OPTIONS: ReadonlyArray<{ id: FrameAspect; label: string; title: string }> = [
   { id: '16:9', label: '16:9', title: '横屏预览（与 16:9 导出一致）' },
@@ -110,6 +119,7 @@ export function VideoPlayerStage({
   const translationCtrl = useLyricTranslation<{
     lines: AlignedLine[];
     rawLyrics: string;
+    titleTranslation?: string;
     bilingualDisplayMode?: BilingualDisplayMode;
   }>();
 
@@ -357,24 +367,37 @@ export function VideoPlayerStage({
     const updatedLines = project.lines.map((line) =>
       line.lineIndex === lineIndex ? { ...line, translation: nextTranslation } : line,
     );
-    const hadBilingual = hasBilingualTranslations(project.lines);
-    const nowHasBilingual = hasBilingualTranslations(updatedLines);
-    let nextMode = project.bilingualDisplayMode;
-    if (!hadBilingual && nowHasBilingual && (!nextMode || nextMode === 'original')) {
-      nextMode = 'bilingual';
-    } else if (!nowHasBilingual) {
-      nextMode = 'original';
-    }
+    const titleTrans = getEffectiveTitleTranslation(project.title, project.titleTranslation);
     onUpdateProject({
       ...project,
       lines: updatedLines,
-      bilingualDisplayMode: nextMode,
+      bilingualDisplayMode: nextBilingualModeAfterEdit(
+        project.bilingualDisplayMode,
+        hasBilingualTranslations(project.lines, titleTrans),
+        hasBilingualTranslations(updatedLines, titleTrans),
+      ),
+    });
+  };
+
+  // 手动编辑歌名译文：只改 titleTranslation，不动歌词行与时间轴
+  const handleUpdateTitleTranslation = (nextTranslation: string | undefined) => {
+    const prevTitleTrans = getEffectiveTitleTranslation(project.title, project.titleTranslation);
+    const nextTitleTrans = getEffectiveTitleTranslation(project.title, nextTranslation);
+    onUpdateProject({
+      ...project,
+      titleTranslation: nextTranslation,
+      bilingualDisplayMode: nextBilingualModeAfterEdit(
+        project.bilingualDisplayMode,
+        hasBilingualTranslations(project.lines, prevTitleTrans),
+        hasBilingualTranslations(project.lines, nextTitleTrans),
+      ),
     });
   };
 
   const handleApplyProjectTranslations = (
     translations: Map<number, string>,
     overwriteExisting: boolean,
+    extras: TranslationApplyExtras,
   ) => {
     const latest = projectRef.current;
     const updatedLines = applyTranslationsToAlignedLines(
@@ -382,16 +405,56 @@ export function VideoPlayerStage({
       translations,
       overwriteExisting,
     );
+    // 批量翻译只在歌名还没有译文时才带回歌名译文；已有的歌名译文保持不变
+    const nextTitleTranslation = extras.titleTranslation ?? latest.titleTranslation;
     onUpdateProject({
       ...latest,
       lines: updatedLines,
+      titleTranslation: nextTitleTranslation,
       rawLyrics: formatBilingualTxtExport(updatedLines),
-      bilingualDisplayMode: resolveBilingualDisplayMode('bilingual', updatedLines),
+      bilingualDisplayMode: resolveBilingualDisplayMode(
+        'bilingual',
+        updatedLines,
+        getEffectiveTitleTranslation(latest.title, nextTitleTranslation),
+      ),
     });
   };
 
+  // 单独重译歌名：只替换歌名译文，歌词行、时间轴、rawLyrics 原样保留
+  const handleApplyTitleRetranslation = (
+    _translations: Map<number, string>,
+    _overwriteExisting: boolean,
+    extras: TranslationApplyExtras,
+  ) => {
+    if (!extras.titleTranslation) return;
+    const latest = projectRef.current;
+    const prevTitleTrans = getEffectiveTitleTranslation(latest.title, latest.titleTranslation);
+    const nextTitleTrans = getEffectiveTitleTranslation(latest.title, extras.titleTranslation);
+    onUpdateProject({
+      ...latest,
+      titleTranslation: extras.titleTranslation,
+      bilingualDisplayMode: nextBilingualModeAfterEdit(
+        latest.bilingualDisplayMode,
+        hasBilingualTranslations(latest.lines, prevTitleTrans),
+        hasBilingualTranslations(latest.lines, nextTitleTrans),
+      ),
+    });
+  };
+
+  const captureTranslationSnapshot = () => ({
+    lines: project.lines,
+    rawLyrics: project.rawLyrics,
+    titleTranslation: project.titleTranslation,
+    bilingualDisplayMode: project.bilingualDisplayMode,
+  });
+
+  const titleTranslationInput = {
+    originalText: project.title,
+    existingTranslation: normalizeTitleTranslation(project.titleTranslation),
+  };
+
   const handleDownloadPlayerBilingualTxt = () => {
-    const content = formatBilingualTxtExport(project.lines);
+    const content = formatBilingualTxtDownload(project.lines, project.title, project.titleTranslation);
     const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -414,10 +477,20 @@ export function VideoPlayerStage({
       Boolean(l.translation?.trim()),
   ).length;
 
-  const hasBilingual = hasBilingualTranslations(project.lines);
+  const effectiveTitleTranslation = getEffectiveTitleTranslation(
+    project.title,
+    project.titleTranslation,
+  );
+  const hasBilingual = hasBilingualTranslations(project.lines, effectiveTitleTranslation);
   const effectiveDisplayMode = resolveBilingualDisplayMode(
     project.bilingualDisplayMode,
     project.lines,
+    effectiveTitleTranslation,
+  );
+  const titleDisplay = resolveTitleDisplay(
+    project.title,
+    project.titleTranslation,
+    effectiveDisplayMode,
   );
   const activeModeLabel =
     BILINGUAL_MODE_OPTIONS.find((opt) => opt.id === effectiveDisplayMode)?.label || '仅原文';
@@ -439,6 +512,7 @@ export function VideoPlayerStage({
       data-playing={isPlaying ? 'true' : 'false'}
       data-lyrics-source={project.lyricsSource || 'user'}
       data-bilingual-mode={effectiveDisplayMode}
+      data-title-display={formatTitleDisplayText(titleDisplay)}
       className="mx-auto w-full max-w-5xl px-6 py-6"
     >
       <audio ref={audioRef} src={audioUrl} preload="auto" />
@@ -447,7 +521,15 @@ export function VideoPlayerStage({
       <div className="mb-4 flex flex-wrap items-end justify-between gap-4">
         <div>
           <h1 className="font-display text-2xl font-bold tracking-tight text-[#F4F2ED] sm:text-3xl">
-            {project.title}
+            <span>{titleDisplay.primary}</span>
+            {titleDisplay.secondary && (
+              <>
+                <span className="sr-only"> / </span>
+                <span className="ml-3 text-lg font-medium text-[#A1A1AA] sm:text-xl">
+                  {titleDisplay.secondary}
+                </span>
+              </>
+            )}
           </h1>
           <div className="mt-1.5 flex flex-wrap items-center gap-2 text-xs text-[#A1A1AA]">
             <span>视觉风格：{theme.nameZh}</span>
@@ -787,30 +869,30 @@ export function VideoPlayerStage({
               totalTranslatableCount={translatableCount}
               existingTranslationCount={existingTransCount}
               isTranslating={translationCtrl.isTranslating}
+              translatingScope={translationCtrl.translatingScope}
               progress={translationCtrl.progress}
               error={translationCtrl.error}
+              notice={translationCtrl.notice}
+              titlePending={
+                project.title.trim().length > 0 && !titleTranslationInput.existingTranslation
+              }
+              hasTitleTranslation={Boolean(titleTranslationInput.existingTranslation)}
               canUndo={translationCtrl.canUndo}
               onTranslateMissing={() =>
                 translationCtrl.startTranslation({
                   lines: project.lines,
+                  title: titleTranslationInput,
                   overwriteExisting: false,
-                  captureSnapshot: () => ({
-                    lines: project.lines,
-                    rawLyrics: project.rawLyrics,
-                    bilingualDisplayMode: project.bilingualDisplayMode,
-                  }),
+                  captureSnapshot: captureTranslationSnapshot,
                   onApply: handleApplyProjectTranslations,
                 })
               }
               onTranslateOverwriteAll={() =>
                 translationCtrl.startTranslation({
                   lines: project.lines,
+                  title: titleTranslationInput,
                   overwriteExisting: true,
-                  captureSnapshot: () => ({
-                    lines: project.lines,
-                    rawLyrics: project.rawLyrics,
-                    bilingualDisplayMode: project.bilingualDisplayMode,
-                  }),
+                  captureSnapshot: captureTranslationSnapshot,
                   onApply: handleApplyProjectTranslations,
                 })
               }
@@ -818,15 +900,16 @@ export function VideoPlayerStage({
               onRetry={() =>
                 translationCtrl.retry({
                   lines: project.lines,
-                  captureSnapshot: () => ({
-                    lines: project.lines,
-                    rawLyrics: project.rawLyrics,
-                    bilingualDisplayMode: project.bilingualDisplayMode,
-                  }),
-                  onApply: handleApplyProjectTranslations,
+                  title: titleTranslationInput,
+                  captureSnapshot: captureTranslationSnapshot,
+                  onApply:
+                    translationCtrl.lastRunScope === 'title'
+                      ? handleApplyTitleRetranslation
+                      : handleApplyProjectTranslations,
                 })
               }
               onClearError={translationCtrl.clearError}
+              onClearNotice={translationCtrl.clearNotice}
               onUndo={() => {
                 const snap = translationCtrl.undo();
                 if (snap) {
@@ -834,11 +917,31 @@ export function VideoPlayerStage({
                     ...projectRef.current,
                     lines: snap.lines,
                     rawLyrics: snap.rawLyrics,
+                    titleTranslation: snap.titleTranslation,
                     bilingualDisplayMode: snap.bilingualDisplayMode,
                   });
                 }
               }}
               onDownloadBilingualTxt={handleDownloadPlayerBilingualTxt}
+            />
+          }
+          songTitle={project.title}
+          titleTranslationField={
+            <TitleTranslationField
+              inputId="player-title-translation-input"
+              originalTitle={project.title}
+              value={project.titleTranslation ?? ''}
+              onChange={handleUpdateTitleTranslation}
+              onRetranslate={() =>
+                translationCtrl.retranslateTitle({
+                  lines: project.lines,
+                  title: titleTranslationInput,
+                  captureSnapshot: captureTranslationSnapshot,
+                  onApply: handleApplyTitleRetranslation,
+                })
+              }
+              isTranslatingTitle={translationCtrl.translatingScope === 'title'}
+              aiDisabled={translationCtrl.isTranslating}
             />
           }
           onClose={() => setTimingOpen(false)}

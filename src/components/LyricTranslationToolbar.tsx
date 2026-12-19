@@ -2,6 +2,7 @@ import { useState } from 'react';
 import {
   AlertCircle,
   Download,
+  Info,
   Languages,
   Loader2,
   RotateCcw,
@@ -21,14 +22,23 @@ interface LyricTranslationToolbarProps {
   totalTranslatableCount: number;
   existingTranslationCount: number;
   isTranslating: boolean;
+  /** 正在翻译的范围；'title' 表示只在（重）译歌名 */
+  translatingScope?: 'lyrics' | 'title' | null;
   progress: BatchTranslateProgress | null;
   error: string | null;
+  /** 非阻断提示（例如歌词已译完但歌名没译出来） */
+  notice?: string | null;
+  /** 有歌名且歌名还没有译文：「AI 翻译」会一并翻译歌名 */
+  titlePending?: boolean;
+  /** 歌名已有译文：批量翻译不会覆盖它 */
+  hasTitleTranslation?: boolean;
   canUndo: boolean;
   onTranslateMissing: () => void;
   onTranslateOverwriteAll: () => void;
   onCancel: () => void;
   onRetry: () => void;
   onClearError: () => void;
+  onClearNotice?: () => void;
   onUndo: () => void;
   onDownloadBilingualTxt: () => void;
   selectId: string;
@@ -40,14 +50,19 @@ export function LyricTranslationToolbar({
   totalTranslatableCount,
   existingTranslationCount,
   isTranslating,
+  translatingScope = null,
   progress,
   error,
+  notice = null,
+  titlePending = false,
+  hasTitleTranslation = false,
   canUndo,
   onTranslateMissing,
   onTranslateOverwriteAll,
   onCancel,
   onRetry,
   onClearError,
+  onClearNotice,
   onUndo,
   onDownloadBilingualTxt,
   selectId,
@@ -88,9 +103,11 @@ export function LyricTranslationToolbar({
             >
               <Loader2 className="h-3.5 w-3.5 animate-spin text-[#E04F33]" />
               <span>
-                {progress
-                  ? `翻译中…第 ${progress.currentBatch}/${progress.totalBatches} 批`
-                  : '翻译中…'}
+                {translatingScope === 'title'
+                  ? '正在翻译歌名…'
+                  : progress
+                    ? `翻译中…第 ${progress.currentBatch}/${progress.totalBatches} 批`
+                    : '翻译中…'}
               </span>
             </span>
             <button
@@ -106,11 +123,15 @@ export function LyricTranslationToolbar({
           <>
             <button
               type="button"
-              disabled={missingCount === 0}
+              disabled={missingCount === 0 && !titlePending}
               title={
                 missingCount === 0
-                  ? '所有歌词行均已有译文，如需重写请点击「重新翻译全部」'
-                  : '仅翻译尚未有译文的歌词行'
+                  ? titlePending
+                    ? '歌词行均已有译文，点击只翻译歌名'
+                    : '所有歌词行均已有译文，如需重写请点击「重新翻译全部」'
+                  : titlePending
+                    ? '翻译尚未有译文的歌词行，并一并翻译歌名'
+                    : '仅翻译尚未有译文的歌词行'
               }
               onClick={() => {
                 setConfirmOverwriteOpen(false);
@@ -170,6 +191,7 @@ export function LyricTranslationToolbar({
           <span>
             将重新翻译全部 {totalTranslatableCount} 行歌词并覆盖现有 {existingTranslationCount}{' '}
             行译文，确认继续？
+            {hasTitleTranslation && '（歌名译文不受影响，如需重译请点歌名旁的「重译歌名」）'}
           </span>
           <div className="flex items-center gap-2 shrink-0">
             <button
@@ -190,6 +212,27 @@ export function LyricTranslationToolbar({
               取消
             </button>
           </div>
+        </div>
+      )}
+
+      {notice && !error && (
+        <div
+          role="status"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-400/30 bg-amber-950/30 px-3 py-2 text-xs text-amber-100"
+        >
+          <div className="flex items-center gap-2 min-w-0 flex-1">
+            <Info className="h-3.5 w-3.5 shrink-0 text-amber-300" />
+            <span>{notice}</span>
+          </div>
+          {onClearNotice && (
+            <button
+              type="button"
+              onClick={onClearNotice}
+              className="shrink-0 text-xs text-amber-200 underline hover:text-white cursor-pointer"
+            >
+              关闭
+            </button>
+          )}
         </div>
       )}
 

@@ -17,6 +17,8 @@ import { UploadStage } from './components/UploadStage';
 import { applyAlignmentResponse } from './core/alignment';
 import { normalizeLyricPosition } from './core/lyricPosition';
 import { estimateSharePayload } from './core/shareLimits';
+import { buildSharePayload } from './core/sharePayload';
+import { getEffectiveTitleTranslation, normalizeTitleTranslation } from './core/songTitle';
 import {
   buildIndexedLyricsPromptPayload,
   parseLyrics,
@@ -59,6 +61,8 @@ export default function App() {
 
   // Upload stage inputs
   const [songTitle, setSongTitle] = useState('');
+  // 歌名译文：初始为空，不自动翻译；只在用户手动填写或点 AI 翻译时写入
+  const [songTitleTranslation, setSongTitleTranslation] = useState('');
   const [lyricFile, setLyricFile] = useState<{ name: string; rawText: string } | null>(null);
   const [audioFileState, setAudioFileState] = useState<{
     name: string;
@@ -186,6 +190,8 @@ export default function App() {
           const data = await safeParseApiJson<{
             id: string;
             title: string;
+            /** 新字段：旧分享没有，按仅原文显示 */
+            titleTranslation?: string;
             artist?: string;
             rawLyrics: string;
             duration: number;
@@ -211,9 +217,11 @@ export default function App() {
           setManagedAudioBlob(blob);
           setActiveAudioBuffer(decoded.audioBuffer);
           setActivePeaks(decoded.peaks);
+          const sharedTitleTranslation = normalizeTitleTranslation(data.titleTranslation);
           setProject({
             id: data.id,
             title: data.title,
+            titleTranslation: sharedTitleTranslation,
             artist: data.artist,
             rawLyrics: data.rawLyrics,
             lyricsSource: (data as { lyricsSource?: 'user' | 'auto' }).lyricsSource || 'user',
@@ -225,6 +233,7 @@ export default function App() {
             bilingualDisplayMode: resolveBilingualDisplayMode(
               data.bilingualDisplayMode,
               data.lines,
+              getEffectiveTitleTranslation(data.title, sharedTitleTranslation),
             ),
             customBackground: data.customBackground || { type: 'theme' },
             createdAt: data.createdAt,
@@ -570,8 +579,14 @@ export default function App() {
       const resolvedTitle =
         songTitle.trim() || apiResult.analysis?.songTitleGuess?.trim() || '未命名作品';
 
+      // 歌名译文只跟随用户自己填写的标题；标题由 AI 拟定时译文留空，等用户点 AI 翻译
+      const resolvedTitleTranslation = songTitle.trim()
+        ? normalizeTitleTranslation(songTitleTranslation)
+        : undefined;
+
       const builtProject: LyricVideoProject = {
         title: resolvedTitle,
+        titleTranslation: resolvedTitleTranslation,
         rawLyrics: effectiveRawLyrics,
         lyricsSource: effectiveSource,
         duration: audioFileState.duration,
@@ -579,7 +594,11 @@ export default function App() {
         analysis: apiResult.analysis,
         timingOffset: 0,
         lyricPosition: 'center',
-        bilingualDisplayMode: resolveBilingualDisplayMode('bilingual', alignedLines),
+        bilingualDisplayMode: resolveBilingualDisplayMode(
+          'bilingual',
+          alignedLines,
+          getEffectiveTitleTranslation(resolvedTitle, resolvedTitleTranslation),
+        ),
         customBackground: { type: 'theme' },
         createdAt: new Date().toISOString(),
       };
@@ -636,24 +655,10 @@ export default function App() {
         }
       }
 
-      const sharePayload = {
-        title: project.title,
-        artist: project.artist,
-        rawLyrics: project.rawLyrics,
-        lyricsSource: project.lyricsSource || 'user',
-        duration: project.duration,
-        lines: project.lines,
-        analysis: project.analysis,
-        timingOffset: project.timingOffset,
-        lyricPosition: normalizeLyricPosition(project.lyricPosition),
-        bilingualDisplayMode: resolveBilingualDisplayMode(
-          project.bilingualDisplayMode,
-          project.lines,
-        ),
-        customBackground: project.customBackground || { type: 'theme' },
+      const sharePayload = buildSharePayload(project, {
         serverAudioId,
         mimeType: activeAudioBlob.type || 'audio/mp3',
-      };
+      });
       const shareBody = JSON.stringify(sharePayload);
       const shareMaxBytes = serverConfig?.limits.shareMaxBytes;
       if (shareMaxBytes) {
@@ -829,6 +834,7 @@ export default function App() {
       {mode === 'create' && (
         <UploadStage
           songTitle={songTitle}
+          songTitleTranslation={songTitleTranslation}
           lyricFile={lyricFile}
           audioFile={
             audioFileState
@@ -846,7 +852,12 @@ export default function App() {
           isExportingMp3={isExportingMp3}
           generationStage={generationStage}
           errorMessage={errorMessage}
-          onChangeSongTitle={setSongTitle}
+          onChangeSongTitle={(nextTitle) => {
+            setSongTitle(nextTitle);
+            // 标题清空时，属于它的译文也一并清空
+            if (!nextTitle.trim()) setSongTitleTranslation('');
+          }}
+          onChangeSongTitleTranslation={setSongTitleTranslation}
           onSelectLyricFile={handleSelectLyricFile}
           onUpdateLyricRawText={(nextRawText) =>
             setLyricFile((prev) => (prev ? { ...prev, rawText: nextRawText } : prev))

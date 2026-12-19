@@ -1,4 +1,9 @@
 import { getVisibleLyricLineText, parseLyrics } from './lyrics.ts';
+import {
+  SONG_TITLE_SOURCE_MAX_LENGTH,
+  getEffectiveTitleTranslation,
+  sanitizeTranslatedTitle,
+} from './songTitle.ts';
 import type { AlignedLine, ParsedLine } from '../types/lyricVideo';
 
 export type TranslationTargetLanguage = 'zh-Hans' | 'zh-Hant' | 'en' | 'ja' | 'ko';
@@ -26,6 +31,43 @@ export interface TranslatableLineTarget {
 export interface KnownTranslationPair {
   originalText: string;
   translation: string;
+}
+
+/** 歌名作为翻译对象：原文 + 现有译文（可空）。 */
+export interface TitleTranslationInput {
+  originalText: string;
+  existingTranslation?: string;
+}
+
+export interface TitleTranslationPlan {
+  /** 清洗后的歌名原文；为空表示没有歌名可译 */
+  originalText: string;
+  /** 这次是否需要请求歌名译文 */
+  needsTranslation: boolean;
+  /** 已有且保留的歌名译文（作为术语 / 一致性参考发给模型） */
+  keptTranslation?: string;
+}
+
+/**
+ * 歌名的翻译计划，规则与歌词行一致：已有译文不覆盖。
+ * 只有 `force`（用户主动点「重译歌名」）才会替换现有译文；批量翻译（含「重新翻译全部」）不传 force。
+ */
+export function planTitleTranslation(
+  title: TitleTranslationInput | undefined | null,
+  options?: { force?: boolean },
+): TitleTranslationPlan {
+  const originalText = (title?.originalText || '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, SONG_TITLE_SOURCE_MAX_LENGTH);
+  if (!originalText) {
+    return { originalText: '', needsTranslation: false };
+  }
+  const existing = (title?.existingTranslation || '').replace(/\s+/g, ' ').trim();
+  if (existing && !options?.force) {
+    return { originalText, needsTranslation: false, keptTranslation: existing };
+  }
+  return { originalText, needsTranslation: true };
 }
 
 export interface TranslationBatchPlan {
@@ -294,6 +336,54 @@ export function formatBilingualTxtExport(lines: LineLike[]): string {
     .replace(/\n$/, '');
 }
 
+/** 下载的双语 TXT 首行歌名标注：`[歌名：原文 / 译文]`（无译文时只有原文）。 */
+const TXT_TITLE_HEADER_RE = /^\s*\[歌名[:：][^\]\r\n]*\]\s*$/;
+
+export function isBilingualTxtTitleHeader(rawText: string | undefined | null): boolean {
+  return typeof rawText === 'string' && TXT_TITLE_HEADER_RE.test(rawText);
+}
+
+/**
+ * 首行歌名标注。写成整行方括号标注，是为了让这份 TXT 再次上传时被歌词解析器当作标注行过滤掉，
+ * 不会被当成一句要演唱、要对齐的歌词。没有歌名时返回空串。
+ */
+export function formatBilingualTxtTitleHeader(
+  title: string | undefined | null,
+  titleTranslation?: string | null,
+): string {
+  const clean = (value: string) => value.replace(/\s+/g, ' ').replace(/\]/g, '］').trim();
+  const original = clean(typeof title === 'string' ? title : '');
+  if (!original) return '';
+  const translation = clean(getEffectiveTitleTranslation(original, titleTranslation) ?? '');
+  return translation ? `[歌名：${original} / ${translation}]` : `[歌名：${original}]`;
+}
+
+/**
+ * 「下载双语歌词 TXT」的文件内容：首行歌名（双语），空一行，然后是 `formatBilingualTxtExport` 的歌词正文。
+ * 歌词里已有的首行歌名标注（之前导出后又上传回来的）会被替换，不会重复出现。
+ * 只用于下载；项目里的 `rawLyrics` 仍用 `formatBilingualTxtExport`，不带歌名行。
+ */
+export function formatBilingualTxtDownload(
+  lines: LineLike[],
+  title: string | undefined | null,
+  titleTranslation?: string | null,
+): string {
+  const header = formatBilingualTxtTitleHeader(title, titleTranslation);
+  if (!header) {
+    return formatBilingualTxtExport(lines);
+  }
+  let bodyLines = lines;
+  const firstContent = lines.findIndex((line) => !line.isBlank);
+  if (firstContent >= 0 && lines[firstContent].isDirective && isBilingualTxtTitleHeader(lines[firstContent].rawText)) {
+    let next = firstContent + 1;
+    while (next < lines.length && lines[next].isBlank) next += 1;
+    bodyLines = lines.slice(next);
+  }
+  const lineBreak = lines.find((line) => line.lineBreak)?.lineBreak ?? '\n';
+  const body = formatBilingualTxtExport(bodyLines);
+  return body ? `${header}${lineBreak}${lineBreak}${body}` : header;
+}
+
 export function buildBilingualTxtFileName(titleOrFileName?: string): string {
   const base = (titleOrFileName || '')
     .replace(/\.txt$/i, '')
@@ -309,47 +399,99 @@ export interface BatchTranslateProgress {
   totalLines: number;
 }
 
+export interface TranslateBatchPayload {
+  targetLanguage: TranslationTargetLanguage;
+  fullLyricsContext: string;
+  lines: TranslatableLineTarget[];
+  knownTranslations: KnownTranslationPair[];
+  /** 歌名原文：作为全曲语境发给模型；旧客户端不带该字段 */
+  songTitle?: string;
+  /** 为 true 时请求模型一并翻译歌名，响应里带 titleTranslation */
+  translateTitle?: boolean;
+}
+
+export interface TranslateBatchResponse {
+  detectedSourceLanguage?: string;
+  translations: Array<{ lineIndex: number; translation: string }>;
+  /** 仅当请求了歌名翻译时存在；空字符串表示这次没有得到可用的歌名译文 */
+  titleTranslation?: string;
+}
+
+export type TranslateBatchFetcher = (
+  payload: TranslateBatchPayload,
+  signal?: AbortSignal,
+) => Promise<TranslateBatchResponse>;
+
+export interface BatchedTranslationResult {
+  translations: Map<number, string>;
+  detectedSourceLanguage: string;
+  totalTargets: number;
+  /** 这次（或之前缓存的）新歌名译文；没有请求或失败时为 undefined */
+  titleTranslation?: string;
+  /** 这次运行是否需要翻译歌名 */
+  titleRequested: boolean;
+  /** 请求了歌名翻译但没有得到可用译文（歌词行不受影响，可单独重试） */
+  titleFailed: boolean;
+}
+
 export async function runBatchedLyricTranslation(params: {
   lines: LineLike[];
   targetLanguage: TranslationTargetLanguage;
   overwriteExisting: boolean;
   initialCachedTranslations?: Map<number, string>;
+  /** 歌名：与歌词行一起翻译（已有译文不覆盖） */
+  title?: TitleTranslationInput | null;
+  /** 用户主动点「重译歌名」：替换现有歌名译文 */
+  forceTitle?: boolean;
+  /** 只翻译歌名，不翻译歌词行（歌词行与已有译文仍作为语境发给模型） */
+  titleOnly?: boolean;
+  /** 上一次失败运行中已经拿到的歌名译文，重试时不再重复请求 */
+  initialCachedTitleTranslation?: string;
   signal?: AbortSignal;
   onProgress?: (progress: BatchTranslateProgress) => void;
   onBatchComplete?: (accumulated: Map<number, string>) => void;
-  fetchBatch?: (payload: {
-    targetLanguage: TranslationTargetLanguage;
-    fullLyricsContext: string;
-    lines: TranslatableLineTarget[];
-    knownTranslations: KnownTranslationPair[];
-  }, signal?: AbortSignal) => Promise<{
-    detectedSourceLanguage?: string;
-    translations: Array<{ lineIndex: number; translation: string }>;
-  }>;
-}): Promise<{
-  translations: Map<number, string>;
-  detectedSourceLanguage: string;
-  totalTargets: number;
-}> {
+  onTitleComplete?: (titleTranslation: string) => void;
+  fetchBatch?: TranslateBatchFetcher;
+}): Promise<BatchedTranslationResult> {
   const {
     lines,
     targetLanguage,
     overwriteExisting,
     initialCachedTranslations,
+    title,
+    forceTitle,
+    titleOnly,
+    initialCachedTitleTranslation,
     signal,
     onProgress,
     onBatchComplete,
+    onTitleComplete,
     fetchBatch = defaultFetchTranslateBatch,
   } = params;
 
-  const plan = planTranslationBatches(lines, { overwriteExisting });
+  // 只译歌名时，歌词行全部当作「已有 / 不动」，只取语境与已有译文
+  const plan = planTranslationBatches(lines, {
+    overwriteExisting: titleOnly ? false : overwriteExisting,
+  });
+  const lineTargets = titleOnly ? [] : plan.targets;
   const accumulated = new Map<number, string>(initialCachedTranslations);
 
-  if (plan.targets.length === 0) {
+  const titlePlan = planTitleTranslation(title, { force: forceTitle });
+  const cachedTitle = titlePlan.needsTranslation
+    ? sanitizeTranslatedTitle(initialCachedTitleTranslation, titlePlan.originalText)
+    : '';
+  let titleTranslation: string | undefined = cachedTitle || undefined;
+  let titlePending = titlePlan.needsTranslation && !cachedTitle;
+  let titleFailed = false;
+
+  if (lineTargets.length === 0 && !titlePending) {
     return {
       translations: accumulated,
       detectedSourceLanguage: '',
       totalTargets: 0,
+      titleTranslation,
+      titleRequested: titlePlan.needsTranslation,
+      titleFailed: false,
     };
   }
 
@@ -360,14 +502,18 @@ export async function runBatchedLyricTranslation(params: {
   );
 
   // Filter batches dynamically when retrying after partial progress
-  const remainingTargets = plan.targets.filter((t) => !accumulated.has(t.lineIndex));
+  const remainingTargets = lineTargets.filter((t) => !accumulated.has(t.lineIndex));
   const batchesToRun: TranslatableLineTarget[][] = [];
   for (let i = 0; i < remainingTargets.length; i += DEFAULT_TRANSLATION_BATCH_SIZE) {
     batchesToRun.push(remainingTargets.slice(i, i + DEFAULT_TRANSLATION_BATCH_SIZE));
   }
+  // 歌词行都已完成、只剩歌名要译：单独发一批（不含歌词行）
+  if (batchesToRun.length === 0 && titlePending) {
+    batchesToRun.push([]);
+  }
 
   // Seed runningKnown with any already cached lines
-  for (const target of plan.targets) {
+  for (const target of lineTargets) {
     const cached = accumulated.get(target.lineIndex);
     if (cached) {
       const k = normalizeComparableLyricKey(target.originalText);
@@ -377,6 +523,14 @@ export async function runBatchedLyricTranslation(params: {
       }
     }
   }
+
+  // 歌名的已有 / 已缓存译文只作为术语参考，不参与「重复歌词行强制一致」
+  const titleReference = (): KnownTranslationPair[] => {
+    const kept = titlePlan.keptTranslation || titleTranslation;
+    return titlePlan.originalText && kept
+      ? [{ originalText: titlePlan.originalText, translation: kept }]
+      : [];
+  };
 
   const totalBatches = Math.max(1, batchesToRun.length);
   let detectedSourceLanguage = '';
@@ -391,18 +545,25 @@ export async function runBatchedLyricTranslation(params: {
       currentBatch: bIdx + 1,
       totalBatches,
       completedLines: accumulated.size,
-      totalLines: plan.targets.length,
+      totalLines: lineTargets.length,
     });
 
-    const resp = await fetchBatch(
-      {
-        targetLanguage,
-        fullLyricsContext: plan.fullLyricsContext,
-        lines: batch,
-        knownTranslations: runningKnown,
-      },
-      signal,
-    );
+    // 歌名随第一批一起翻译（带全曲语境）
+    const requestTitleNow = titlePending;
+    const payload: TranslateBatchPayload = {
+      targetLanguage,
+      fullLyricsContext: plan.fullLyricsContext,
+      lines: batch,
+      knownTranslations: [...titleReference(), ...runningKnown],
+    };
+    if (titlePlan.originalText) {
+      payload.songTitle = titlePlan.originalText;
+    }
+    if (requestTitleNow) {
+      payload.translateTitle = true;
+    }
+
+    const resp = await fetchBatch(payload, signal);
 
     if (resp.detectedSourceLanguage && !detectedSourceLanguage) {
       detectedSourceLanguage = resp.detectedSourceLanguage;
@@ -429,13 +590,28 @@ export async function runBatchedLyricTranslation(params: {
       }
     }
 
+    // 歌名译文与本批歌词行一起校验；缺失 / 无效不影响歌词行，只标记为可重试
+    if (requestTitleNow) {
+      titlePending = false;
+      const cleanedTitle = sanitizeTranslatedTitle(resp.titleTranslation, titlePlan.originalText);
+      if (cleanedTitle) {
+        titleTranslation = cleanedTitle;
+        onTitleComplete?.(cleanedTitle);
+      } else {
+        titleFailed = true;
+      }
+    }
+
     onBatchComplete?.(new Map(accumulated));
   }
 
   return {
     translations: accumulated,
     detectedSourceLanguage,
-    totalTargets: plan.targets.length,
+    totalTargets: lineTargets.length,
+    titleTranslation,
+    titleRequested: titlePlan.needsTranslation,
+    titleFailed,
   };
 }
 
@@ -445,40 +621,19 @@ type TranslateBatchFetchImpl = (input: string, init: RequestInit) => Promise<Res
  * 生成调用 /api/translate-lyrics 的批量请求函数。fetchImpl 可注入（前端用它附带「AI 访问」凭证），
  * 本模块保持前后端共用、不依赖浏览器全局状态。
  */
-export function createFetchTranslateBatch(fetchImpl: TranslateBatchFetchImpl) {
-  return (
-    payload: {
-      targetLanguage: TranslationTargetLanguage;
-      fullLyricsContext: string;
-      lines: TranslatableLineTarget[];
-      knownTranslations: KnownTranslationPair[];
-    },
-    signal?: AbortSignal,
-  ) => fetchTranslateBatchWith(fetchImpl, payload, signal);
+export function createFetchTranslateBatch(fetchImpl: TranslateBatchFetchImpl): TranslateBatchFetcher {
+  return (payload, signal) => fetchTranslateBatchWith(fetchImpl, payload, signal);
 }
 
-async function defaultFetchTranslateBatch(
-  payload: {
-    targetLanguage: TranslationTargetLanguage;
-    fullLyricsContext: string;
-    lines: TranslatableLineTarget[];
-    knownTranslations: KnownTranslationPair[];
-  },
-  signal?: AbortSignal,
-) {
+async function defaultFetchTranslateBatch(payload: TranslateBatchPayload, signal?: AbortSignal) {
   return fetchTranslateBatchWith((input, init) => fetch(input, init), payload, signal);
 }
 
 async function fetchTranslateBatchWith(
   fetchImpl: TranslateBatchFetchImpl,
-  payload: {
-    targetLanguage: TranslationTargetLanguage;
-    fullLyricsContext: string;
-    lines: TranslatableLineTarget[];
-    knownTranslations: KnownTranslationPair[];
-  },
+  payload: TranslateBatchPayload,
   signal?: AbortSignal,
-) {
+): Promise<TranslateBatchResponse> {
   const res = await fetchImpl('/api/translate-lyrics', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -489,6 +644,7 @@ async function fetchTranslateBatchWith(
   let parsed: {
     detectedSourceLanguage?: string;
     translations?: Array<{ lineIndex: number; translation: string }>;
+    titleTranslation?: string;
     error?: string;
   } = {};
   try {
@@ -502,5 +658,7 @@ async function fetchTranslateBatchWith(
   return {
     detectedSourceLanguage: parsed.detectedSourceLanguage,
     translations: parsed.translations || [],
+    titleTranslation:
+      typeof parsed.titleTranslation === 'string' ? parsed.titleTranslation : undefined,
   };
 }

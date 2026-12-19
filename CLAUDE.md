@@ -48,7 +48,7 @@ Express 服务端 (server.ts，Node 22)
 | POST | `/api/align/start` | 发起异步对齐任务（有歌词：对齐；无歌词：先听写再对齐） | 是 |
 | GET | `/api/align/status/:jobId` | 轮询对齐任务 | 否 |
 | POST | `/api/align` | 同步对齐兜底接口 | 是 |
-| POST | `/api/translate-lyrics` | AI 翻译一批歌词（按 lineIndex 对位） | 是 |
+| POST | `/api/translate-lyrics` | AI 翻译一批歌词（按 lineIndex 对位）；可选 `songTitle` + `translateTitle` 一并翻译歌名，响应带 `titleTranslation`（旧客户端不带这两个字段时行为不变） | 是 |
 | POST | `/api/shares` | 生成分享 | 否 |
 | GET | `/api/shares/:id` | 读取分享数据 | 否 |
 | GET | `/api/shares/:id/audio` | 读取分享音频（支持 Range） | 否 |
@@ -98,6 +98,7 @@ bun run start                   # 生产启动（NODE_ENV=production，服务 di
 - 不从零重写，不改变现有视觉与交互，除非为解除 AI Studio 依赖、保护 API 额度或完成竖屏修复所必需。
 - 均衡换行算法：示例行 “A blue rim, chipped where you used to drink” 不得把 `drink` 单独留在末行；逐字高亮顺序与时机不得改变（见 `src/core/lyricLineLayout.test.ts`）。
 - 双语：逐字对齐只针对原文；译文副行跟随同一时间轴；AI 翻译只补缺失、按行号对位、不覆盖已有译文、不重置已对齐时间轴。
+- 歌名是双语数据的一部分：`title`（原文）+ `titleTranslation`（译文，可选；项目与分享 meta.json 里都是追加字段，缺省 = 仅原文）。显示规则集中在 `src/core/songTitle.ts` 的 `resolveTitleDisplay`，左上角小标题与片头 / 片尾大标题都走它（双语 = 原文 + 小一号译文；仅译文无译文时回退原文）。批量 AI 翻译（含「重新翻译全部」）随第一批一并翻译歌名但**不覆盖已有歌名译文**，只有「重译歌名」入口才替换；歌名译文缺失 / 无效不得让歌词行翻译失败分享数据两端都是字段白名单（前端 `src/core/sharePayload.ts` 的 `buildSharePayload`、服务端 `/api/shares` 写 meta 处），新增随分享保存的字段两处都要加。「下载双语歌词 TXT」首行是 `[歌名：原文 / 译文]` 标注行（`formatBilingualTxtDownload`；写成方括号标注是为了再次上传时不被当成歌词对齐），项目里的 `rawLyrics` 不带这一行（见 `src/core/bilingualTranslate.test.ts`、`src/renderer/titleDisplay.test.ts`）。
 - 预览、分享、导出必须走同一渲染器，三处一致。
 - 背景构图（阶段二）：每张背景图的 `focalX` / `focalY`（0–1，缺省 0.5）与 `fit`（`cover` / `contain_blur` / `contain_solid`，缺省 `cover`）存在 `customBackground.images[]` 里；缺字段必须等同原版居中裁切（见 `src/renderer/backgroundLayers.test.ts` 的基线对照测试）。转场的平移 / 缩放 / 透明度作用于整个图层，不得绕开 `drawBackgroundImageLayer` 单独画图。
 - 每次改动后跑 `bun run typecheck && bun run test && bun run build`；CI 也跑同样的步骤。
