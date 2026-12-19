@@ -18,6 +18,12 @@ import {
   normalizeBackgroundImages,
 } from '../core/backgroundCarousel';
 import { resolveImageFraming } from '../core/backgroundFraming';
+import {
+  computeScrollTopToReveal,
+  imageNavDirectionForKey,
+  stepImageIndex,
+  targetOwnsArrowKeys,
+} from '../core/backgroundImageNav';
 import type { BackgroundImageItem, CustomBackground } from '../types/lyricVideo';
 import { BackgroundFramingEditor, FIT_MODE_OPTIONS } from './BackgroundFramingEditor';
 
@@ -37,6 +43,12 @@ const SOLID_PRESETS = [
   { color: '#F3EFE6', label: '暖白宣纸' },
   { color: '#FFFFFF', label: '纯白画布' },
 ];
+
+/**
+ * 图片多于这个数时，缩略图列表限高并在自己内部滚动：底部切图后选中的缩略图能在列表里滚出来，
+ * 不需要带动整页。不超过时列表与原来一样整段铺开。
+ */
+const THUMBNAIL_SCROLL_THRESHOLD = 12;
 
 function createImageItemId(): string {
   return `bg_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
@@ -93,6 +105,7 @@ export function BackgroundDrawer({
   const [isProcessingImages, setIsProcessingImages] = useState(false);
   const keepImageTabOnEmptyRef = useRef(false);
   const [selectedImageId, setSelectedImageId] = useState<string | null>(null);
+  const imageListRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     if (keepImageTabOnEmptyRef.current && customBackground.type === 'theme') {
@@ -105,14 +118,77 @@ export function BackgroundDrawer({
     }
   }, [customBackground]);
 
-  if (!open) return null;
-
   const currentImages = normalizeBackgroundImages(customBackground);
   const selectedIndex = Math.max(
     0,
     currentImages.findIndex((item) => item.id === selectedImageId),
   );
   const selectedImage = currentImages[selectedIndex] ?? null;
+  const selectedId = selectedImage?.id ?? null;
+  const canNavigateImages =
+    open && activeTab === 'image' && customBackground.type === 'image' && currentImages.length > 1;
+
+  // 键盘监听只注册一次，读最新的列表与选中位置
+  const navStateRef = useRef<{ ids: string[]; index: number }>({ ids: [], index: 0 });
+  useEffect(() => {
+    navStateRef.current = { ids: currentImages.map((item) => item.id), index: selectedIndex };
+  });
+
+  // 键盘 ← / → 切换要调构图的图片。输入框、滑杆、焦点圆点等自己要用方向键的控件不劫持。
+  useEffect(() => {
+    if (!canNavigateImages) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.isComposing || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+      const direction = imageNavDirectionForKey(e.key);
+      if (!direction) return;
+      const target = e.target instanceof Element ? e.target : null;
+      if (target?.closest('[data-arrow-keys="own"]')) return;
+      if (
+        targetOwnsArrowKeys(
+          target && {
+            tagName: target.tagName,
+            inputType: target.getAttribute('type'),
+            role: target.getAttribute('role'),
+            isContentEditable: target instanceof HTMLElement && target.isContentEditable,
+          },
+        )
+      ) {
+        return;
+      }
+      // 导出 / AI 访问等弹窗打开时，方向键属于弹窗
+      if (document.querySelector('[aria-modal="true"]')) return;
+      const { ids, index } = navStateRef.current;
+      const next = stepImageIndex(index, ids.length, direction);
+      // 到头不循环，但也不让浏览器拿这次按键去做别的
+      e.preventDefault();
+      if (next !== null) setSelectedImageId(ids[next]);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [canNavigateImages]);
+
+  // 选中项变化后，让对应缩略图在列表自己的滚动区里露出来；只动列表的 scrollTop，整页不滚。
+  useEffect(() => {
+    const list = imageListRef.current;
+    if (!list || !selectedId || list.scrollHeight <= list.clientHeight + 1) return;
+    const thumb = Array.from(list.children).find(
+      (el): el is HTMLElement => el instanceof HTMLElement && el.dataset.bgThumbId === selectedId,
+    );
+    if (!thumb) return;
+    const listRect = list.getBoundingClientRect();
+    const thumbRect = thumb.getBoundingClientRect();
+    const nextScrollTop = computeScrollTopToReveal({
+      scrollTop: list.scrollTop,
+      viewHeight: list.clientHeight,
+      itemTop: thumbRect.top - listRect.top - list.clientTop + list.scrollTop,
+      itemHeight: thumbRect.height,
+      margin: 8,
+    });
+    if (Math.abs(nextScrollTop - list.scrollTop) > 0.5) list.scrollTop = nextScrollTop;
+  }, [selectedId, open, activeTab]);
+
+  if (!open) return null;
+
   const currentScrim = customBackground.type === 'image' ? customBackground.scrimOpacity : 0.48;
   const currentBlur = customBackground.type === 'image' ? customBackground.blurPx : 0;
   const currentInterval =
@@ -431,8 +507,13 @@ export function BackgroundDrawer({
 
           {currentImages.length > 0 && (
             <div
+              ref={imageListRef}
               data-testid="bg-image-list"
-              className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4"
+              className={`grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 ${
+                currentImages.length > THUMBNAIL_SCROLL_THRESHOLD
+                  ? 'max-h-[min(30rem,60vh)] overflow-y-auto overscroll-auto pr-1'
+                  : ''
+              }`}
             >
               {currentImages.map((item, idx) => {
                 const labelName = item.fileName || `图片 ${idx + 1}`;
@@ -441,6 +522,8 @@ export function BackgroundDrawer({
                 return (
                   <div
                     key={item.id}
+                    data-bg-thumb-id={item.id}
+                    data-selected={isSelected ? 'true' : undefined}
                     className={`group overflow-hidden rounded-lg border bg-[#0A0A0C] ${
                       isSelected ? 'border-[#E04F33]' : 'border-white/10'
                     }`}
@@ -518,12 +601,15 @@ export function BackgroundDrawer({
 
           {customBackground.type === 'image' && selectedImage && (
             <BackgroundFramingEditor
-              key={selectedImage.id}
               customBackground={customBackground}
               item={selectedImage}
               index={selectedIndex}
               imageCount={currentImages.length}
               onChange={onChange}
+              onNavigate={(nextIndex) => {
+                const next = currentImages[nextIndex];
+                if (next) setSelectedImageId(next.id);
+              }}
             />
           )}
 
