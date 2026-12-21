@@ -59,6 +59,14 @@ import {
   transcodedFileName,
   type VideoProbeInfo,
 } from './server/backgroundVideo.ts';
+import { describeVideoUrlRejection, parseVideoImportUrl } from './src/core/videoUrl.ts';
+import {
+  DailyByteBudget,
+  cleanupStaleImportScratch,
+  importVideoFromUrl,
+  importedVideoFileName,
+  type UrlImportStage,
+} from './server/videoUrlImport.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -88,6 +96,10 @@ function hasBinary(p: string): boolean {
 }
 const HAS_FFMPEG = hasBinary(config.ffmpegPath);
 const HAS_FFPROBE = hasBinary(config.ffprobePath);
+const HAS_YTDLP = hasBinary(config.ytdlpPath);
+const VIDEO_URL_IMPORT_AVAILABLE = config.limits.videoUrlImportEnabled && HAS_YTDLP;
+const VIDEO_URL_IMPORT_DEBUG = ['1', 'true'].includes((process.env.VIDEO_URL_IMPORT_DEBUG || '').toLowerCase());
+cleanupStaleImportScratch();
 
 // ---------------------------------------------------------------------------
 // Gemini 会话：所有者 Key（邀请码通道）或访客自带 Key（BYOK，仅存在于本次请求的内存中）
@@ -270,8 +282,9 @@ function cleanupTempDir() {
           fs.rmSync(path.join(TEMP_AUDIO_DIR, `${base}.bin`), { force: true });
         }
       } else if (/^(part_|ds_|suno_|gemini_)/.test(entry)) {
+        // 链接导入的下载目录（ds_url_<任务>）是文件夹，其余是单个文件
         if (st.mtimeMs < now - TEMP_SCRATCH_TTL_MS) {
-          fs.rmSync(fullPath, { force: true });
+          fs.rmSync(fullPath, { force: true, recursive: true });
         }
       } else if (entry.endsWith('.bin')) {
         const metaPath = path.join(TEMP_AUDIO_DIR, `${entry.slice(0, -4)}.json`);
@@ -484,6 +497,18 @@ interface VideoTranscodeJob {
   progress: number;
   createdAt: number;
   result?: { serverVideoId: string; sizeBytes: number };
+  error?: string;
+  errorCode?: string;
+}
+
+interface VideoUrlImportJob {
+  id: string;
+  status: 'pending' | 'completed' | 'failed';
+  stage: UrlImportStage;
+  progress: number;
+  createdAt: number;
+  abort: AbortController;
+  result?: { serverVideoId: string; sizeBytes: number; mimeType: string; fileName: string };
   error?: string;
   errorCode?: string;
 }
@@ -1359,6 +1384,7 @@ export async function startServer(): Promise<Server> {
   const shareLimiter = new WindowRateLimiter(config.limits.sharesPerIpPerHour, 3600_000);
   const videoUploadLimiter = new WindowRateLimiter(config.limits.videoChunksPerIpPerHour, 3600_000);
   const videoTranscodeLimiter = new WindowRateLimiter(config.limits.videoTranscodesPerIpPerHour, 3600_000);
+  const videoUrlImportLimiter = new WindowRateLimiter(config.limits.videoUrlImportsPerIpPerHour, 3600_000);
 
   app.use(express.json({ limit: config.limits.jsonBodyLimitBytes }));
 
@@ -1378,12 +1404,13 @@ export async function startServer(): Promise<Server> {
       tempDir: storage ? (storage.temp ? 'writable' : 'unavailable') : undefined,
       disk: deep ? diskUsage(config.dataDir) ?? undefined : undefined,
       ffmpeg: HAS_FFMPEG,
+      ytdlp: HAS_YTDLP,
     });
   });
 
   app.get('/api/config', (_req, res) => {
     res.set('Cache-Control', 'no-store');
-    res.json(publicConfig(config, { ffmpeg: HAS_FFMPEG }));
+    res.json(publicConfig(config, { ffmpeg: HAS_FFMPEG, ytdlp: HAS_YTDLP }));
   });
 
   // Chunked binary-safe upload (< 750KB per request) so proxies never hit 413 payload limits
@@ -1602,6 +1629,8 @@ export async function startServer(): Promise<Server> {
   const videoTranscodeJobs = new Map<string, VideoTranscodeJob>();
   // 单机 shared-cpu：同一时间只转一个，其余请求直接告知稍后再试
   let activeVideoTranscodes = 0;
+  // 链接导入（yt-dlp + ffmpeg 合并）与转码都吃 CPU 和内存：1 GB 的单机上两者不同时进行
+  let activeVideoUrlImports = 0;
 
   const runVideoTranscode = async (job: VideoTranscodeJob, source: TempVideoFile) => {
     const started = Date.now();
@@ -1683,6 +1712,9 @@ export async function startServer(): Promise<Server> {
       if (activeVideoTranscodes >= 1) {
         throw new AppError(503, 'TRANSCODE_BUSY', '服务器正在转码另一个视频，请稍等一会儿再试。', 20);
       }
+      if (activeVideoUrlImports >= 1) {
+        throw new AppError(503, 'TRANSCODE_BUSY', '服务器正在下载一个链接的视频，请稍等一会儿再试。', 20);
+      }
       rateLimitOrThrow(
         videoTranscodeLimiter,
         `vtranscode:${clientIp(req)}`,
@@ -1737,6 +1769,200 @@ export async function startServer(): Promise<Server> {
         : {}),
       ...(job.error ? { error: job.error, code: job.errorCode } : {}),
     });
+  });
+
+  // -------------------------------------------------------------------------
+  // 视频背景：从链接导入（视频网站页面或视频文件直链）。服务器用 yt-dlp 下载成临时视频，
+  // 浏览器再把它取回去，之后与本地上传的视频走完全相同的路径（预览 / 导出 / 分享 / 转码）。
+  // -------------------------------------------------------------------------
+
+  const videoUrlImportJobs = new Map<string, VideoUrlImportJob>();
+  const videoUrlBudget = new DailyByteBudget(
+    path.join(config.stateDir, 'video-url-import.json'),
+    config.limits.videoUrlDailyBudgetBytes,
+  );
+
+  const runVideoUrlImport = async (job: VideoUrlImportJob, url: string) => {
+    const started = Date.now();
+    const workDir = path.join(TEMP_AUDIO_DIR, `ds_url_${job.id}`);
+    let extractor: string | undefined;
+    try {
+      fs.mkdirSync(workDir, { recursive: true });
+      const imported = await importVideoFromUrl({
+        url,
+        ytdlpPath: config.ytdlpPath,
+        nodePath: process.execPath,
+        ffmpegPath: HAS_FFMPEG ? config.ffmpegPath : null,
+        workDir,
+        maxBytes: config.limits.maxVideoUploadBytes,
+        maxSeconds: config.limits.videoUrlMaxSeconds,
+        timeoutMs: config.limits.videoUrlImportTimeoutSec * 1000,
+        allowPrivateHosts: config.limits.videoUrlAllowPrivateHosts,
+        upstreamProxy: config.videoUrlProxy,
+        signal: job.abort.signal,
+        onProgress: (stage, ratio) => {
+          job.stage = stage;
+          job.progress = Math.max(0, Math.min(1, ratio));
+        },
+        ensureDiskSpace: (bytes) => ensureDiskSpaceForVideo(bytes, '从链接导入视频'),
+        // 排查开关（默认关）：把 yt-dlp 的原始报错打到 stderr。报错里可能带链接与视频标题，查完即关。
+        onDiagnostic: VIDEO_URL_IMPORT_DEBUG
+          ? (phase, stderr) => console.error(`[video_url_import:${phase}] ${stderr.trim().slice(-2000)}`)
+          : undefined,
+      });
+      extractor = imported.extractor;
+      const probe = await probeVideoFile(imported.filePath);
+      if (!probe.hasVideo) {
+        throw new AppError(
+          422,
+          'NOT_A_VIDEO',
+          '该链接下载到的文件里没有视频画面（可能只有音频），请换一个视频链接。',
+        );
+      }
+      const fileName = importedVideoFileName(imported.title, imported.ext);
+      const saved = adoptTempVideo(imported.filePath, normalizeVideoMimeType('', fileName), fileName);
+      videoUrlBudget.add(saved.sizeBytes);
+      job.status = 'completed';
+      job.progress = 1;
+      job.result = {
+        serverVideoId: saved.id,
+        sizeBytes: saved.sizeBytes,
+        mimeType: saved.meta.mimeType,
+        fileName,
+      };
+      // 只记录来源网站的类别、清晰度、大小与耗时；不记录链接、标题
+      logEvent('video_url_import', {
+        outcome: 'ok',
+        ms: Date.now() - started,
+        extractor,
+        res: imported.res ?? undefined,
+        outKb: Math.round(saved.sizeBytes / 1024),
+        durationSec: imported.durationSec ? Math.round(imported.durationSec) : undefined,
+      });
+    } catch (err) {
+      job.status = 'failed';
+      if (isAppError(err)) {
+        job.error = err.message;
+        job.errorCode = err.code;
+      } else {
+        job.error = '从该链接下载视频失败，请稍后重试，或自行下载后用「选择本地视频」上传。';
+        job.errorCode = 'VIDEO_URL_IMPORT_FAILED';
+      }
+      const cancelled = job.errorCode === 'VIDEO_URL_IMPORT_CANCELLED';
+      logEvent(
+        'video_url_import',
+        {
+          outcome: cancelled ? 'cancelled' : 'failed',
+          code: job.errorCode,
+          ms: Date.now() - started,
+          extractor,
+          errorKind: isAppError(err) ? undefined : classifyError(err),
+        },
+        cancelled ? 'INFO' : 'WARNING',
+      );
+    } finally {
+      fs.rmSync(workDir, { recursive: true, force: true });
+    }
+  };
+
+  app.post('/api/video/import-url', (req, res) => {
+    try {
+      if (!VIDEO_URL_IMPORT_AVAILABLE) {
+        throw new AppError(
+          503,
+          'VIDEO_URL_IMPORT_UNAVAILABLE',
+          '本站未开启从链接导入视频，请先自行下载视频，再用「选择本地视频」上传。',
+        );
+      }
+      if (draining) {
+        throw new AppError(503, 'SERVER_RESTARTING', '服务正在更新或进入休眠，请几秒后重试。', 5);
+      }
+      const parsed = parseVideoImportUrl(req.body?.url);
+      if (!parsed.ok) {
+        throw new AppError(
+          400,
+          parsed.reason === 'private_host' ? 'VIDEO_URL_PRIVATE_HOST' : 'VIDEO_URL_INVALID',
+          describeVideoUrlRejection(parsed.reason),
+        );
+      }
+      if (activeVideoUrlImports >= 1) {
+        throw new AppError(503, 'VIDEO_URL_IMPORT_BUSY', '服务器正在下载另一个链接的视频，请稍等一会儿再试。', 20);
+      }
+      if (activeVideoTranscodes >= 1) {
+        throw new AppError(503, 'VIDEO_URL_IMPORT_BUSY', '服务器正在转码一个视频，请稍等一会儿再试。', 20);
+      }
+      if (videoUrlBudget.exhausted()) {
+        throw new AppError(
+          429,
+          'VIDEO_URL_IMPORT_BUDGET',
+          '本站今日从链接导入视频的流量额度已用完（UTC 0 点恢复）。请先自行下载视频，再用「选择本地视频」上传。',
+        );
+      }
+      rateLimitOrThrow(
+        videoUrlImportLimiter,
+        `vurl:${clientIp(req)}`,
+        config.limits.videoUrlImportsPerIpPerHour,
+        '从链接导入视频',
+      );
+      ensureDiskSpaceForVideo(0, '从链接导入视频');
+
+      const cutoff = Date.now() - 3600 * 1000;
+      for (const [key, value] of videoUrlImportJobs.entries()) {
+        if (value.createdAt < cutoff && value.status !== 'pending') videoUrlImportJobs.delete(key);
+      }
+      const job: VideoUrlImportJob = {
+        id: crypto.randomBytes(8).toString('hex'),
+        status: 'pending',
+        stage: 'resolving',
+        progress: 0,
+        createdAt: Date.now(),
+        abort: new AbortController(),
+      };
+      videoUrlImportJobs.set(job.id, job);
+
+      // 下载期间不许空闲停机；停机信号到来时也会等它（见 hasUnfinishedWork）
+      activeVideoUrlImports += 1;
+      const endWork = activity.beginWork();
+      void runVideoUrlImport(job, parsed.url).finally(() => {
+        activeVideoUrlImports -= 1;
+        endWork();
+      });
+      return res.status(202).json({ jobId: job.id });
+    } catch (err) {
+      if (isAppError(err)) return sendAppError(res, err);
+      logEvent('video_url_import_error', { errorKind: classifyError(err) }, 'ERROR');
+      return res.status(500).json({ error: '发起链接导入失败，请重试。' });
+    }
+  });
+
+  app.get('/api/video/import-url/:jobId', (req, res) => {
+    const job = videoUrlImportJobs.get(String(req.params.jobId));
+    res.set('Cache-Control', 'no-store');
+    if (!job) {
+      return res.status(404).json({ error: '导入任务不存在或已过期，请重新导入链接。' });
+    }
+    return res.json({
+      status: job.status,
+      stage: job.stage,
+      progress: Math.round(job.progress * 1000) / 1000,
+      ...(job.result
+        ? {
+            serverVideoId: job.result.serverVideoId,
+            serverVideoUrl: `/api/temp-video/${job.result.serverVideoId}`,
+            sizeBytes: job.result.sizeBytes,
+            mimeType: job.result.mimeType,
+            fileName: job.result.fileName,
+          }
+        : {}),
+      ...(job.error ? { error: job.error, code: job.errorCode } : {}),
+    });
+  });
+
+  // 用户点了取消：停掉下载，把唯一的下载名额让出来
+  app.delete('/api/video/import-url/:jobId', (req, res) => {
+    const job = videoUrlImportJobs.get(String(req.params.jobId));
+    if (job?.status === 'pending') job.abort.abort();
+    return res.status(204).end();
   });
 
   app.post('/api/import-suno', async (req, res) => {
@@ -2685,6 +2911,8 @@ export async function startServer(): Promise<Server> {
         modelFallback: models.fallback,
         modelTranscribe: models.transcribe,
         ffmpeg: HAS_FFMPEG,
+        ytdlp: HAS_YTDLP,
+        videoUrlImport: VIDEO_URL_IMPORT_AVAILABLE,
         dataDir: config.dataDir,
       });
       for (const warning of config.warnings) {

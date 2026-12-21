@@ -20,6 +20,8 @@ export interface PublicServerConfig {
   aiDisabled: boolean;
   /** 浏览器解不了 / 超过分享上限的背景视频能否交给服务器转码（旧服务端没有该字段） */
   videoTranscode?: boolean;
+  /** 背景视频能否从链接导入（旧服务端没有该字段） */
+  videoUrlImport?: boolean;
   limits: {
     maxAudioMb: number;
     maxAudioMinutes: number;
@@ -29,6 +31,7 @@ export interface PublicServerConfig {
     maxVideoUploadBytes?: number;
     shareVideoMaxMb?: number;
     shareVideoMaxBytes?: number;
+    videoUrlMaxMinutes?: number;
     aiPerIpPerHour: number;
     aiPerCodePerDay: number;
   };

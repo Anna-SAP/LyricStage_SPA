@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
-import { Film, Loader2, Trash2, TriangleAlert, Upload, Volume2, VolumeX } from 'lucide-react';
+import { Film, Link2, Loader2, Trash2, TriangleAlert, Upload, Volume2, VolumeX } from 'lucide-react';
 import { getCachedServerConfig } from '../api/aiAccess';
-import { transcodeBackgroundVideo } from '../api/backgroundVideoApi';
+import { importBackgroundVideoFromUrl, transcodeBackgroundVideo } from '../api/backgroundVideoApi';
 import {
   clampAudioReductionPercent,
   DEFAULT_VIDEO_SCRIM_OPACITY,
@@ -12,6 +12,7 @@ import {
   resolveVideoAudioMode,
   updateBackgroundVideoFraming,
 } from '../core/backgroundVideo';
+import { describeVideoUrlRejection, parseVideoImportUrl } from '../core/videoUrl';
 import type {
   BackgroundVideoAudioMode,
   BackgroundVideoSettings,
@@ -57,6 +58,7 @@ export function BackgroundVideoPanel({
   const [busy, setBusy] = useState<{ label: string; ratio?: number } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [urlInput, setUrlInput] = useState('');
   const abortRef = useRef<AbortController | null>(null);
   const mountedRef = useRef(true);
   // 读文件 / 转码是异步的：完成时按最新的背景设置接上（期间用户可能已经调过音量等）
@@ -75,6 +77,8 @@ export function BackgroundVideoPanel({
   const canTranscode = Boolean(config?.videoTranscode);
   const maxUploadBytes = config?.limits.maxVideoUploadBytes;
   const shareVideoMaxBytes = config?.limits.shareVideoMaxBytes;
+  const canImportUrl = Boolean(config?.videoUrlImport);
+  const urlMaxMinutes = config?.limits.videoUrlMaxMinutes;
 
   const applyVideo = (
     blob: Blob,
@@ -178,6 +182,65 @@ export function BackgroundVideoPanel({
     });
   };
 
+  const handleImportUrl = () => {
+    if (busy) return;
+    const parsed = parseVideoImportUrl(urlInput);
+    if (!parsed.ok) {
+      setNotice(null);
+      setError(describeVideoUrlRejection(parsed.reason));
+      return;
+    }
+    void runTask(async (signal) => {
+      setBusy({ label: '正在解析视频链接...' });
+      const imported = await importBackgroundVideoFromUrl(parsed.url, {
+        signal,
+        onProgress: (ratio, label) => mountedRef.current && setBusy({ label, ratio }),
+      });
+      // 取回来之后它就是一个普通的视频文件：与「选择本地视频」走同一条路
+      let blob = imported.blob;
+      let serverVideoId = imported.serverVideoId;
+      let fileName = imported.fileName;
+      let probe: VideoProbeResult;
+      let transcoded = false;
+      try {
+        probe = await probeVideoBlob(blob);
+      } catch (err) {
+        if (!(err instanceof UnsupportedVideoError)) throw err;
+        if (!canTranscode) {
+          throw new Error(
+            '该链接的视频编码浏览器无法播放，本站也未开启服务器转码。请先自行下载并转成 MP4（H.264），再用「选择本地视频」上传。',
+          );
+        }
+        // 文件已经在服务器上，不用再传一遍
+        const result = await transcodeBackgroundVideo(blob, {
+          fileName,
+          mimeType: blob.type,
+          serverVideoId,
+          signal,
+          onProgress: (ratio, label) =>
+            mountedRef.current && setBusy({ label: `浏览器无法直接播放该视频的编码，${label}`, ratio }),
+        });
+        blob = result.blob;
+        serverVideoId = result.serverVideoId;
+        fileName = fileName.replace(/\.[^.]*$/, '') + '.mp4';
+        transcoded = true;
+        try {
+          probe = await probeVideoBlob(blob);
+        } catch {
+          throw new Error('服务器转码后的视频仍无法在本浏览器播放，请换一个视频链接。');
+        }
+      }
+      if (signal.aborted || !mountedRef.current) return;
+      applyVideo(blob, probe, { fileName, serverVideoId, keepFraming: false });
+      setUrlInput('');
+      setNotice(
+        `已从链接导入视频（${probe.width}×${probe.height}，${formatMb(blob.size)} MB）${
+          transcoded ? '，并由服务器转码为 MP4' : ''
+        }。`,
+      );
+    });
+  };
+
   const handleCompress = () => {
     const entry = getBackgroundVideo(video?.videoId);
     if (!video || !entry?.blob) return;
@@ -186,6 +249,8 @@ export function BackgroundVideoPanel({
       const result = await transcodeBackgroundVideo(source, {
         fileName: video.fileName,
         mimeType: video.mimeType,
+        // 从链接导入 / 上传过的视频服务器上已有一份，不必再传
+        serverVideoId: entry.serverVideoId,
         signal,
         onProgress: (ratio, label) => mountedRef.current && setBusy({ label, ratio }),
       });
@@ -286,6 +351,52 @@ export function BackgroundVideoPanel({
           </button>
         )}
       </div>
+
+      {canImportUrl && (
+        <div className="space-y-1.5" data-testid="bg-video-url-import">
+          <div className="flex flex-wrap items-center gap-2">
+            <label htmlFor="bg-video-url-input" className="sr-only">
+              视频链接
+            </label>
+            <input
+              id="bg-video-url-input"
+              type="url"
+              inputMode="url"
+              autoComplete="off"
+              spellCheck={false}
+              value={urlInput}
+              disabled={Boolean(busy)}
+              onChange={(e) => {
+                setUrlInput(e.target.value);
+                if (error) setError(null);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && urlInput.trim() && !busy) {
+                  e.preventDefault();
+                  handleImportUrl();
+                }
+              }}
+              placeholder="或粘贴视频链接，例如 https://www.youtube.com/watch?v=..."
+              className="min-w-[200px] flex-1 rounded-lg border border-white/10 bg-[#0A0A0C] px-3 py-2 text-xs text-[#F4F2ED] placeholder:text-[#71717A] focus:border-[#E04F33] focus:outline-none disabled:opacity-60"
+            />
+            <button
+              type="button"
+              disabled={!urlInput.trim() || Boolean(busy)}
+              onClick={handleImportUrl}
+              className="inline-flex shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg bg-[#E04F33] px-3.5 py-2 text-xs font-semibold text-white transition-colors hover:bg-[#C94329] disabled:cursor-not-allowed disabled:bg-white/10 disabled:text-white/40"
+            >
+              <Link2 className="h-3.5 w-3.5" />
+              <span>{video ? '用链接视频替换' : '从链接导入'}</span>
+            </button>
+          </div>
+          <p className="text-[11px] leading-relaxed text-[#71717A]">
+            支持 YouTube、哔哩哔哩等视频网站的播放页链接，或直接指向视频文件的链接。视频由服务器下载（最高
+            720p{urlMaxMinutes ? `，时长不超过 ${urlMaxMinutes} 分钟` : ''}
+            {maxUploadBytes ? `，体积不超过 ${Math.round(maxUploadBytes / 1024 / 1024)} MB` : ''}
+            ）后作为背景，之后与本地上传的视频用法相同。请确认你有权使用该视频。
+          </p>
+        </div>
+      )}
 
       {busy && (
         <div className="space-y-2" role="status" aria-live="polite" data-testid="bg-video-progress">

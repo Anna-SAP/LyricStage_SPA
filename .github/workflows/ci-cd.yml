@@ -90,6 +90,9 @@ jobs:
           bash deploy/health-check.sh http://127.0.0.1:8080 "$GITHUB_SHA"
           health=$(curl -fsS http://127.0.0.1:8080/api/health)
           grep -q '"ffmpeg":true' <<< "$health"
+          # 「从链接导入视频」依赖镜像里的 yt-dlp：能启动，且以应用所用的非 root 用户也能运行
+          grep -q '"ytdlp":true' <<< "$health"
+          docker exec -u node lyricstage-ci /usr/local/bin/yt-dlp --version
           share=$(bash deploy/create-test-share.sh http://127.0.0.1:8080 "$GITHUB_SHA")
           echo "生成测试分享 $share"
 
@@ -101,7 +104,7 @@ jobs:
           # 重启后（模拟重新部署 / 停机唤醒）同一卷上的分享仍可打开
           docker start lyricstage-ci
           SHARE_IDS="$share" bash deploy/health-check.sh http://127.0.0.1:8080 "$GITHUB_SHA"
-          echo "Docker 镜像正常：含 ffmpeg、停机退出码 0、重启后卷上的分享仍可打开"
+          echo "Docker 镜像正常：含 ffmpeg 与 yt-dlp、停机退出码 0、重启后卷上的分享仍可打开"
 
       - name: 容器日志
         if: always()
@@ -144,6 +147,10 @@ jobs:
       MAX_VIDEO_UPLOAD_MB: ${{ vars.MAX_VIDEO_UPLOAD_MB }}
       SHARE_VIDEO_MAX_MB: ${{ vars.SHARE_VIDEO_MAX_MB }}
       VIDEO_TRANSCODE_ENABLED: ${{ vars.VIDEO_TRANSCODE_ENABLED }}
+      VIDEO_URL_IMPORT_ENABLED: ${{ vars.VIDEO_URL_IMPORT_ENABLED }}
+      VIDEO_URL_IMPORT_DAILY_MB: ${{ vars.VIDEO_URL_IMPORT_DAILY_MB }}
+      VIDEO_URL_MAX_MINUTES: ${{ vars.VIDEO_URL_MAX_MINUTES }}
+      VIDEO_URL_IMPORT_PER_IP_PER_HOUR: ${{ vars.VIDEO_URL_IMPORT_PER_IP_PER_HOUR }}
       IDLE_SHUTDOWN_MINUTES: ${{ vars.IDLE_SHUTDOWN_MINUTES }}
     steps:
       - name: 检查部署配置

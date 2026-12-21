@@ -241,6 +241,19 @@ async function uploadVideo(
 const HAS_FFMPEG_FOR_TESTS =
   spawnSync('ffmpeg', ['-version']).status === 0 && spawnSync('ffprobe', ['-version']).status === 0;
 
+/** 假 yt-dlp（不联网，按链接参数表演各种情况），见 test/fixtures/fake-yt-dlp.mjs */
+const FAKE_YTDLP = path.join(ROOT, 'test/fixtures/fake-yt-dlp.mjs');
+
+async function waitForUrlImport(base: string, jobId: string) {
+  for (let i = 0; i < 300; i += 1) {
+    const r = await fetch(`${base}/api/video/import-url/${jobId}`);
+    const json = (await r.json()) as Record<string, unknown>;
+    if (json.status !== 'pending') return json;
+    await new Promise((res) => setTimeout(res, 100));
+  }
+  throw new Error('url import timeout');
+}
+
 const indexedLyrics = [
   { lineIndex: 0, text: LYRIC_LINE, tokens: [{ tokenIndex: 0, token: 'A' }, { tokenIndex: 1, token: 'blue' }] },
   { lineIndex: 1, text: 'Second line here', tokens: [{ tokenIndex: 0, token: 'Second' }, { tokenIndex: 1, token: 'line' }] },
@@ -1389,6 +1402,290 @@ test('server integration with mock Gemini', async (t) => {
       assert.match(String(junkStatus.error), /视频/);
     } finally {
       fs.rmSync(work, { recursive: true, force: true });
+      await app.stop();
+    }
+  });
+
+  await t.test('video URL import: unavailable without yt-dlp or when switched off; bad links are refused up front', async () => {
+    const missing = await startApp({ GEMINI_BASE_URL: mock.baseUrl, YTDLP_PATH: '/nonexistent/yt-dlp' });
+    try {
+      const cfg = (await (await fetch(`${missing.base}/api/config`)).json()) as { videoUrlImport: boolean };
+      assert.equal(cfg.videoUrlImport, false);
+      const health = (await (await fetch(`${missing.base}/api/health`)).json()) as { ytdlp: boolean };
+      assert.equal(health.ytdlp, false);
+      const refused = await postJson(`${missing.base}/api/video/import-url`, { url: 'https://video.test/watch?v=1' });
+      assert.equal(refused.status, 503);
+      assert.equal(refused.json.code, 'VIDEO_URL_IMPORT_UNAVAILABLE');
+      assert.match(String(refused.json.error), /选择本地视频/);
+    } finally {
+      await missing.stop();
+    }
+
+    const off = await startApp({
+      GEMINI_BASE_URL: mock.baseUrl,
+      YTDLP_PATH: FAKE_YTDLP,
+      VIDEO_URL_IMPORT_ENABLED: 'false',
+    });
+    try {
+      const cfg = (await (await fetch(`${off.base}/api/config`)).json()) as { videoUrlImport: boolean };
+      assert.equal(cfg.videoUrlImport, false);
+      const refused = await postJson(`${off.base}/api/video/import-url`, { url: 'https://video.test/watch?v=1' });
+      assert.equal(refused.status, 503);
+    } finally {
+      await off.stop();
+    }
+
+    const app = await startApp({ GEMINI_BASE_URL: mock.baseUrl, YTDLP_PATH: FAKE_YTDLP });
+    try {
+      const cfg = (await (await fetch(`${app.base}/api/config`)).json()) as {
+        videoUrlImport: boolean;
+        limits: { videoUrlMaxMinutes: number };
+      };
+      assert.equal(cfg.videoUrlImport, true);
+      assert.equal(cfg.limits.videoUrlMaxMinutes, 15);
+      const health = (await (await fetch(`${app.base}/api/health`)).json()) as { ytdlp: boolean };
+      assert.equal(health.ytdlp, true);
+
+      for (const [url, code] of [
+        ['', 'VIDEO_URL_INVALID'],
+        ['file:///etc/passwd', 'VIDEO_URL_INVALID'],
+        ['javascript:alert(1)', 'VIDEO_URL_INVALID'],
+        ['https://user:pass@video.test/watch', 'VIDEO_URL_INVALID'],
+        ['http://127.0.0.1:3000/api/health', 'VIDEO_URL_PRIVATE_HOST'],
+        ['http://169.254.169.254/latest/meta-data/', 'VIDEO_URL_PRIVATE_HOST'],
+        ['http://localhost/video.mp4', 'VIDEO_URL_PRIVATE_HOST'],
+        ['http://lyricstage-spa.internal:3000/', 'VIDEO_URL_PRIVATE_HOST'],
+        ['http://[::1]/video.mp4', 'VIDEO_URL_PRIVATE_HOST'],
+      ] as const) {
+        const r = await postJson(`${app.base}/api/video/import-url`, { url });
+        assert.equal(r.status, 400, url);
+        assert.equal(r.json.code, code, url);
+        assert.ok(String(r.json.error).length > 0);
+      }
+      // 被拒绝的链接没有启动任何下载
+      assert.deepEqual(fs.readdirSync(path.join(app.dataDir, 'temp')).filter((n) => n.startsWith('ds_url_')), []);
+      assert.equal((await fetch(`${app.base}/api/video/import-url/nope`)).status, 404);
+    } finally {
+      await app.stop();
+    }
+  });
+
+  await t.test('video URL import: a page link becomes a temp video that shares like an upload; logs carry no link or title', async () => {
+    const work = fs.mkdtempSync(path.join(os.tmpdir(), 'lyricstage-vu-'));
+    const app = await startApp({ GEMINI_BASE_URL: mock.baseUrl, YTDLP_PATH: FAKE_YTDLP, GEMINI_API_KEY: 'AIzaSy-owner-secret-0001' });
+    try {
+      // 有 ffmpeg 时用一段真的 MP4（服务端会用 ffprobe 确认里面有画面）；没有时服务端不探测，随便什么字节都行
+      const query = new URLSearchParams({ title: 'Secret Song Title', dur: '2', log: path.join(work, 'calls.log') });
+      if (HAS_FFMPEG_FOR_TESTS) {
+        const source = path.join(work, 'clip.mp4');
+        const made = spawnSync(
+          'ffmpeg',
+          [
+            '-v', 'error', '-y',
+            '-f', 'lavfi', '-i', 'testsrc=size=320x180:rate=25:duration=2',
+            '-f', 'lavfi', '-i', 'sine=frequency=440:duration=2',
+            '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-shortest', '-movflags', '+faststart', source,
+          ],
+          { encoding: 'utf-8' },
+        );
+        assert.equal(made.status, 0, made.stderr);
+        query.set('src', source);
+      }
+      const pageUrl = `https://video.test/watch?${query}&v=abc123&list=RDabc123&start_radio=1`;
+      const started = await postJson(`${app.base}/api/video/import-url`, { url: pageUrl });
+      assert.equal(started.status, 202, JSON.stringify(started.json));
+      const status = await waitForUrlImport(app.base, String(started.json.jobId));
+      assert.equal(status.status, 'completed', JSON.stringify(status));
+      assert.equal(status.mimeType, 'video/mp4');
+      assert.equal(status.fileName, 'Secret Song Title.mp4');
+      assert.equal(status.progress, 1);
+      assert.equal(status.serverVideoUrl, `/api/temp-video/${status.serverVideoId}`);
+
+      // 浏览器把它取回去（支持 Range），之后就是一个普通的临时视频
+      const whole = await fetch(`${app.base}${status.serverVideoUrl}`);
+      assert.equal(whole.status, 200);
+      assert.equal(whole.headers.get('content-type'), 'video/mp4');
+      assert.equal(Buffer.from(await whole.arrayBuffer()).byteLength, status.sizeBytes);
+      const ranged = await fetch(`${app.base}${status.serverVideoUrl}`, { headers: { Range: 'bytes=0-9' } });
+      assert.equal(ranged.status, 206);
+
+      // 下载用的工作目录已清掉，临时目录里只剩这个视频
+      const tempNames = fs.readdirSync(path.join(app.dataDir, 'temp'));
+      assert.deepEqual(tempNames.filter((n) => n.startsWith('ds_')), []);
+      assert.ok(tempNames.includes(`${status.serverVideoId}.bin`));
+
+      // yt-dlp 子进程拿不到所有者的 Key
+      const calls = fs
+        .readFileSync(path.join(work, 'calls.log'), 'utf-8')
+        .split('\n')
+        .filter(Boolean)
+        .map((l) => JSON.parse(l) as { kind: string; env: string[]; proxy: boolean });
+      assert.deepEqual(calls.map((c) => c.kind), ['probe', 'download']);
+      assert.ok(calls.every((c) => c.proxy && !c.env.includes('GEMINI_API_KEY') && !c.env.includes('DATA_DIR')));
+
+      // 分享：直接用服务器上这份，不用再上传
+      const audioId = await uploadAudio(app.base);
+      const share = await postJson(`${app.base}/api/shares`, {
+        rawLyrics: 'x',
+        lines: [],
+        serverAudioId: audioId,
+        serverVideoId: status.serverVideoId,
+        customBackground: { type: 'video', duration: 2, width: 320, height: 180, audioMode: 'keep', audioReductionPercent: 30 },
+      });
+      assert.equal(share.status, 200, JSON.stringify(share.json));
+      const meta = (await (await fetch(`${app.base}/api/shares/${share.json.id}`)).json()) as {
+        videoUrl: string;
+        customBackground: { type: string; audioMode: string; audioReductionPercent: number };
+      };
+      assert.equal(meta.videoUrl, `/api/shares/${share.json.id}/video`);
+      assert.equal(meta.customBackground.type, 'video');
+      assert.equal(meta.customBackground.audioMode, 'keep');
+      assert.equal(meta.customBackground.audioReductionPercent, 30);
+      const shared = await fetch(`${app.base}${meta.videoUrl}`, { headers: { Range: 'bytes=4-7' } });
+      assert.equal(shared.status, 206);
+      if (HAS_FFMPEG_FOR_TESTS) assert.equal(Buffer.from(await shared.arrayBuffer()).toString('ascii'), 'ftyp');
+
+      if (HAS_FFMPEG_FOR_TESTS) {
+        // 服务器压缩：从已有的这份开始，不需要浏览器重新上传
+        const transcode = await postJson(`${app.base}/api/video/transcode`, { serverVideoId: status.serverVideoId });
+        assert.equal(transcode.status, 202, JSON.stringify(transcode.json));
+        let job: Record<string, unknown> = {};
+        for (let i = 0; i < 300; i += 1) {
+          job = (await (await fetch(`${app.base}/api/video/transcode/${transcode.json.jobId}`)).json()) as Record<string, unknown>;
+          if (job.status !== 'pending') break;
+          await new Promise((r) => setTimeout(r, 100));
+        }
+        assert.equal(job.status, 'completed', JSON.stringify(job));
+        assert.equal(job.mimeType, 'video/mp4');
+
+        // 下载到的不是视频（比如只有音频 / 一个网页）：给出清楚的提示，不留文件
+        const junk = await postJson(`${app.base}/api/video/import-url`, { url: 'https://video.test/watch?bytes=3000' });
+        assert.equal(junk.status, 202);
+        const junkStatus = await waitForUrlImport(app.base, String(junk.json.jobId));
+        assert.equal(junkStatus.status, 'failed');
+        assert.equal(junkStatus.code, 'NOT_A_VIDEO');
+        assert.match(String(junkStatus.error), /没有视频画面/);
+      }
+
+      // 网站要求登录 / 不支持的页面：任务失败并带原因
+      const priv = await postJson(`${app.base}/api/video/import-url`, { url: 'https://video.test/watch?mode=private' });
+      const privStatus = await waitForUrlImport(app.base, String(priv.json.jobId));
+      assert.equal(privStatus.status, 'failed');
+      assert.equal(privStatus.code, 'VIDEO_LOGIN_REQUIRED');
+      assert.equal(privStatus.serverVideoId, undefined);
+      const tooLong = await postJson(`${app.base}/api/video/import-url`, { url: 'https://video.test/watch?dur=901' });
+      const tooLongStatus = await waitForUrlImport(app.base, String(tooLong.json.jobId));
+      assert.equal(tooLongStatus.code, 'VIDEO_TOO_LONG');
+      assert.match(String(tooLongStatus.error), /15 分钟/);
+      assert.deepEqual(fs.readdirSync(path.join(app.dataDir, 'temp')).filter((n) => n.startsWith('ds_')), []);
+
+      // 日志：只有类别与数字，没有链接、标题、Key
+      const logs = app.logs();
+      assert.match(logs, /"event":"video_url_import"/);
+      assert.match(logs, /"outcome":"ok"/);
+      assert.match(logs, /"extractor":"fake"/);
+      assert.match(logs, /"code":"VIDEO_LOGIN_REQUIRED"/);
+      for (const secret of ['video.test', 'Secret Song Title', 'abc123', 'start_radio', 'AIzaSy-owner-secret-0001']) {
+        assert.equal(logs.includes(secret), false, `logs must not contain ${secret}`);
+      }
+    } finally {
+      fs.rmSync(work, { recursive: true, force: true });
+      await app.stop();
+    }
+  });
+
+  await t.test('video URL import: one download at a time, cancel frees the slot, per-IP and daily limits apply', async () => {
+    const app = await startApp({
+      GEMINI_BASE_URL: mock.baseUrl,
+      YTDLP_PATH: FAKE_YTDLP,
+      FFPROBE_PATH: '/nonexistent/ffprobe',
+      VIDEO_URL_IMPORT_PER_IP_PER_HOUR: '4',
+      VIDEO_URL_IMPORT_DAILY_MB: '1',
+    });
+    try {
+      // 1：一个慢的下载占着名额
+      const slow = await postJson(`${app.base}/api/video/import-url`, { url: 'https://video.test/watch?mode=slow' });
+      assert.equal(slow.status, 202);
+      const busy = await postJson(`${app.base}/api/video/import-url`, { url: 'https://video.test/watch?v=2' });
+      assert.equal(busy.status, 503);
+      assert.equal(busy.json.code, 'VIDEO_URL_IMPORT_BUSY');
+      assert.equal(busy.headers.get('retry-after'), '20');
+
+      // 进入下载阶段后取消：任务结束，名额让出来，工作目录清掉
+      for (let i = 0; i < 100; i += 1) {
+        const s = (await (await fetch(`${app.base}/api/video/import-url/${slow.json.jobId}`)).json()) as { stage: string };
+        if (s.stage === 'downloading') break;
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      const cancel = await fetch(`${app.base}/api/video/import-url/${slow.json.jobId}`, { method: 'DELETE' });
+      assert.equal(cancel.status, 204);
+      const cancelled = await waitForUrlImport(app.base, String(slow.json.jobId));
+      assert.equal(cancelled.status, 'failed');
+      assert.equal(cancelled.code, 'VIDEO_URL_IMPORT_CANCELLED');
+      assert.deepEqual(fs.readdirSync(path.join(app.dataDir, 'temp')).filter((n) => n.startsWith('ds_')), []);
+      // 对已结束 / 不存在的任务再取消一次也没事
+      assert.equal((await fetch(`${app.base}/api/video/import-url/${slow.json.jobId}`, { method: 'DELETE' })).status, 204);
+      assert.equal((await fetch(`${app.base}/api/video/import-url/unknown`, { method: 'DELETE' })).status, 204);
+
+      // 2、3：两个 600 KB 的视频，第二个之后当天的 1 MB 额度用完
+      for (const n of [1, 2]) {
+        const ok = await postJson(`${app.base}/api/video/import-url`, { url: `https://video.test/watch?bytes=600000&n=${n}` });
+        assert.equal(ok.status, 202, JSON.stringify(ok.json));
+        const done = await waitForUrlImport(app.base, String(ok.json.jobId));
+        assert.equal(done.status, 'completed', JSON.stringify(done));
+        assert.equal(done.sizeBytes, 600000);
+      }
+      const overBudget = await postJson(`${app.base}/api/video/import-url`, { url: 'https://video.test/watch?v=4' });
+      assert.equal(overBudget.status, 429);
+      assert.equal(overBudget.json.code, 'VIDEO_URL_IMPORT_BUDGET');
+      assert.match(String(overBudget.json.error), /选择本地视频/);
+      // 额度记在数据目录里，停机唤醒后仍然有效
+      const ledger = JSON.parse(fs.readFileSync(path.join(app.dataDir, 'state', 'video-url-import.json'), 'utf-8')) as { bytes: number };
+      assert.equal(ledger.bytes, 1_200_000);
+    } finally {
+      await app.stop();
+    }
+
+    // 每个 IP 每小时的次数上限（被拒绝的链接不计数，真正发起的才计）
+    const limited = await startApp({
+      GEMINI_BASE_URL: mock.baseUrl,
+      YTDLP_PATH: FAKE_YTDLP,
+      FFPROBE_PATH: '/nonexistent/ffprobe',
+      VIDEO_URL_IMPORT_PER_IP_PER_HOUR: '2',
+    });
+    try {
+      assert.equal((await postJson(`${limited.base}/api/video/import-url`, { url: 'not a url' })).status, 400);
+      for (const n of [1, 2]) {
+        const ok = await postJson(`${limited.base}/api/video/import-url`, { url: `https://video.test/watch?n=${n}` });
+        assert.equal(ok.status, 202);
+        assert.equal((await waitForUrlImport(limited.base, String(ok.json.jobId))).status, 'completed');
+      }
+      const third = await postJson(`${limited.base}/api/video/import-url`, { url: 'https://video.test/watch?n=3' });
+      assert.equal(third.status, 429);
+      assert.equal(third.json.code, 'RATE_LIMITED');
+    } finally {
+      await limited.stop();
+    }
+  });
+
+  await t.test('video URL import: idle shutdown waits for a running download', async () => {
+    const app = await startApp({
+      GEMINI_BASE_URL: mock.baseUrl,
+      YTDLP_PATH: FAKE_YTDLP,
+      FFPROBE_PATH: '/nonexistent/ffprobe',
+      IDLE_SHUTDOWN_MINUTES: '0.03',
+    });
+    try {
+      const slow = await postJson(`${app.base}/api/video/import-url`, { url: 'https://video.test/watch?mode=slow' });
+      assert.equal(slow.status, 202);
+      // 远超空闲阈值（1.8 秒）：下载进行中不得停机
+      await new Promise((r) => setTimeout(r, 4500));
+      assert.equal(app.child.exitCode, null, 'the machine must stay up while a download is running');
+      await fetch(`${app.base}/api/video/import-url/${slow.json.jobId}`, { method: 'DELETE' });
+      // 取消之后没有事可做，照常空闲停机
+      const code = await Promise.race([app.exited, new Promise<string>((r) => setTimeout(() => r('timeout'), 15_000))]);
+      assert.equal(code, 0);
+    } finally {
       await app.stop();
     }
   });

@@ -1,4 +1,4 @@
-# 词韵 LyricStage 生产镜像：Express 服务端（dist-server/）+ 构建好的前端（dist/）+ ffmpeg。
+# 词韵 LyricStage 生产镜像：Express 服务端（dist-server/）+ 构建好的前端（dist/）+ ffmpeg + yt-dlp。
 #
 # 本地构建并运行：
 #   docker build -t lyricstage .
@@ -29,7 +29,27 @@ WORKDIR /app
 COPY package.json bun.lock ./
 RUN bun install --frozen-lockfile --production
 
-# ---- 3. 运行镜像 ----
+# ---- 3. yt-dlp（视频背景「从链接导入」用）：固定版本的官方独立可执行文件，按 SHA-256 校验 ----
+# 升级：改 YTDLP_VERSION 与下面两个校验值（取自该版本发布页的 SHA2-256SUMS），见 README「从链接导入视频」。
+FROM ${NODE_IMAGE} AS ytdlp
+ARG YTDLP_VERSION=2026.12.12
+ARG YTDLP_SHA256_AMD64=57fb976d662123be366065e364f0f4a8924007c2988c7b1ca3b309201333cc7a
+ARG YTDLP_SHA256_ARM64=13bfe554bc33a4c476a57f95484ddc3003a67d57381002ce2193005b84cbb81a
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends ca-certificates curl \
+  && rm -rf /var/lib/apt/lists/* \
+  && arch="$(dpkg --print-architecture)" \
+  && case "$arch" in \
+       amd64) asset=yt-dlp_linux; sum="$YTDLP_SHA256_AMD64" ;; \
+       arm64) asset=yt-dlp_linux_aarch64; sum="$YTDLP_SHA256_ARM64" ;; \
+       *) echo "yt-dlp: unsupported architecture $arch" >&2; exit 1 ;; \
+     esac \
+  && curl -fsSL --retry 3 --retry-delay 2 -o /yt-dlp \
+       "https://github.com/yt-dlp/yt-dlp/releases/download/${YTDLP_VERSION}/${asset}" \
+  && echo "${sum}  /yt-dlp" | sha256sum -c - \
+  && chmod 0755 /yt-dlp
+
+# ---- 4. 运行镜像 ----
 FROM ${NODE_IMAGE} AS runtime
 RUN apt-get update \
   && apt-get install -y --no-install-recommends ffmpeg ca-certificates \
@@ -41,7 +61,12 @@ ENV NODE_ENV=production \
     DATA_DIR=/app/.data \
     STATIC_DIR=/app/dist \
     FFMPEG_PATH=/usr/bin/ffmpeg \
-    FFPROBE_PATH=/usr/bin/ffprobe
+    FFPROBE_PATH=/usr/bin/ffprobe \
+    YTDLP_PATH=/usr/local/bin/yt-dlp
+
+# 构建时就跑一次，确认这个可执行文件在本镜像里能启动（缺库会在这里失败，而不是上线后）
+COPY --from=ytdlp /yt-dlp /usr/local/bin/yt-dlp
+RUN /usr/local/bin/yt-dlp --version
 
 COPY --from=deps /app/node_modules ./node_modules
 COPY --from=build /app/dist ./dist
