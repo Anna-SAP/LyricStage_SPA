@@ -17,6 +17,7 @@ import {
   type LyricTextMeasurer,
   type WrappedVisualLine,
 } from '../core/lyricLineLayout';
+import { applyLyricColor } from '../core/lyricColor';
 import { resolveBilingualDisplayMode, tokenizeLine } from '../core/lyrics';
 import { getEffectiveTitleTranslation, resolveTitleDisplay } from '../core/songTitle';
 import {
@@ -643,7 +644,8 @@ function drawActiveToken(
   }
 
   // Smooth feathered horizontal gradient sweep across the token (no harsh vertical seam)
-  const litColor = theme.wordMotion === 'stamp_punch' ? theme.accent : theme.inkActive;
+  const litColor =
+    theme.wordMotion === 'stamp_punch' && !theme.customInk ? theme.accent : theme.inkActive;
   if (sungWidth > 2) {
     const grad = ctx.createLinearGradient(sungStartX, 0, sungStartX + sungWidth, 0);
     const solidStop = clamp(p - 0.14, 0, 1);
@@ -1022,6 +1024,10 @@ export function renderLyricVideoFrame({
       project.duration,
     );
   }
+
+  // 用户选的歌词颜色：背景画完之后才套用，只换文字墨色（歌词、歌名、情绪标签），
+  // 背景、声波条与强调色不受影响。没选过时 theme 原样不变。
+  theme = applyLyricColor(theme, project.lyricColor);
 
   // Subtle editorial top header whisper (song title + artist) & optional auto-lyrics disclaimer
   ctx.save();
