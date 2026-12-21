@@ -19,6 +19,14 @@ import { getActiveLyricState } from '../core/alignment';
 import { normalizeBackgroundImages } from '../core/backgroundCarousel';
 import type { FrameAspect } from '../core/backgroundFraming';
 import {
+  describeVideoAudio,
+  getVideoAudioGain,
+  getVideoCatchUpRate,
+  isVideoBackground,
+  mapSongTimeToVideoTime,
+  shouldResyncVideo,
+} from '../core/backgroundVideo';
+import {
   applyTranslationsToAlignedLines,
   buildBilingualTxtFileName,
   formatBilingualTxtDownload,
@@ -44,6 +52,7 @@ import {
   normalizeTitleCardPosition,
   resolveMoodLabel,
 } from '../core/titleCard';
+import { useLoadedImages } from '../hooks/useLoadedImages';
 import { useLyricTranslation, type TranslationApplyExtras } from '../hooks/useLyricTranslation';
 import { renderLyricVideoFrame } from '../renderer/lyricVideoRenderer';
 import type {
@@ -53,6 +62,7 @@ import type {
   LyricPosition,
   LyricVideoProject,
 } from '../types/lyricVideo';
+import { getBackgroundVideo } from '../video/backgroundVideoStore';
 import { BackgroundDrawer } from './BackgroundDrawer';
 import { LyricPositionDrawer } from './LyricPositionDrawer';
 import { LyricTranslationToolbar } from './LyricTranslationToolbar';
@@ -78,6 +88,8 @@ interface VideoPlayerStageProps {
   sunoCoverDataUrl?: string | null;
   isShareView: boolean;
   isSharing: boolean;
+  /** 生成分享链接过程中的进度文字（例如正在上传背景视频），没有时按钮显示默认文案 */
+  sharingLabel?: string | null;
   shareUrl: string | null;
   shareError: string | null;
   onUpdateProject: (updated: LyricVideoProject) => void;
@@ -95,6 +107,7 @@ export function VideoPlayerStage({
   sunoCoverDataUrl,
   isShareView,
   isSharing,
+  sharingLabel,
   shareUrl,
   shareError,
   onUpdateProject,
@@ -108,6 +121,7 @@ export function VideoPlayerStage({
   const stageBoxRef = useRef<HTMLDivElement | null>(null);
   const bgImageCacheRef = useRef<Map<string, HTMLImageElement>>(new Map());
   const bgImagesRef = useRef<Array<HTMLImageElement | null>>([]);
+  const bgVideoRef = useRef<HTMLVideoElement | null>(null);
 
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
@@ -177,6 +191,94 @@ export function VideoPlayerStage({
     };
   }, [bgImageKey]);
 
+  // ---- 视频背景：一个不可见的 <video> 跟着歌曲时间走，画面逐帧画进同一块 Canvas ----
+  const videoBg = isVideoBackground(project.customBackground) ? project.customBackground : null;
+  const videoSrc = videoBg ? getBackgroundVideo(videoBg.videoId)?.url ?? null : null;
+  const videoDuration = videoBg?.duration ?? 0;
+  const videoGain = getVideoAudioGain(videoBg);
+  // 视频帧还没解出来（刚换视频 / 分享页还在缓冲）时先画封面帧
+  const [videoPoster] = useLoadedImages(videoBg?.posterDataUrl ? [videoBg.posterDataUrl] : []);
+  const videoPosterRef = useRef<HTMLImageElement | null>(null);
+  videoPosterRef.current = videoPoster ?? null;
+  const videoDurationRef = useRef(0);
+  videoDurationRef.current = videoDuration;
+
+  /** 让背景视频对上歌曲时间。force：无条件对时（seek / 暂停时）；否则偏差超过阈值才动，避免卡顿。 */
+  const syncBackgroundVideo = (songTime: number, force: boolean) => {
+    const video = bgVideoRef.current;
+    if (!video || !video.currentSrc || video.readyState < 1 || video.seeking) return;
+    // 循环点以浏览器实际读到的时长为准（<video loop> 就是在那里回到开头的），读不到时用项目里记录的时长
+    const loopLength =
+      Number.isFinite(video.duration) && video.duration > 0 ? video.duration : videoDurationRef.current;
+    if (loopLength <= 0) return;
+    const expected = mapSongTimeToVideoTime(songTime, loopLength);
+    const needsSeek = force
+      ? Math.abs(video.currentTime - expected) > 0.04
+      : shouldResyncVideo(video.currentTime, expected, loopLength);
+    if (needsSeek) {
+      try {
+        video.currentTime = expected;
+      } catch {
+        // 还不能 seek：下一帧再试
+      }
+    }
+    // 播放中的小偏差（比如每次循环回到开头时慢下来的那一点）靠微调速度追平，不打断画面与原音
+    const rate = force || needsSeek ? 1 : getVideoCatchUpRate(video.currentTime, expected, loopLength);
+    if (Math.abs(video.playbackRate - rate) > 0.004) video.playbackRate = rate;
+  };
+
+  /** 起播背景视频。有声播放被浏览器拦下时改为静音播放：画面不能停，原音在下一次点击播放时恢复。 */
+  const playBackgroundVideo = () => {
+    const video = bgVideoRef.current;
+    if (!video) return;
+    video.play().catch(() => {
+      if (video.muted) return;
+      video.muted = true;
+      video.play().catch(() => {});
+    });
+  };
+
+  // 原音音量：去除原音 / 100% 降低 / 播放器静音时直接静音；否则按降低幅度设音量
+  useEffect(() => {
+    const video = bgVideoRef.current;
+    if (!video) return;
+    video.muted = isMuted || videoGain <= 0;
+    video.volume = Math.max(0, Math.min(1, videoGain));
+  }, [videoGain, isMuted, videoSrc]);
+
+  // 跟随歌曲的播放 / 暂停
+  useEffect(() => {
+    const video = bgVideoRef.current;
+    if (!video || !videoSrc) return;
+    if (isPlaying) {
+      syncBackgroundVideo(audioRef.current?.currentTime ?? currentTimeRef.current, false);
+      // 每次起播都按当前设置恢复音量（上一次可能因浏览器限制被临时静音）
+      video.muted = isMuted || videoGain <= 0;
+      playBackgroundVideo();
+    } else {
+      video.pause();
+      syncBackgroundVideo(currentTimeRef.current, true);
+    }
+  }, [isPlaying, videoSrc]);
+
+  // 暂停状态下视频帧就绪（加载完 / seek 完）后重画一次
+  useEffect(() => {
+    const video = bgVideoRef.current;
+    if (!video || !videoSrc) return;
+    const repaint = () => setBgImageVersion((v) => v + 1);
+    // 暂停时拖进度条会连续 seek：上一次 seek 完成后再对一次时，保证最后停在正确的那一帧
+    const onReady = () => {
+      if (video.paused) syncBackgroundVideo(currentTimeRef.current, true);
+      repaint();
+    };
+    video.addEventListener('loadeddata', onReady);
+    video.addEventListener('seeked', onReady);
+    return () => {
+      video.removeEventListener('loadeddata', onReady);
+      video.removeEventListener('seeked', onReady);
+    };
+  }, [videoSrc]);
+
   // Sync audio playback events
   useEffect(() => {
     const audio = audioRef.current;
@@ -224,6 +326,7 @@ export function VideoPlayerStage({
       const audio = audioRef.current;
       const t = audio && !audio.paused ? audio.currentTime : currentTimeRef.current;
       currentTimeRef.current = t;
+      if (isPlaying) syncBackgroundVideo(t, false);
 
       // Throttle React UI timecode/slider updates to ~10Hz so DOM stays stable for clicks
       const now = performance.now();
@@ -254,6 +357,8 @@ export function VideoPlayerStage({
         audioEnergy: getAudioEnergyAtTime(peaks, duration, t),
         peaks,
         backgroundImages: bgImagesRef.current,
+        backgroundImage: videoPosterRef.current,
+        backgroundVideoFrame: bgVideoRef.current,
       });
       ctx.restore();
 
@@ -270,12 +375,18 @@ export function VideoPlayerStage({
     return () => {
       if (rafId) cancelAnimationFrame(rafId);
     };
-  }, [project, peaks, duration, isPlaying, bgImageVersion, stageAspect]);
+  }, [project, peaks, duration, isPlaying, bgImageVersion, stageAspect, videoPoster]);
 
   const togglePlay = async () => {
     const audio = audioRef.current;
     if (!audio) return;
     if (audio.paused) {
+      // 带原音的背景视频要在这次点击里一起起播，否则部分浏览器会拦掉有声播放
+      if (videoSrc && bgVideoRef.current) {
+        syncBackgroundVideo(audio.currentTime, false);
+        bgVideoRef.current.muted = isMuted || videoGain <= 0;
+        playBackgroundVideo();
+      }
       try {
         await audio.play();
       } catch {
@@ -292,6 +403,7 @@ export function VideoPlayerStage({
     if (audioRef.current) {
       audioRef.current.currentTime = clamped;
     }
+    syncBackgroundVideo(clamped, true);
     setCurrentTime(clamped);
 
     // Immediately repaint canvas at seeked timestamp when paused
@@ -312,6 +424,8 @@ export function VideoPlayerStage({
         audioEnergy: getAudioEnergyAtTime(peaks, duration, clamped),
         peaks,
         backgroundImages: bgImagesRef.current,
+        backgroundImage: videoPosterRef.current,
+        backgroundVideoFrame: bgVideoRef.current,
       });
       ctx.restore();
     }
@@ -533,6 +647,22 @@ export function VideoPlayerStage({
       className="mx-auto w-full max-w-5xl px-6 py-6"
     >
       <audio ref={audioRef} src={audioUrl} preload="auto" />
+      {/* 背景视频只作为 Canvas 的画面来源，不直接显示；循环由浏览器自己接，无缝回到开头 */}
+      {videoSrc && (
+        <video
+          key={videoSrc}
+          ref={bgVideoRef}
+          src={videoSrc}
+          data-testid="background-video-source"
+          muted={isMuted || videoGain <= 0}
+          loop
+          playsInline
+          preload="auto"
+          aria-hidden="true"
+          tabIndex={-1}
+          className="pointer-events-none fixed left-0 top-0 h-px w-px opacity-0"
+        />
+      )}
 
       {/* Title & Unboxed Aesthetic Metadata */}
       <div className="mb-4 flex flex-wrap items-end justify-between gap-4">
@@ -564,6 +694,12 @@ export function VideoPlayerStage({
                     ? `多图轮播背景 (${bgImageItems.length}张)`
                     : '图片背景'}
                 </span>
+              </>
+            )}
+            {videoBg && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span data-testid="page-video-background">视频背景（{describeVideoAudio(videoBg)}）</span>
               </>
             )}
             <span aria-hidden="true">·</span>
@@ -660,7 +796,7 @@ export function VideoPlayerStage({
                 ) : (
                   <Share2 className="h-3.5 w-3.5" />
                 )}
-                <span>生成分享链接</span>
+                <span>{(isSharing && sharingLabel) || '生成分享链接'}</span>
               </button>
             </>
           )}
@@ -855,6 +991,7 @@ export function VideoPlayerStage({
           open={bgDrawerOpen}
           customBackground={project.customBackground || { type: 'theme' }}
           sunoCoverDataUrl={sunoCoverDataUrl}
+          songDuration={project.duration}
           onChange={(nextBg: CustomBackground) =>
             onUpdateProject({ ...project, customBackground: nextBg })
           }

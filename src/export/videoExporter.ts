@@ -1,8 +1,18 @@
 import { ArrayBufferTarget, Muxer } from 'mp4-muxer';
 import { getAudioEnergyAtTime } from '../audio/audioUtils';
 import { normalizeBackgroundImages } from '../core/backgroundCarousel';
+import {
+  getVideoAudioGain,
+  getVideoCatchUpRate,
+  isVideoBackground,
+  mapSongTimeToVideoTime,
+  shouldResyncVideo,
+} from '../core/backgroundVideo';
 import { renderLyricVideoFrame } from '../renderer/lyricVideoRenderer';
 import type { LyricVideoProject } from '../types/lyricVideo';
+import { loadBackgroundVideoBlob } from '../video/backgroundVideoStore';
+import { decodeVideoAudioTrack, mixVideoAudioIntoSong } from '../video/videoAudio';
+import { createBackgroundVideoFrameProvider, type BackgroundVideoFrameProvider } from '../video/videoFrameProvider';
 
 export interface VideoExportOptions {
   project: LyricVideoProject;
@@ -24,6 +34,69 @@ export interface VideoExportResult {
 
 function sanitizeFileName(name: string): string {
   return name.replace(/[\\/:*?"<>|]+/g, '_').trim() || 'lyric-video';
+}
+
+/** 导出用的视频背景素材：文件本体、时长（循环长度）与首帧封面（解码出第一帧前的兜底画面）。 */
+interface ExportVideoBackground {
+  blob: Blob;
+  duration: number;
+  poster: HTMLImageElement | null;
+}
+
+type InternalExportOptions = VideoExportOptions & {
+  backgroundImages?: Array<HTMLImageElement | null>;
+  videoBackground?: ExportVideoBackground | null;
+};
+
+function abortError(): DOMException {
+  return new DOMException('Export cancelled', 'AbortError');
+}
+
+/** 实时录制路径用：一个静音循环播放的 <video>，由调用方按歌曲时间校正。 */
+async function createRealtimeBackgroundVideo(
+  blob: Blob,
+): Promise<{ video: HTMLVideoElement; dispose: () => void }> {
+  const url = URL.createObjectURL(blob);
+  const video = document.createElement('video');
+  video.muted = true;
+  video.loop = true;
+  video.playsInline = true;
+  video.preload = 'auto';
+  video.src = url;
+  const dispose = () => {
+    try {
+      video.pause();
+    } catch {
+      // ignore
+    }
+    video.removeAttribute('src');
+    video.load();
+    URL.revokeObjectURL(url);
+  };
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const cleanup = () => {
+        window.clearTimeout(timer);
+        video.removeEventListener('loadeddata', ok);
+        video.removeEventListener('error', fail);
+      };
+      const ok = () => {
+        cleanup();
+        resolve();
+      };
+      const fail = () => {
+        cleanup();
+        reject(new Error('浏览器无法播放背景视频，导出失败。请在「更换背景」中重新上传视频后重试。'));
+      };
+      const timer = window.setTimeout(fail, 20_000);
+      video.addEventListener('loadeddata', ok);
+      video.addEventListener('error', fail);
+    });
+  } catch (err) {
+    dispose();
+    throw err;
+  }
+  return { video, dispose };
 }
 
 function loadImageForCanvas(dataUrl: string): Promise<HTMLImageElement | null> {
@@ -65,17 +138,34 @@ async function canUseWebCodecsMp4(
   }
 }
 
-async function exportWithWebCodecsMp4({
-  project,
-  audioBuffer,
-  peaks,
-  width = 1280,
-  height = 720,
-  fps = 30,
-  onProgress,
-  signal,
-  backgroundImages,
-}: VideoExportOptions & { backgroundImages?: Array<HTMLImageElement | null> }): Promise<VideoExportResult> {
+async function exportWithWebCodecsMp4(options: InternalExportOptions): Promise<VideoExportResult> {
+  const { videoBackground, width = 1280, height = 720 } = options;
+  // 视频背景：逐帧从解码器取画面（不依赖实时播放，导出结果与预览同一套时间映射）
+  const frameProvider = videoBackground
+    ? await createBackgroundVideoFrameProvider(videoBackground.blob, { maxLongSide: Math.max(width, height) })
+    : null;
+  try {
+    return await encodeWebCodecsMp4(options, frameProvider);
+  } finally {
+    frameProvider?.dispose();
+  }
+}
+
+async function encodeWebCodecsMp4(
+  {
+    project,
+    audioBuffer,
+    peaks,
+    width = 1280,
+    height = 720,
+    fps = 30,
+    onProgress,
+    signal,
+    backgroundImages,
+    videoBackground,
+  }: InternalExportOptions,
+  frameProvider: BackgroundVideoFrameProvider | null,
+): Promise<VideoExportResult> {
   const duration = Math.max(0.5, project.duration || audioBuffer.duration);
   const channels = Math.min(2, audioBuffer.numberOfChannels || 1);
   const sampleRate = audioBuffer.sampleRate;
@@ -160,6 +250,10 @@ async function exportWithWebCodecsMp4({
     if (signal?.aborted) throw new DOMException('Export cancelled', 'AbortError');
     const currentTime = frameIdx / fps;
     const energy = getAudioEnergyAtTime(peaks, duration, currentTime);
+    const backgroundVideoFrame =
+      frameProvider && videoBackground
+        ? await frameProvider.getFrame(mapSongTimeToVideoTime(currentTime, videoBackground.duration))
+        : null;
 
     renderLyricVideoFrame({
       ctx,
@@ -170,6 +264,8 @@ async function exportWithWebCodecsMp4({
       audioEnergy: energy,
       peaks,
       backgroundImages,
+      backgroundImage: videoBackground?.poster ?? undefined,
+      backgroundVideoFrame,
     });
 
     const timestampUs = Math.round(currentTime * 1_000_000);
@@ -209,8 +305,15 @@ async function exportWithMediaRecorder({
   onProgress,
   signal,
   backgroundImages,
-}: VideoExportOptions & { backgroundImages?: Array<HTMLImageElement | null> }): Promise<VideoExportResult> {
+  videoBackground,
+}: InternalExportOptions): Promise<VideoExportResult> {
   const duration = Math.max(0.5, project.duration || audioBuffer.duration);
+  // 实时录制：背景视频也实时播放（静音、循环），原音已经提前混进 audioBuffer
+  const realtimeVideo = videoBackground ? await createRealtimeBackgroundVideo(videoBackground.blob) : null;
+  if (signal?.aborted) {
+    realtimeVideo?.dispose();
+    throw abortError();
+  }
   const canvas = document.createElement('canvas');
   canvas.width = width;
   canvas.height = height;
@@ -260,6 +363,7 @@ async function exportWithMediaRecorder({
         // ignore
       }
       audioCtx.close().catch(() => {});
+      realtimeVideo?.dispose();
     };
 
     if (signal) {
@@ -304,12 +408,33 @@ async function exportWithMediaRecorder({
     recorder.start(250);
     const startAudioTime = audioCtx.currentTime;
     source.start(0);
+    if (realtimeVideo) {
+      realtimeVideo.video.currentTime = 0;
+      void realtimeVideo.video.play().catch(() => {});
+    }
 
     const drawLoop = () => {
       if (finished) return;
       const elapsed = audioCtx.currentTime - startAudioTime;
       const clampedTime = Math.min(duration, elapsed);
       const energy = getAudioEnergyAtTime(peaks, duration, clampedTime);
+
+      if (realtimeVideo && videoBackground) {
+        const video = realtimeVideo.video;
+        const loopLength =
+          Number.isFinite(video.duration) && video.duration > 0 ? video.duration : videoBackground.duration;
+        const expected = mapSongTimeToVideoTime(clampedTime, loopLength);
+        if (!video.seeking) {
+          if (shouldResyncVideo(video.currentTime, expected, loopLength)) {
+            video.currentTime = expected;
+            video.playbackRate = 1;
+          } else {
+            const rate = getVideoCatchUpRate(video.currentTime, expected, loopLength);
+            if (Math.abs(video.playbackRate - rate) > 0.004) video.playbackRate = rate;
+          }
+        }
+        if (video.paused) void video.play().catch(() => {});
+      }
 
       renderLyricVideoFrame({
         ctx,
@@ -320,6 +445,8 @@ async function exportWithMediaRecorder({
         audioEnergy: energy,
         peaks,
         backgroundImages,
+        backgroundImage: videoBackground?.poster ?? undefined,
+        backgroundVideoFrame: realtimeVideo?.video ?? null,
       });
 
       onProgress?.(Math.min(0.98, clampedTime / duration), '正在实时合成音画视频...');
@@ -341,7 +468,6 @@ export async function exportLyricVideo(options: VideoExportOptions): Promise<Vid
   const width = options.width ?? 1280;
   const height = options.height ?? 720;
   const fps = options.fps ?? 30;
-  const channels = Math.min(2, options.audioBuffer.numberOfChannels || 1);
 
   const bgItems = normalizeBackgroundImages(options.project.customBackground);
   const backgroundImages =
@@ -349,23 +475,50 @@ export async function exportLyricVideo(options: VideoExportOptions): Promise<Vid
       ? await Promise.all(bgItems.map((item) => loadImageForCanvas(item.dataUrl)))
       : [];
 
-  const webCodecsReady = await canUseWebCodecsMp4(
-    width,
-    height,
-    fps,
-    options.audioBuffer.sampleRate,
-    channels,
-  );
+  // 视频背景：取文件本体（分享页此时才下载），需要保留原音时先把原音混进歌曲音轨
+  let audioBuffer = options.audioBuffer;
+  let videoBackground: ExportVideoBackground | null = null;
+  const customBg = options.project.customBackground;
+  if (isVideoBackground(customBg)) {
+    options.onProgress?.(0.01, '正在准备背景视频...');
+    const blob = await loadBackgroundVideoBlob(customBg.videoId);
+    if (options.signal?.aborted) throw abortError();
+    const poster = customBg.posterDataUrl ? await loadImageForCanvas(customBg.posterDataUrl) : null;
+    videoBackground = { blob, duration: customBg.duration, poster };
 
-  if (webCodecsReady) {
-    try {
-      return await exportWithWebCodecsMp4({ ...options, width, height, fps, backgroundImages });
-    } catch (err) {
-      if ((err as { name?: string })?.name === 'AbortError') throw err;
-      // Fallback gracefully to MediaRecorder if hardware encoder rejects frame/audio
-      return await exportWithMediaRecorder({ ...options, width, height, fps, backgroundImages });
+    const gain = getVideoAudioGain(customBg);
+    if (gain > 0) {
+      options.onProgress?.(0.03, '正在混入视频原音...');
+      const videoAudio = await decodeVideoAudioTrack(blob, audioBuffer.sampleRate, customBg.duration);
+      if (options.signal?.aborted) throw abortError();
+      if (videoAudio) {
+        audioBuffer = mixVideoAudioIntoSong(audioBuffer, videoAudio, customBg.duration, gain);
+      }
     }
   }
 
-  return await exportWithMediaRecorder({ ...options, width, height, fps, backgroundImages });
+  const channels = Math.min(2, audioBuffer.numberOfChannels || 1);
+  const internal: InternalExportOptions = {
+    ...options,
+    audioBuffer,
+    width,
+    height,
+    fps,
+    backgroundImages,
+    videoBackground,
+  };
+
+  const webCodecsReady = await canUseWebCodecsMp4(width, height, fps, audioBuffer.sampleRate, channels);
+
+  if (webCodecsReady) {
+    try {
+      return await exportWithWebCodecsMp4(internal);
+    } catch (err) {
+      if ((err as { name?: string })?.name === 'AbortError') throw err;
+      // Fallback gracefully to MediaRecorder if hardware encoder rejects frame/audio
+      return await exportWithMediaRecorder(internal);
+    }
+  }
+
+  return await exportWithMediaRecorder(internal);
 }

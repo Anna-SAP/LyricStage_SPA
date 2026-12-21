@@ -6,22 +6,26 @@ import {
   getFrameSizeForAspect,
   getVisibleImageRegion,
   resolveImageFraming,
-  updateBackgroundImageFraming,
   type FrameAspect,
 } from '../core/backgroundFraming';
 import { getImageNavState, stepImageIndex, type ImageNavDirection } from '../core/backgroundImageNav';
 import { renderBackgroundImagePreview } from '../renderer/lyricVideoRenderer';
-import type {
-  BackgroundFitMode,
-  BackgroundImageItem,
-  CustomBackground,
-} from '../types/lyricVideo';
+import type { BackgroundFitMode, BackgroundImageItem } from '../types/lyricVideo';
+
+export type FramingPatch = Partial<Pick<BackgroundImageItem, 'focalX' | 'focalY' | 'fit'>>;
 
 export const FIT_MODE_OPTIONS: ReadonlyArray<{ id: BackgroundFitMode; label: string; hint: string }> = [
   { id: 'cover', label: '裁切铺满', hint: '按焦点裁切并铺满画面' },
   { id: 'contain_blur', label: '模糊填充', hint: '完整显示整张图，留边用同一张图放大模糊压暗填充' },
   { id: 'contain_solid', label: '纯色留边', hint: '完整显示整张图，留边为深色' },
 ];
+
+/** 视频背景用同一个构图面板（画的是视频的封面帧），只有说明文字不同 */
+const VIDEO_FIT_HINTS: Readonly<Record<BackgroundFitMode, string>> = {
+  cover: '按焦点裁切并铺满画面',
+  contain_blur: '完整显示整个视频画面，留边用同一画面放大模糊压暗填充',
+  contain_solid: '完整显示整个视频画面，留边为深色',
+};
 
 const ASPECTS: ReadonlyArray<{ aspect: FrameAspect; label: string; cssWidth: number }> = [
   { aspect: '9:16', label: '9:16 竖屏', cssWidth: 117 },
@@ -124,35 +128,43 @@ function FramePreview({
 }
 
 export function BackgroundFramingEditor({
-  customBackground,
+  kind = 'image',
   item,
   index,
   imageCount,
-  onChange,
+  scrimOpacity,
+  blurPx,
+  onCommit,
+  onApplyFitToAll,
   onNavigate,
 }: {
-  customBackground: Extract<CustomBackground, { type: 'image' }>;
+  /** image：背景图（缺省）；video：视频背景，item.dataUrl 是视频的封面帧 */
+  kind?: 'image' | 'video';
   item: BackgroundImageItem;
   index: number;
   imageCount: number;
-  onChange: (next: CustomBackground) => void;
+  scrimOpacity: number;
+  blurPx: number;
+  /** 修改当前这一张（或这个视频）的焦点 / 填充方式 */
+  onCommit: (patch: FramingPatch) => void;
+  /** 把填充方式应用到全部图片（多图时才有） */
+  onApplyFitToAll?: (fit: BackgroundFitMode) => void;
   /** 切到第 nextIndex 张（从 0 开始）来调构图；只换当前调整对象，不改任何背景数据 */
-  onNavigate: (nextIndex: number) => void;
+  onNavigate?: (nextIndex: number) => void;
 }) {
+  const isVideo = kind === 'video';
   const image = useDecodedImage(item.dataUrl);
   const padRef = useRef<HTMLDivElement | null>(null);
   const framing = resolveImageFraming(item);
-  const labelName = item.fileName || `图片 ${index + 1}`;
+  const labelName = item.fileName || (isVideo ? '背景视频' : `图片 ${index + 1}`);
   const nav = getImageNavState(index, imageCount);
 
   const navigate = (direction: ImageNavDirection) => {
     const target = stepImageIndex(index, imageCount, direction);
-    if (target !== null) onNavigate(target);
+    if (target !== null) onNavigate?.(target);
   };
 
-  const commit = (patch: Partial<Pick<BackgroundImageItem, 'focalX' | 'focalY' | 'fit'>>) => {
-    onChange(updateBackgroundImageFraming(customBackground, [item.id], patch));
-  };
+  const commit = onCommit;
 
   const setFocalFromPointer = (e: PointerEvent<HTMLDivElement>) => {
     const rect = padRef.current?.getBoundingClientRect();
@@ -196,13 +208,15 @@ export function BackgroundFramingEditor({
           <h3 className="flex items-center gap-1.5 text-xs font-semibold text-[#F4F2ED]">
             <Crosshair className="h-3.5 w-3.5 text-[#E04F33]" />
             <span className="truncate">
-              构图 · #{index + 1} {labelName}
+              {isVideo ? `构图 · ${labelName}` : `构图 · #${index + 1} ${labelName}`}
             </span>
           </h3>
           <p className="mt-0.5 text-[11px] text-[#A1A1AA]">
             {isCover
               ? '拖动圆点标记画面主体，竖屏与横屏都会尽量让它留在画面中央'
-              : '完整显示整张图片，不做裁切'}
+              : isVideo
+                ? '完整显示整个视频画面，不做裁切'
+                : '完整显示整张图片，不做裁切'}
           </p>
         </div>
 
@@ -215,7 +229,7 @@ export function BackgroundFramingEditor({
                 type="button"
                 role="radio"
                 aria-checked={selected}
-                title={opt.hint}
+                title={isVideo ? VIDEO_FIT_HINTS[opt.id] : opt.hint}
                 onClick={() => commit({ fit: opt.id })}
                 className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
                   selected ? 'bg-[#E04F33] text-white' : 'text-[#A1A1AA] hover:text-[#F4F2ED]'
@@ -351,10 +365,10 @@ export function BackgroundFramingEditor({
                 <span>焦点回到居中</span>
               </button>
             )}
-            {imageCount > 1 && (
+            {imageCount > 1 && onApplyFitToAll && (
               <button
                 type="button"
-                onClick={() => onChange(updateBackgroundImageFraming(customBackground, 'all', { fit: framing.fit }))}
+                onClick={() => onApplyFitToAll(framing.fit)}
                 className="rounded border border-white/10 px-2 py-0.5 text-[#D4D4D8] hover:bg-white/5 cursor-pointer"
               >
                 “{FIT_MODE_OPTIONS.find((o) => o.id === framing.fit)?.label}”应用到全部 {imageCount} 张
@@ -372,8 +386,8 @@ export function BackgroundFramingEditor({
               cssWidth={cssWidth}
               image={image}
               item={item}
-              scrimOpacity={customBackground.scrimOpacity}
-              blurPx={customBackground.blurPx}
+              scrimOpacity={scrimOpacity}
+              blurPx={blurPx}
             />
           ))}
         </div>

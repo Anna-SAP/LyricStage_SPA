@@ -2,14 +2,14 @@
 
 **在线试用：** <https://lyricstage-spa.fly.dev>（Fly.io 新加坡；空闲 15 分钟后停机，停机后第一次打开约需 5 秒。默认 BYOK：AI 功能请填自己的 Gemini API Key）
 
-上传歌词 txt 与音频（或粘贴 Suno 分享链接），由 Gemini 逐字对齐并分析情绪与视觉方向，生成逐字同步的动态歌词视频；支持多图背景轮播（每张图可设焦点与填充方式，竖屏不再切掉主体）、中英双语显示与 AI 翻译（歌词与歌名）、链接分享，以及在浏览器内导出 16:9 / 9:16 视频和 MP3（导出前可预览成片画面）。
+上传歌词 txt 与音频（或粘贴 Suno 分享链接），由 Gemini 逐字对齐并分析情绪与视觉方向，生成逐字同步的动态歌词视频；支持多图背景轮播（每张图可设焦点与填充方式，竖屏不再切掉主体）、视频背景（可去除或保留视频原音并调节原音音量，构图方式与背景图相同）、中英双语显示与 AI 翻译（歌词与歌名）、链接分享，以及在浏览器内导出 16:9 / 9:16 视频和 MP3（导出前可预览成片画面）。
 
 - 本仓库是唯一事实源。迁移来源、逐项决策与实测记录见 [MIGRATION.md](MIGRATION.md)；开发约定（架构、接口、模型分工、安全红线）见 [CLAUDE.md](CLAUDE.md)。
 - 渲染、预览、分享播放、视频导出全部在浏览器内完成，不耗 AI token；只有对齐、自动听写、AI 翻译三项在服务端调用 Gemini。
 
 ## 本地运行
 
-需要 Node.js ≥ 22.12、[bun](https://bun.sh) 1.4.4（锁文件为 `bun.lock`；npm 也能跑脚本，但安装请用 bun 以保证依赖版本一致）。可选：系统里的 `ffmpeg` / `ffprobe`（Suno 音频转码与音频时长检查用；没有时这两项自动跳过）。
+需要 Node.js ≥ 22.12、[bun](https://bun.sh) 1.4.4（锁文件为 `bun.lock`；npm 也能跑脚本，但安装请用 bun 以保证依赖版本一致）。可选：系统里的 `ffmpeg` / `ffprobe`（Suno 音频转码、音频时长检查与视频背景转码用；没有时这几项自动跳过）。
 
 ```bash
 bun install --frozen-lockfile
@@ -70,6 +70,13 @@ bun run build && bun run start    # 默认端口 3000，可用 PORT 覆盖
 | `SUNO_RATE_LIMIT_PER_IP_PER_HOUR` | `20` | Suno 链接解析每 IP 每小时次数 |
 | `SHARE_RATE_LIMIT_PER_IP_PER_HOUR` | `30` | 生成分享链接每 IP 每小时次数 |
 | `UPLOAD_CHUNKS_PER_IP_PER_HOUR` | `600` | 音频分片上传每 IP 每小时片数（每片 512 KB） |
+| `MAX_VIDEO_UPLOAD_MB` | `100` | 视频背景上传到服务器的单文件上限（只在生成分享链接或需要服务器转码时才上传；本地预览与导出不上传） |
+| `SHARE_VIDEO_MAX_MB` | `30` | 随分享保存的视频背景上限（`shares/<id>/video.bin`，占持久化磁盘与出站流量）；也是服务器转码的目标体积 |
+| `VIDEO_TRANSCODE_ENABLED` | `true` | 浏览器播不了的视频格式由服务器 ffmpeg 转成 MP4（H.264 + AAC，长边 ≤ 1280）；`false` 或没有 ffmpeg 时关闭，改为提示用户先自行转码 |
+| `VIDEO_TRANSCODE_PER_IP_PER_HOUR` | `6` | 视频转码每 IP 每小时次数（同一时间全站只转一个） |
+| `VIDEO_TRANSCODE_TIMEOUT_SECONDS` | `600` | 单次转码超时（秒） |
+| `VIDEO_UPLOAD_CHUNKS_PER_IP_PER_HOUR` | `400` | 视频分片上传每 IP 每小时片数（每片 1 MB） |
+| `VIDEO_DISK_RESERVE_MB` | `200` | 数据盘至少保留的空闲空间；不足时拒绝新的视频上传 / 转码 / 视频分享（HTTP 507），其他功能不受影响 |
 | `JSON_BODY_LIMIT_MB` | `30` | 请求体上限（MB，最大 50） |
 | `GEMINI_MODEL_PRIMARY` | `gemini-4-hydrogen` | 主模型（默认值即原版分工，一般不要改） |
 | `GEMINI_MODEL_FALLBACK` | `gemini-3.5-flash-lite` | 兜底模型 |
@@ -77,7 +84,7 @@ bun run build && bun run start    # 默认端口 3000，可用 PORT 覆盖
 | `PORT` | `3000` | 监听端口（镜像内为 8080） |
 | `APP_URL` | 空 | 对外地址，用于生成分享链接；空则取请求的 Host |
 | `DATA_DIR` | `.data` | 分享与用量账本目录；生产指向持久化存储 |
-| `TEMP_DIR` | `$DATA_DIR/temp` | 临时音频（6 小时清理，分片残留 1 小时） |
+| `TEMP_DIR` | `$DATA_DIR/temp` | 临时音频与临时视频（6 小时清理，分片残留 1 小时） |
 | `TRUST_PROXY` | `0` | 在反向代理后（Fly 代理）设为 `1`，限流才能拿到真实客户端 IP |
 | `IDLE_SHUTDOWN_MINUTES` | `0`（Fly 上 `15`） | 没有进行中的请求和对齐 / 听写任务、连续空闲满这么多分钟后进程以 0 退出，Fly Machine 随之停机省钱；`0` = 不自动停 |
 | `SHUTDOWN_GRACE_SECONDS` | `0`（Fly 上 `280`） | 收到停机信号（重新部署、手动停机）后，最多等这么多秒让进行中的对齐任务跑完、结果被取走；期间新的对齐请求返回 503“服务正在更新” |
@@ -104,6 +111,7 @@ bun run build && bun run start    # 默认端口 3000，可用 PORT 覆盖
 - **限流**：每 IP 每小时 AI 请求数；Suno 解析、分片上传、生成分享也各自按 IP 限流。
 - **熔断**：所有者 Key 的每日调用数 / token 数到上限后，当天所有使用所有者 Key 的请求直接拒绝（账本存于 `$DATA_DIR/state/`，重启不清零）；`AI_DISABLED=true` 一键关闭全部 AI。
 - **大小与时长**：音频大小、时长上限；分享总大小上限（提示里写明当前有几张背景图、合计多大）；Suno 抓取有超时与大小上限。
+- **视频背景**：视频只在生成分享链接或需要服务器转码时才上传，有单文件上限、分享视频上限、按 IP 的上传 / 转码限流；转码全站同时只跑一个且有超时；数据盘空闲空间低于保留值时拒绝新的视频上传 / 转码 / 视频分享（其他功能不受影响）。
 - **明确的中文错误**：超限返回 HTTP 4xx/5xx + `{ error, code, retryAfterSec }`，例如“AI 请求过于频繁：每个网络地址每小时最多 30 次 AI 请求，请 12 分钟后再试。”、“本站今日的 AI 调用总额度已用尽（每日熔断保护，UTC 0 点恢复），请明天再试，或改用你自己的 Gemini API Key。”；缺少凭证时前端自动打开「AI 访问」对话框并显示原因，不会静默失败。
 - **日志**：单行 JSON，只含功能、模型、成功 / 兜底 / 失败类别、用量类别（owner / byok）、耗时、token 数。不记录 Key、邀请码、歌词全文、音频内容或模型原始输出；万一错误信息里夹带 Key，也会被打码。
 
@@ -111,8 +119,8 @@ bun run build && bun run start    # 默认端口 3000，可用 PORT 覆盖
 
 ## 分享与数据存储
 
-- 分享链接格式 `/?share=<id>`（与原版一致，旧链接继续可用）。数据存于 `$DATA_DIR/shares/<id>/meta.json` + `audio.bin`；`meta.json` 字段只追加不改义，包含歌词与时间轴、译文、歌名译文（`titleTranslation`；旧分享没有该字段时标题按仅原文显示）、双语显示模式、歌词位置、背景设置（多图、轮播、过渡，以及每张图的焦点与填充方式；旧分享没有这些字段时按居中裁切显示）、情绪标签与中央歌名卡的显示控制（`moodLabel` / `showMoodLabel` / `showTitleCard` / `titleCardPosition`；旧分享没有这些字段时显示 AI 原标签、歌名卡居中显示）。
-- 线上 `DATA_DIR=/app/.data`，挂载 Fly Volume `lyricstage_data`；目录结构与原版 `.data` 相同：`shares/`（分享）、`temp/`（临时音频，6 小时清理）、`state/`（用量账本）。重新部署、停机唤醒都不会清空分享——每次部署都会实测（见下文 CD 步骤）。
+- 分享链接格式 `/?share=<id>`（与原版一致，旧链接继续可用）。数据存于 `$DATA_DIR/shares/<id>/meta.json` + `audio.bin`（背景是视频的分享另有 `video.bin`，meta 里追加 `videoMimeType` 与视频背景设置；视频文件丢失时该分享退回默认背景，仍可打开）；`meta.json` 字段只追加不改义，包含歌词与时间轴、译文、歌名译文（`titleTranslation`；旧分享没有该字段时标题按仅原文显示）、双语显示模式、歌词位置、背景设置（多图、轮播、过渡，以及每张图的焦点与填充方式；旧分享没有这些字段时按居中裁切显示）、情绪标签与中央歌名卡的显示控制（`moodLabel` / `showMoodLabel` / `showTitleCard` / `titleCardPosition`；旧分享没有这些字段时显示 AI 原标签、歌名卡居中显示）。
+- 线上 `DATA_DIR=/app/.data`，挂载 Fly Volume `lyricstage_data`；目录结构与原版 `.data` 相同：`shares/`（分享）、`temp/`（临时音频与临时视频，6 小时清理）、`state/`（用量账本）。重新部署、停机唤醒都不会清空分享——每次部署都会实测（见下文 CD 步骤）。
 - Fly 每天自动给 Volume 做快照，保留 5 天（10 GB 以内免费），误删可用 `fly volumes snapshots list` 找回。
 - 前端不使用 IndexedDB；浏览器只保存「AI 访问」里的 Key / 邀请码。
 
@@ -239,7 +247,7 @@ curl -L https://fly.io/install.sh | sh
 | `ACCESS_MODE` | `byok`（默认）/ `invite` / `hybrid` |
 | `OWNER_KEY_APPROVED` | 额度保护验收通过后设为 `true`，才允许部署 invite / hybrid |
 | `HEALTH_SHARE_ID` | 一个已有分享 ID，每次部署与回滚后检查它能打开 |
-| `AI_DISABLED`、`AI_RATE_LIMIT_PER_IP_PER_HOUR`、`AI_DAILY_LIMIT_PER_CODE`、`AI_DAILY_BUDGET_CALLS`、`AI_DAILY_BUDGET_TOKENS`、`MAX_AUDIO_MB`、`MAX_AUDIO_MINUTES`、`SHARE_MAX_MB`、`SUNO_RATE_LIMIT_PER_IP_PER_HOUR`、`SHARE_RATE_LIMIT_PER_IP_PER_HOUR`、`UPLOAD_CHUNKS_PER_IP_PER_HOUR`、`IDLE_SHUTDOWN_MINUTES` | 设置了才传给应用，覆盖默认值（含义见「环境变量」） |
+| `AI_DISABLED`、`AI_RATE_LIMIT_PER_IP_PER_HOUR`、`AI_DAILY_LIMIT_PER_CODE`、`AI_DAILY_BUDGET_CALLS`、`AI_DAILY_BUDGET_TOKENS`、`MAX_AUDIO_MB`、`MAX_AUDIO_MINUTES`、`SHARE_MAX_MB`、`SUNO_RATE_LIMIT_PER_IP_PER_HOUR`、`SHARE_RATE_LIMIT_PER_IP_PER_HOUR`、`UPLOAD_CHUNKS_PER_IP_PER_HOUR`、`IDLE_SHUTDOWN_MINUTES`、`MAX_VIDEO_UPLOAD_MB`、`SHARE_VIDEO_MAX_MB`、`VIDEO_TRANSCODE_ENABLED` | 设置了才传给应用，覆盖默认值（含义见「环境变量」） |
 
 改了 Variables 之后，在 **Actions → CI/CD → Run workflow**（选 main）重新部署一次才生效。
 

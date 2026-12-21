@@ -48,6 +48,11 @@ export interface RenderFrameParams {
   peaks?: number[];
   backgroundImage?: CanvasImageSource | null;
   backgroundImages?: Array<CanvasImageSource | null>;
+  /**
+   * 视频背景当前这一帧（<video> 元素、解码出的帧或画布）。尚未就绪时退回 backgroundImage
+   * （视频的封面帧）；两者都没有时只画底色与遮罩。
+   */
+  backgroundVideoFrame?: CanvasImageSource | null;
 }
 
 let cachedGrainCanvas: HTMLCanvasElement | null = null;
@@ -163,6 +168,9 @@ function getSourceImageDimensions(img: CanvasImageSource): { w: number; h: numbe
   if ('videoWidth' in img && typeof img.videoWidth === 'number' && img.videoWidth > 0) {
     return { w: img.videoWidth, h: img.videoHeight };
   }
+  if ('displayWidth' in img && typeof img.displayWidth === 'number' && img.displayWidth > 0) {
+    return { w: img.displayWidth, h: img.displayHeight };
+  }
   const w = typeof (img as { width?: number }).width === 'number' ? (img as { width: number }).width : 1280;
   const h = typeof (img as { height?: number }).height === 'number' ? (img as { height: number }).height : 720;
   return { w: Math.max(1, w), h: Math.max(1, h) };
@@ -194,29 +202,48 @@ function isImageSourceReady(img: CanvasImageSource): boolean {
   if ('complete' in img && 'naturalWidth' in img) {
     return Boolean(img.complete) && img.naturalWidth > 0;
   }
+  // <video>：至少解码出当前帧（HAVE_CURRENT_DATA）才能画
+  if ('readyState' in img && 'videoWidth' in img) {
+    return img.readyState >= 2 && img.videoWidth > 0;
+  }
   return true;
 }
 
 // 模糊填充的底图：每张图只生成一次的小尺寸预模糊副本，逐帧放大绘制，避免每帧大半径滤镜的开销。
 const BLURRED_BACKDROP_LONG_SIDE = 96;
 const blurredBackdropCache = new WeakMap<object, HTMLCanvasElement | OffscreenCanvas | null>();
+// 视频帧每一帧内容都在变，不能按对象缓存：共用一张小画布，每次重画（96px 长边，开销很小）
+let dynamicBackdropCanvas: HTMLCanvasElement | OffscreenCanvas | null = null;
 
-function getBlurredBackdrop(img: CanvasImageSource): HTMLCanvasElement | OffscreenCanvas | null {
+function getBlurredBackdrop(
+  img: CanvasImageSource,
+  dynamic = false,
+): HTMLCanvasElement | OffscreenCanvas | null {
   const key = img as unknown as object;
-  if (blurredBackdropCache.has(key)) return blurredBackdropCache.get(key) ?? null;
+  if (!dynamic && blurredBackdropCache.has(key)) return blurredBackdropCache.get(key) ?? null;
   if (!isImageSourceReady(img)) return null;
   const { w, h } = getSourceImageDimensions(img);
   const s = BLURRED_BACKDROP_LONG_SIDE / Math.max(w, h);
   const bw = Math.max(8, Math.round(w * s));
   const bh = Math.max(8, Math.round(h * s));
-  const canvas = createScratchCanvas(bw, bh);
+  let canvas: HTMLCanvasElement | OffscreenCanvas | null;
+  if (dynamic) {
+    if (!dynamicBackdropCanvas) dynamicBackdropCanvas = createScratchCanvas(bw, bh);
+    canvas = dynamicBackdropCanvas;
+    if (canvas && (canvas.width !== bw || canvas.height !== bh)) {
+      canvas.width = bw;
+      canvas.height = bh;
+    }
+  } else {
+    canvas = createScratchCanvas(bw, bh);
+  }
   const bctx = canvas?.getContext('2d') as
     | CanvasRenderingContext2D
     | OffscreenCanvasRenderingContext2D
     | null
     | undefined;
   if (!canvas || !bctx) {
-    blurredBackdropCache.set(key, null);
+    if (!dynamic) blurredBackdropCache.set(key, null);
     return null;
   }
   const blur = 4;
@@ -224,7 +251,7 @@ function getBlurredBackdrop(img: CanvasImageSource): HTMLCanvasElement | Offscre
   if ('filter' in bctx) bctx.filter = `blur(${blur}px)`;
   // 向外多画一圈，避免模糊把透明边缘吸进来形成暗角
   bctx.drawImage(img, -pad, -pad, bw + pad * 2, bh + pad * 2);
-  blurredBackdropCache.set(key, canvas);
+  if (!dynamic) blurredBackdropCache.set(key, canvas);
   return canvas;
 }
 
@@ -242,6 +269,8 @@ function drawBackgroundImageLayer(
   framing: ResolvedImageFraming,
   blurPx: number,
   opts?: BackgroundLayerOptions,
+  /** 画面内容逐帧变化（视频帧）：模糊填充的底图不走缓存 */
+  dynamicSource = false,
 ) {
   const { w: imgW, h: imgH } = getSourceImageDimensions(img);
   const extraScale = opts?.scale ?? 1;
@@ -265,7 +294,7 @@ function drawBackgroundImageLayer(
 
   // 留边区域：先铺满整个图层
   if (framing.fit === 'contain_blur') {
-    const backdrop = getBlurredBackdrop(img);
+    const backdrop = getBlurredBackdrop(img, dynamicSource);
     const cover = computeCoverRect(imgW, imgH, width, height, framing.focalX, framing.focalY, extraScale * 1.08);
     if (backdrop) {
       ctx.drawImage(backdrop, cover.x + offsetX, cover.y, cover.width, cover.height);
@@ -299,6 +328,8 @@ export function drawImageBackground(
   transitionSeed: number | undefined,
   scrimOpacity: number,
   blurPx: number,
+  /** images 是视频帧（内容逐帧变化）时传 true */
+  dynamicSource = false,
 ) {
   ctx.fillStyle = '#09090B';
   ctx.fillRect(0, 0, width, height);
@@ -322,7 +353,7 @@ export function drawImageBackground(
     const layer = (
       item: { img: CanvasImageSource; framing: ResolvedImageFraming },
       opts?: BackgroundLayerOptions,
-    ) => drawBackgroundImageLayer(ctx, width, height, item.img, item.framing, blurPx, opts);
+    ) => drawBackgroundImageLayer(ctx, width, height, item.img, item.framing, blurPx, opts, dynamicSource);
 
     if (!slideState.isTransitioning || !current || !next || current.img === next.img) {
       if (current) {
@@ -880,6 +911,7 @@ export function renderLyricVideoFrame({
   peaks,
   backgroundImage,
   backgroundImages,
+  backgroundVideoFrame,
 }: RenderFrameParams): void {
   const baseTheme = getVisualTheme(project.analysis?.directionId);
   const customBg = project.customBackground;
@@ -892,6 +924,43 @@ export function renderLyricVideoFrame({
     theme = applySolidBackgroundContrast(baseTheme, customBg.color);
     ctx.fillStyle = customBg.color;
     ctx.fillRect(0, 0, width, height);
+    drawWaveformAndGrain(
+      ctx,
+      width,
+      height,
+      theme,
+      currentTime,
+      audioEnergy,
+      peaks,
+      project.duration,
+    );
+  } else if (customBg?.type === 'video') {
+    // 视频背景：与图片背景同一套字色、构图与遮罩，只是图层内容换成当前视频帧
+    theme = {
+      ...baseTheme,
+      isLight: false,
+      inkActive: '#F7F4EC',
+      inkPast: 'rgba(247, 244, 236, 0.90)',
+      inkFuture: 'rgba(247, 244, 236, 0.30)',
+      inkSecondary: 'rgba(247, 244, 236, 0.56)',
+    };
+    const liveFrame =
+      backgroundVideoFrame && isImageSourceReady(backgroundVideoFrame) ? backgroundVideoFrame : null;
+    const poster = backgroundImage && isImageSourceReady(backgroundImage) ? backgroundImage : null;
+    const frame = liveFrame ?? poster;
+    drawImageBackground(
+      ctx,
+      width,
+      height,
+      frame ? [frame] : [],
+      [resolveImageFraming(customBg)],
+      0,
+      undefined,
+      undefined,
+      customBg.scrimOpacity,
+      customBg.blurPx,
+      Boolean(liveFrame),
+    );
     drawWaveformAndGrain(
       ctx,
       width,

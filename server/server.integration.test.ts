@@ -8,7 +8,7 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn, type ChildProcess } from 'node:child_process';
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
@@ -209,6 +209,36 @@ async function uploadAudio(base: string): Promise<string> {
   assert.equal(r.status, 200);
   return String(r.json.serverAudioId);
 }
+
+/** 分片上传一段“视频”字节，返回 serverVideoId。 */
+async function uploadVideo(
+  base: string,
+  bytes: Buffer,
+  opts: { uploadId: string; chunkBytes?: number; mimeType?: string; fileName?: string },
+): Promise<string> {
+  const chunkBytes = opts.chunkBytes ?? 1024 * 1024;
+  const totalChunks = Math.max(1, Math.ceil(bytes.byteLength / chunkBytes));
+  let id = '';
+  for (let idx = 0; idx < totalChunks; idx += 1) {
+    const r = await postJson(`${base}/api/upload-video/chunk`, {
+      uploadId: opts.uploadId,
+      chunkIndex: idx,
+      totalChunks,
+      totalBytes: bytes.byteLength,
+      chunkBase64: bytes.subarray(idx * chunkBytes, (idx + 1) * chunkBytes).toString('base64'),
+      mimeType: opts.mimeType ?? 'video/webm',
+      fileName: opts.fileName ?? 'clip.webm',
+    });
+    assert.equal(r.status, 200, JSON.stringify(r.json));
+    assert.equal(r.json.complete, idx === totalChunks - 1);
+    if (r.json.serverVideoId) id = String(r.json.serverVideoId);
+  }
+  assert.ok(id);
+  return id;
+}
+
+const HAS_FFMPEG_FOR_TESTS =
+  spawnSync('ffmpeg', ['-version']).status === 0 && spawnSync('ffprobe', ['-version']).status === 0;
 
 const indexedLyrics = [
   { lineIndex: 0, text: LYRIC_LINE, tokens: [{ tokenIndex: 0, token: 'A' }, { tokenIndex: 1, token: 'blue' }] },
@@ -958,6 +988,310 @@ test('server integration with mock Gemini', async (t) => {
   const isRunning = (child: ChildProcess) => child.exitCode === null && child.signalCode === null;
   const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
   const visitor = { 'x-gemini-api-key': VISITOR_KEY };
+
+  await t.test('video background: chunked upload, share round-trip with Range, whitelist and limits', async () => {
+    const app = await startApp({
+      GEMINI_BASE_URL: mock.baseUrl,
+      MAX_VIDEO_UPLOAD_MB: '2',
+      SHARE_VIDEO_MAX_MB: '1',
+    });
+    try {
+      const cfg = (await (await fetch(`${app.base}/api/config`)).json()) as {
+        videoTranscode: boolean;
+        limits: Record<string, number>;
+      };
+      assert.equal(cfg.limits.maxVideoUploadBytes, 2 * 1024 * 1024);
+      assert.equal(cfg.limits.shareVideoMaxBytes, 1024 * 1024);
+      assert.equal(typeof cfg.videoTranscode, 'boolean');
+
+      // 两片上传；内容不要求是真视频（服务端只在转码时才解析）
+      const bytes = Buffer.concat([Buffer.from('VIDEOHEAD'), Buffer.alloc(300 * 1024, 7), Buffer.from('VIDEOTAIL')]);
+      const videoId = await uploadVideo(app.base, bytes, { uploadId: 'it_video_ok', chunkBytes: 200 * 1024 });
+
+      const head = await fetch(`${app.base}/api/temp-video/${videoId}`, { headers: { Range: 'bytes=0-8' } });
+      assert.equal(head.status, 206);
+      assert.equal(head.headers.get('content-type'), 'video/webm');
+      assert.equal(head.headers.get('x-content-type-options'), 'nosniff');
+      assert.equal(Buffer.from(await head.arrayBuffer()).toString('ascii'), 'VIDEOHEAD');
+
+      // 临时视频不能被当成音频读取，也不能拿去当分享音频
+      assert.equal((await fetch(`${app.base}/api/temp-audio/${videoId}`)).status, 404);
+      const asAudio = await postJson(`${app.base}/api/shares`, { rawLyrics: 'x', lines: [], serverAudioId: videoId });
+      assert.equal(asAudio.status, 400);
+
+      // 乱序分片、超出上传上限
+      const outOfOrder = await postJson(`${app.base}/api/upload-video/chunk`, {
+        uploadId: 'it_video_order',
+        chunkIndex: 1,
+        totalChunks: 2,
+        totalBytes: 10,
+        chunkBase64: 'AAAA',
+      });
+      assert.equal(outOfOrder.status, 409);
+      assert.equal(outOfOrder.json.code, 'UPLOAD_OUT_OF_ORDER');
+      const tooLarge = await postJson(`${app.base}/api/upload-video/chunk`, {
+        uploadId: 'it_video_big',
+        chunkIndex: 0,
+        totalChunks: 3,
+        totalBytes: 3 * 1024 * 1024,
+        chunkBase64: 'AAAA',
+      });
+      assert.equal(tooLarge.status, 413);
+      assert.equal(tooLarge.json.code, 'VIDEO_TOO_LARGE');
+
+      // 前端白名单（buildSharePayload）→ 服务端白名单 → 读回
+      const audioId = await uploadAudio(app.base);
+      const project = {
+        title: 'Video Share',
+        rawLyrics: LYRIC_LINE,
+        duration: 1,
+        lines: [],
+        analysis: null,
+        timingOffset: 0,
+        lyricPosition: 'center',
+        customBackground: {
+          type: 'video',
+          videoId: 'vid_local_only',
+          fileName: 'clip.webm',
+          mimeType: 'video/webm',
+          duration: 2.5,
+          width: 320,
+          height: 180,
+          hasAudio: true,
+          posterDataUrl: 'data:image/jpeg;base64,AAAA',
+          audioMode: 'keep',
+          audioReductionPercent: 35,
+          focalX: 0.3,
+          focalY: 0.6,
+          fit: 'contain_blur',
+          scrimOpacity: 0.4,
+          blurPx: 2,
+          injected: '<script>',
+        },
+        createdAt: '2026-12-21T00:00:00.000Z',
+      } as unknown as LyricVideoProject;
+      const payload = buildSharePayload(project, { serverAudioId: audioId, mimeType: 'audio/wav' }, { serverVideoId: videoId });
+      assert.equal((payload.customBackground as { videoId?: string }).videoId, undefined);
+      const created = await postJson(`${app.base}/api/shares`, payload);
+      assert.equal(created.status, 200);
+      assert.match(String(created.json.sharePath), /^\/\?share=[A-Za-z0-9_-]{6,32}$/);
+      const id = String(created.json.id);
+
+      const shared = (await (await fetch(`${app.base}/api/shares/${id}`)).json()) as {
+        videoUrl?: string;
+        customBackground: Record<string, unknown>;
+      };
+      assert.equal(shared.videoUrl, `/api/shares/${id}/video`);
+      assert.deepEqual(shared.customBackground, {
+        type: 'video',
+        fileName: 'clip.webm',
+        mimeType: 'video/webm',
+        duration: 2.5,
+        width: 320,
+        height: 180,
+        sizeBytes: bytes.byteLength,
+        hasAudio: true,
+        posterDataUrl: 'data:image/jpeg;base64,AAAA',
+        audioMode: 'keep',
+        audioReductionPercent: 35,
+        focalX: 0.3,
+        focalY: 0.6,
+        fit: 'contain_blur',
+        scrimOpacity: 0.4,
+        blurPx: 2,
+      });
+      const shareDir = path.join(app.dataDir, 'shares', id);
+      const metaOnDisk = JSON.parse(fs.readFileSync(path.join(shareDir, 'meta.json'), 'utf-8'));
+      assert.equal(metaOnDisk.videoMimeType, 'video/webm');
+      assert.equal(fs.statSync(path.join(shareDir, 'video.bin')).size, bytes.byteLength);
+
+      // 临时文件被清理后，分享里的视频仍然可读（支持 Range）
+      const tempDir = path.join(app.dataDir, 'temp');
+      for (const name of fs.readdirSync(tempDir)) {
+        if (name.startsWith(videoId)) fs.rmSync(path.join(tempDir, name), { force: true });
+      }
+      assert.equal((await fetch(`${app.base}/api/temp-video/${videoId}`)).status, 404);
+      const tail = await fetch(`${app.base}/api/shares/${id}/video`, {
+        headers: { Range: `bytes=${bytes.byteLength - 9}-` },
+      });
+      assert.equal(tail.status, 206);
+      assert.equal(tail.headers.get('content-type'), 'video/webm');
+      assert.equal(tail.headers.get('x-content-type-options'), 'nosniff');
+      assert.equal(Buffer.from(await tail.arrayBuffer()).toString('ascii'), 'VIDEOTAIL');
+      const whole = await fetch(`${app.base}/api/shares/${id}/video`);
+      assert.equal(whole.status, 200);
+      assert.equal((await whole.arrayBuffer()).byteLength, bytes.byteLength);
+
+      // 临时视频已过期：明确告诉前端重新上传
+      const expired = await postJson(`${app.base}/api/shares`, payload);
+      assert.equal(expired.status, 410);
+      assert.equal(expired.json.code, 'VIDEO_EXPIRED');
+
+      // 超过分享视频上限（上传上限内）
+      const bigId = await uploadVideo(app.base, Buffer.alloc(1024 * 1024 + 4096, 1), {
+        uploadId: 'it_video_share_big',
+        chunkBytes: 512 * 1024,
+      });
+      const bigShare = await postJson(
+        `${app.base}/api/shares`,
+        buildSharePayload(project, { serverAudioId: audioId, mimeType: 'audio/wav' }, { serverVideoId: bigId }),
+      );
+      assert.equal(bigShare.status, 413);
+      assert.equal(bigShare.json.code, 'SHARE_VIDEO_TOO_LARGE');
+
+      // 非视频背景的分享没有 videoUrl；视频文件丢失的分享退回默认背景而不是打不开
+      const plain = await postJson(`${app.base}/api/shares`, { rawLyrics: 'x', lines: [], serverAudioId: audioId });
+      const plainMeta = (await (await fetch(`${app.base}/api/shares/${plain.json.id}`)).json()) as Record<string, unknown>;
+      assert.equal('videoUrl' in plainMeta, false);
+      assert.equal((await fetch(`${app.base}/api/shares/${plain.json.id}/video`)).status, 404);
+      fs.rmSync(path.join(shareDir, 'video.bin'));
+      const broken = (await (await fetch(`${app.base}/api/shares/${id}`)).json()) as Record<string, unknown>;
+      assert.deepEqual(broken.customBackground, { type: 'theme' });
+      assert.equal('videoUrl' in broken, false);
+
+      // 日志不记录文件名、封面等内容
+      assert.ok(!app.logs().includes('clip.webm'));
+    } finally {
+      await app.stop();
+    }
+  });
+
+  await t.test('video background: low disk space refuses video uploads only; everything else keeps working', async (st) => {
+    const reserveMb = 100_000;
+    const probe = fs.statfsSync(os.tmpdir());
+    if ((probe.bavail * probe.bsize) / 1024 / 1024 >= reserveMb) {
+      st.diagnostic('more than 100 GB free: cannot simulate a full disk here');
+      return;
+    }
+    const app = await startApp({ GEMINI_BASE_URL: mock.baseUrl, VIDEO_DISK_RESERVE_MB: String(reserveMb) });
+    try {
+      const refused = await postJson(`${app.base}/api/upload-video/chunk`, {
+        uploadId: 'it_video_full',
+        chunkIndex: 0,
+        totalChunks: 1,
+        totalBytes: 2048,
+        chunkBase64: Buffer.alloc(2048, 5).toString('base64'),
+        mimeType: 'video/mp4',
+        fileName: 'clip.mp4',
+      });
+      assert.equal(refused.status, 507);
+      assert.equal(refused.json.code, 'STORAGE_FULL');
+      assert.match(String(refused.json.error), /存储空间不足/);
+      assert.deepEqual(fs.readdirSync(path.join(app.dataDir, 'temp')).filter((n) => n.includes('it_video_full')), []);
+
+      // 音频上传与普通分享不受影响
+      const audioId = await uploadAudio(app.base);
+      const share = await postJson(`${app.base}/api/shares`, { rawLyrics: 'x', lines: [], serverAudioId: audioId });
+      assert.equal(share.status, 200);
+    } finally {
+      await app.stop();
+    }
+  });
+
+  await t.test('video transcode: unsupported formats become a playable MP4 within the share limit', async (st) => {
+    const off = await startApp({ GEMINI_BASE_URL: mock.baseUrl, VIDEO_TRANSCODE_ENABLED: 'false' });
+    try {
+      const cfg = (await (await fetch(`${off.base}/api/config`)).json()) as { videoTranscode: boolean };
+      assert.equal(cfg.videoTranscode, false);
+      const id = await uploadVideo(off.base, Buffer.alloc(2048, 3), { uploadId: 'it_video_off' });
+      const refused = await postJson(`${off.base}/api/video/transcode`, { serverVideoId: id });
+      assert.equal(refused.status, 503);
+      assert.equal(refused.json.code, 'TRANSCODE_UNAVAILABLE');
+    } finally {
+      await off.stop();
+    }
+
+    if (!HAS_FFMPEG_FOR_TESTS) {
+      st.diagnostic('ffmpeg / ffprobe not installed: real transcode run skipped');
+      return;
+    }
+    const app = await startApp({ GEMINI_BASE_URL: mock.baseUrl, SHARE_VIDEO_MAX_MB: '5' });
+    const work = fs.mkdtempSync(path.join(os.tmpdir(), 'lyricstage-vt-'));
+    try {
+      // 浏览器播不了的组合：AVI + MPEG-4 Part 2 + MP3，640×360，2 秒
+      const source = path.join(work, 'clip.avi');
+      const made = spawnSync(
+        'ffmpeg',
+        [
+          '-v', 'error', '-y',
+          '-f', 'lavfi', '-i', 'testsrc=size=640x360:rate=25:duration=2',
+          '-f', 'lavfi', '-i', 'sine=frequency=440:duration=2',
+          '-c:v', 'mpeg4', '-c:a', 'libmp3lame', '-shortest', source,
+        ],
+        { encoding: 'utf-8' },
+      );
+      assert.equal(made.status, 0, made.stderr);
+
+      const cfg = (await (await fetch(`${app.base}/api/config`)).json()) as { videoTranscode: boolean };
+      assert.equal(cfg.videoTranscode, true);
+      const sourceId = await uploadVideo(app.base, fs.readFileSync(source), {
+        uploadId: 'it_video_avi',
+        mimeType: 'video/x-msvideo',
+        fileName: 'clip.avi',
+      });
+      const started = await postJson(`${app.base}/api/video/transcode`, { serverVideoId: sourceId });
+      assert.equal(started.status, 202);
+      let status: Record<string, unknown> = {};
+      for (let i = 0; i < 300; i += 1) {
+        status = (await (await fetch(`${app.base}/api/video/transcode/${started.json.jobId}`)).json()) as Record<string, unknown>;
+        if (status.status !== 'pending') break;
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      assert.equal(status.status, 'completed', JSON.stringify(status));
+      assert.equal(status.mimeType, 'video/mp4');
+      assert.ok(Number(status.sizeBytes) > 1024 && Number(status.sizeBytes) < 5 * 1024 * 1024);
+
+      const out = await fetch(`${app.base}${status.serverVideoUrl}`);
+      assert.equal(out.status, 200);
+      assert.equal(out.headers.get('content-type'), 'video/mp4');
+      const outPath = path.join(work, 'out.mp4');
+      fs.writeFileSync(outPath, Buffer.from(await out.arrayBuffer()));
+      const probed = spawnSync(
+        'ffprobe',
+        ['-v', 'error', '-show_entries', 'stream=codec_name,width,height', '-of', 'json', outPath],
+        { encoding: 'utf-8' },
+      );
+      assert.equal(probed.status, 0, probed.stderr);
+      const streams = (JSON.parse(probed.stdout) as { streams: Array<{ codec_name: string; width?: number }> }).streams;
+      assert.deepEqual(streams.map((s) => s.codec_name).sort(), ['aac', 'h264']);
+      assert.equal(streams.find((s) => s.codec_name === 'h264')?.width, 640);
+
+      // 源文件用完即删；转码结果可以直接用于分享
+      assert.equal((await fetch(`${app.base}/api/temp-video/${sourceId}`)).status, 404);
+      const again = await postJson(`${app.base}/api/video/transcode`, { serverVideoId: sourceId });
+      assert.equal(again.status, 410);
+      const audioId = await uploadAudio(app.base);
+      const share = await postJson(`${app.base}/api/shares`, {
+        rawLyrics: 'x',
+        lines: [],
+        serverAudioId: audioId,
+        serverVideoId: status.serverVideoId,
+        customBackground: { type: 'video', duration: 2, width: 640, height: 360, scrimOpacity: 0.48, blurPx: 0 },
+      });
+      assert.equal(share.status, 200);
+      const video = await fetch(`${app.base}/api/shares/${share.json.id}/video`, { headers: { Range: 'bytes=4-7' } });
+      assert.equal(video.status, 206);
+      assert.equal(Buffer.from(await video.arrayBuffer()).toString('ascii'), 'ftyp');
+
+      // 不是视频的文件：任务失败并给出清楚的中文提示，而不是挂住
+      const junkId = await uploadVideo(app.base, Buffer.from('this is not a video file\n'.repeat(200)), {
+        uploadId: 'it_video_junk',
+      });
+      const junk = await postJson(`${app.base}/api/video/transcode`, { serverVideoId: junkId });
+      assert.equal(junk.status, 202);
+      let junkStatus: Record<string, unknown> = {};
+      for (let i = 0; i < 200; i += 1) {
+        junkStatus = (await (await fetch(`${app.base}/api/video/transcode/${junk.json.jobId}`)).json()) as Record<string, unknown>;
+        if (junkStatus.status !== 'pending') break;
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      assert.equal(junkStatus.status, 'failed');
+      assert.match(String(junkStatus.error), /视频/);
+    } finally {
+      fs.rmSync(work, { recursive: true, force: true });
+      await app.stop();
+    }
+  });
 
   await t.test('idle shutdown: exits 0 when idle; health checks do not keep the machine awake', async () => {
     // 0.05 分钟 = 3 秒，检查间隔 750ms→1s
