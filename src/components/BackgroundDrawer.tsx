@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import {
   ChevronLeft,
   ChevronRight,
+  Film,
   Image as ImageIcon,
   Palette,
   Plus,
@@ -17,7 +18,7 @@ import {
   MIN_CAROUSEL_INTERVAL_SEC,
   normalizeBackgroundImages,
 } from '../core/backgroundCarousel';
-import { resolveImageFraming } from '../core/backgroundFraming';
+import { resolveImageFraming, updateBackgroundImageFraming } from '../core/backgroundFraming';
 import {
   computeScrollTopToReveal,
   imageNavDirectionForKey,
@@ -25,12 +26,18 @@ import {
   targetOwnsArrowKeys,
 } from '../core/backgroundImageNav';
 import type { BackgroundImageItem, CustomBackground } from '../types/lyricVideo';
+import { releaseBackgroundVideo } from '../video/backgroundVideoStore';
 import { BackgroundFramingEditor, FIT_MODE_OPTIONS } from './BackgroundFramingEditor';
+import { BackgroundVideoPanel } from './BackgroundVideoPanel';
+
+type BackgroundTab = CustomBackground['type'];
 
 interface BackgroundDrawerProps {
   open: boolean;
   customBackground: CustomBackground;
   sunoCoverDataUrl?: string | null;
+  /** 歌曲时长（秒）：视频背景面板用来说明视频会循环还是被截断 */
+  songDuration?: number;
   onChange: (next: CustomBackground) => void;
   onClose: () => void;
 }
@@ -94,22 +101,24 @@ export function BackgroundDrawer({
   open,
   customBackground,
   sunoCoverDataUrl,
+  songDuration,
   onChange,
   onClose,
 }: BackgroundDrawerProps) {
-  const [activeTab, setActiveTab] = useState<'theme' | 'solid' | 'image'>(customBackground.type);
+  const [activeTab, setActiveTab] = useState<BackgroundTab>(customBackground.type);
   const [lastSolidColor, setLastSolidColor] = useState(
     customBackground.type === 'solid' ? customBackground.color : '#09090B',
   );
   const [imageError, setImageError] = useState<string | null>(null);
   const [isProcessingImages, setIsProcessingImages] = useState(false);
-  const keepImageTabOnEmptyRef = useRef(false);
+  // 清空图片 / 移除视频后背景回到 theme，但面板要留在原来那一页
+  const keepTabOnEmptyRef = useRef(false);
   const [selectedImageId, setSelectedImageId] = useState<string | null>(null);
   const imageListRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    if (keepImageTabOnEmptyRef.current && customBackground.type === 'theme') {
-      keepImageTabOnEmptyRef.current = false;
+    if (keepTabOnEmptyRef.current && customBackground.type === 'theme') {
+      keepTabOnEmptyRef.current = false;
       return;
     }
     setActiveTab(customBackground.type);
@@ -200,14 +209,23 @@ export function BackgroundDrawer({
       ? customBackground.transitionSeed
       : undefined;
 
+  // 从视频背景切到别的背景类型：视频文件不再使用，释放掉（与切走图片背景后图片不保留一致）
+  const releaseCurrentVideo = () => {
+    if (customBackground.type === 'video' && customBackground.videoId) {
+      const previousId = customBackground.videoId;
+      window.setTimeout(() => releaseBackgroundVideo(previousId), 2000);
+    }
+  };
+
   const commitImageList = (nextImages: BackgroundImageItem[]) => {
     if (nextImages.length === 0) {
-      keepImageTabOnEmptyRef.current = true;
+      keepTabOnEmptyRef.current = true;
       setActiveTab('image');
       onChange({ type: 'theme' });
       return;
     }
     setActiveTab('image');
+    releaseCurrentVideo();
     onChange({
       type: 'image',
       imageDataUrl: nextImages[0].dataUrl,
@@ -220,13 +238,19 @@ export function BackgroundDrawer({
     });
   };
 
-  const handleSelectTab = (tab: 'theme' | 'solid' | 'image') => {
+  const handleSelectTab = (tab: BackgroundTab) => {
     setImageError(null);
-    keepImageTabOnEmptyRef.current = false;
+    keepTabOnEmptyRef.current = false;
     setActiveTab(tab);
+    if (tab === 'video') {
+      // 还没选视频时只切到这一页，背景保持不变；选好文件后才替换
+      return;
+    }
     if (tab === 'theme') {
+      releaseCurrentVideo();
       onChange({ type: 'theme' });
     } else if (tab === 'solid') {
+      releaseCurrentVideo();
       onChange({ type: 'solid', color: lastSolidColor });
     } else if (tab === 'image') {
       if (customBackground.type === 'image') {
@@ -373,12 +397,25 @@ export function BackgroundDrawer({
           <ImageIcon className="h-3.5 w-3.5" />
           <span>上传图片</span>
         </button>
+
+        <button
+          type="button"
+          onClick={() => handleSelectTab('video')}
+          className={`inline-flex items-center gap-2 rounded-lg border px-3.5 py-2 text-xs font-medium transition-colors cursor-pointer ${
+            activeTab === 'video'
+              ? 'border-[#E04F33] bg-[#E04F33]/15 text-[#F4F2ED]'
+              : 'border-white/10 bg-[#0A0A0C] text-[#A1A1AA] hover:text-[#F4F2ED]'
+          }`}
+        >
+          <Film className="h-3.5 w-3.5" />
+          <span>上传视频</span>
+        </button>
       </div>
 
       {/* Mode Content */}
       {activeTab === 'theme' && (
         <p className="mt-4 text-xs leading-relaxed text-[#A1A1AA]">
-          当前使用根据歌词情绪自动匹配的流体光晕与动态氛围背景。你也可以随时切换为纯色画布或上传自定义图片背景。
+          当前使用根据歌词情绪自动匹配的流体光晕与动态氛围背景。你也可以随时切换为纯色画布，或上传自定义图片、视频作为背景。
         </p>
       )}
 
@@ -601,11 +638,17 @@ export function BackgroundDrawer({
 
           {customBackground.type === 'image' && selectedImage && (
             <BackgroundFramingEditor
-              customBackground={customBackground}
               item={selectedImage}
               index={selectedIndex}
               imageCount={currentImages.length}
-              onChange={onChange}
+              scrimOpacity={customBackground.scrimOpacity}
+              blurPx={customBackground.blurPx}
+              onCommit={(patch) =>
+                onChange(updateBackgroundImageFraming(customBackground, [selectedImage.id], patch))
+              }
+              onApplyFitToAll={(fit) =>
+                onChange(updateBackgroundImageFraming(customBackground, 'all', { fit }))
+              }
               onNavigate={(nextIndex) => {
                 const next = currentImages[nextIndex];
                 if (next) setSelectedImageId(next.id);
@@ -695,6 +738,22 @@ export function BackgroundDrawer({
             </div>
           )}
         </div>
+      )}
+
+      {activeTab === 'video' && (
+        <BackgroundVideoPanel
+          customBackground={customBackground}
+          songDuration={songDuration}
+          onChange={(next) => {
+            setActiveTab('video');
+            onChange(next);
+          }}
+          onRemove={() => {
+            keepTabOnEmptyRef.current = true;
+            setActiveTab('video');
+            onChange({ type: 'theme' });
+          }}
+        />
       )}
     </aside>
   );

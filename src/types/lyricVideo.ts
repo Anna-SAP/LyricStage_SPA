@@ -113,6 +113,46 @@ export type LyricPosition =
   | 'top_right'
   | 'top_center';
 
+/**
+ * 视频背景的原音处理（缺省 mute）：
+ * - mute：去除视频原音，只用歌曲音频，形成歌词 MV
+ * - keep：保留视频原音，与歌曲叠加
+ */
+export type BackgroundVideoAudioMode = 'mute' | 'keep';
+
+/**
+ * 视频背景。视频文件本身不放进项目数据：本次会话里由 `videoId` 指向浏览器内存中的文件
+ * （`src/video/backgroundVideoStore.ts`），分享时另存为 `shares/<id>/video.bin`。
+ * 取值、默认值与循环规则集中在 `src/core/backgroundVideo.ts`。
+ */
+export interface BackgroundVideoSettings {
+  type: 'video';
+  /** 本次会话内的视频资源句柄；不写进分享数据。 */
+  videoId?: string;
+  fileName?: string;
+  mimeType?: string;
+  /** 视频时长（秒）。短于歌曲时循环播放，长于歌曲时在歌曲结束处截断。 */
+  duration: number;
+  /** 显示尺寸（已应用旋转），用于构图与裁切估算。 */
+  width: number;
+  height: number;
+  sizeBytes?: number;
+  /** 视频是否带音轨；缺省 = 未知（按可能有处理）。 */
+  hasAudio?: boolean;
+  /** 封面帧（小尺寸 JPEG dataUrl）：缩略图、构图面板，以及视频帧尚未就绪时的画面。 */
+  posterDataUrl?: string;
+  /** 原音处理，缺省 mute。 */
+  audioMode?: BackgroundVideoAudioMode;
+  /** 保留原音时的音量降低幅度（0–100）：0 = 不降低，100 = 完全消音。缺省 0。 */
+  audioReductionPercent?: number;
+  /** 构图：与背景图同一套字段与算法。 */
+  focalX?: number;
+  focalY?: number;
+  fit?: BackgroundFitMode;
+  scrimOpacity: number;
+  blurPx: number;
+}
+
 export type CustomBackground =
   | { type: 'theme' }
   | { type: 'solid'; color: string }
@@ -125,7 +165,8 @@ export type CustomBackground =
       transitionSeed?: number;
       scrimOpacity: number;
       blurPx: number;
-    };
+    }
+  | BackgroundVideoSettings;
 
 export type BilingualDisplayMode = 'bilingual' | 'original' | 'translation';
 

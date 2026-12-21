@@ -1,4 +1,5 @@
-import type { LyricVideoProject } from '../types/lyricVideo';
+import type { CustomBackground, LyricVideoProject } from '../types/lyricVideo';
+import { sanitizeVideoBackgroundForShare } from './backgroundVideo.ts';
 import { normalizeLyricPosition } from './lyricPosition.ts';
 import { resolveBilingualDisplayMode } from './lyrics.ts';
 import { getEffectiveTitleTranslation, normalizeTitleTranslation } from './songTitle.ts';
@@ -12,8 +13,15 @@ import { readTitleCardControls } from './titleCard.ts';
 export function buildSharePayload(
   project: LyricVideoProject,
   audio: { serverAudioId?: string; mimeType: string },
+  /** 视频背景已上传到服务端的临时文件 id（只有视频背景需要） */
+  video?: { serverVideoId?: string },
 ) {
   const titleTranslation = normalizeTitleTranslation(project.titleTranslation);
+  // 视频背景：只带白名单里的设置，会话句柄不进分享；视频文件由服务端按 serverVideoId 另存
+  const sharedBackground: CustomBackground =
+    project.customBackground?.type === 'video'
+      ? sanitizeVideoBackgroundForShare(project.customBackground) ?? { type: 'theme' }
+      : project.customBackground || { type: 'theme' };
   return {
     title: project.title,
     titleTranslation: titleTranslation ?? '',
@@ -30,10 +38,13 @@ export function buildSharePayload(
       project.lines,
       getEffectiveTitleTranslation(project.title, titleTranslation),
     ),
-    customBackground: project.customBackground || { type: 'theme' as const },
+    customBackground: sharedBackground,
     // 情绪标签（手动编辑 / 显隐）与中央歌名卡（显隐 / 位置）。moodLabel 只在用户改过时才带上
     ...readTitleCardControls(project),
     serverAudioId: audio.serverAudioId,
     mimeType: audio.mimeType,
+    ...(sharedBackground.type === 'video' && video?.serverVideoId
+      ? { serverVideoId: video.serverVideoId }
+      : {}),
   };
 }

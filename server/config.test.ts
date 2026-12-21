@@ -93,3 +93,20 @@ test('numeric limits are clamped and bad numbers fall back to defaults', () => {
   assert.equal(cfg.limits.aiDisabled, true);
   assert.equal(cfg.trustProxy, 1);
 });
+
+test('video background limits: defaults, env overrides and what the browser is told', () => {
+  const cfg = loadConfig({}, '/app');
+  assert.equal(cfg.limits.maxVideoUploadBytes, 100 * 1024 * 1024);
+  assert.equal(cfg.limits.shareVideoMaxBytes, 30 * 1024 * 1024);
+  assert.equal(cfg.limits.videoTranscodeEnabled, true);
+  // 转码只有在开关打开且服务器确实装了 ffmpeg 时才对前端宣称可用
+  assert.equal(publicConfig(cfg).videoTranscode, false);
+  assert.equal(publicConfig(cfg, { ffmpeg: true }).videoTranscode, true);
+  assert.equal(publicConfig(cfg, { ffmpeg: true }).limits.shareVideoMaxBytes, 30 * 1024 * 1024);
+  assert.equal(publicConfig(cfg).limits.maxVideoUploadMb, 100);
+
+  const custom = loadConfig({ MAX_VIDEO_UPLOAD_MB: '50', SHARE_VIDEO_MAX_MB: '12', VIDEO_TRANSCODE_ENABLED: 'false' });
+  assert.equal(custom.limits.maxVideoUploadBytes, 50 * 1024 * 1024);
+  assert.equal(custom.limits.shareVideoMaxBytes, 12 * 1024 * 1024);
+  assert.equal(publicConfig(custom, { ffmpeg: true }).videoTranscode, false);
+});

@@ -18,11 +18,17 @@ export interface PublicServerConfig {
   byokEnabled: boolean;
   inviteEnabled: boolean;
   aiDisabled: boolean;
+  /** 浏览器解不了 / 超过分享上限的背景视频能否交给服务器转码（旧服务端没有该字段） */
+  videoTranscode?: boolean;
   limits: {
     maxAudioMb: number;
     maxAudioMinutes: number;
     shareMaxMb: number;
     shareMaxBytes: number;
+    maxVideoUploadMb?: number;
+    maxVideoUploadBytes?: number;
+    shareVideoMaxMb?: number;
+    shareVideoMaxBytes?: number;
     aiPerIpPerHour: number;
     aiPerCodePerDay: number;
   };

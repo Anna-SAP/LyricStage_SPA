@@ -37,6 +37,17 @@ export interface LimitConfig {
   sharesPerIpPerHour: number;
   shareMaxBytes: number;
   jsonBodyLimitBytes: number;
+  /** 视频背景：上传到服务端（转码源文件）的单个文件上限 */
+  maxVideoUploadBytes: number;
+  /** 视频背景：随分享保存的视频文件上限（也是转码输出的目标体积上限） */
+  shareVideoMaxBytes: number;
+  videoChunksPerIpPerHour: number;
+  videoTranscodesPerIpPerHour: number;
+  /** 接收视频（上传 / 转码 / 分享）后数据盘至少要剩下的空间，保证普通分享与临时音频还有地方写 */
+  videoDiskReserveBytes: number;
+  /** 是否允许用服务器上的 ffmpeg 转码浏览器解不了 / 超过分享上限的视频（还需要镜像里有 ffmpeg） */
+  videoTranscodeEnabled: boolean;
+  videoTranscodeTimeoutSec: number;
 }
 
 export interface TimeoutConfig {
@@ -219,6 +230,22 @@ export function loadConfig(env: Env = process.env, cwd: string = process.cwd()):
       sharesPerIpPerHour: readNumber(env, 'SHARE_RATE_LIMIT_PER_IP_PER_HOUR', 30, warnings, { min: 1 }),
       shareMaxBytes: Math.round(shareMaxMb * 1024 * 1024),
       jsonBodyLimitBytes: Math.round(jsonBodyLimitMb * 1024 * 1024),
+      maxVideoUploadBytes: Math.round(
+        readNumber(env, 'MAX_VIDEO_UPLOAD_MB', 100, warnings, { min: 1, max: 500 }) * 1024 * 1024,
+      ),
+      shareVideoMaxBytes: Math.round(
+        readNumber(env, 'SHARE_VIDEO_MAX_MB', 30, warnings, { min: 1, max: 200 }) * 1024 * 1024,
+      ),
+      videoChunksPerIpPerHour: readNumber(env, 'VIDEO_UPLOAD_CHUNKS_PER_IP_PER_HOUR', 400, warnings, { min: 10 }),
+      videoTranscodesPerIpPerHour: readNumber(env, 'VIDEO_TRANSCODE_PER_IP_PER_HOUR', 6, warnings, { min: 1 }),
+      videoDiskReserveBytes: Math.round(
+        readNumber(env, 'VIDEO_DISK_RESERVE_MB', 200, warnings, { min: 0, max: 100_000 }) * 1024 * 1024,
+      ),
+      videoTranscodeEnabled: readBool(env, 'VIDEO_TRANSCODE_ENABLED', true),
+      videoTranscodeTimeoutSec: readNumber(env, 'VIDEO_TRANSCODE_TIMEOUT_SECONDS', 600, warnings, {
+        min: 30,
+        max: 3600,
+      }),
     },
     lifecycle: {
       idleShutdownMinutes: readNumber(env, 'IDLE_SHUTDOWN_MINUTES', 0, warnings, { min: 0, max: 24 * 60 }),
@@ -235,8 +262,8 @@ export function loadConfig(env: Env = process.env, cwd: string = process.cwd()):
   };
 }
 
-/** 给前端的公开配置：不含任何密钥、邀请码或预算余量。 */
-export function publicConfig(config: ServerConfig) {
+/** 给前端的公开配置：不含任何密钥、邀请码或预算余量。runtime.ffmpeg = 服务器上实际有没有 ffmpeg。 */
+export function publicConfig(config: ServerConfig, runtime: { ffmpeg?: boolean } = {}) {
   const inviteEnabled =
     (config.accessMode === 'invite' || config.accessMode === 'hybrid') &&
     config.accessCodes.length > 0 &&
@@ -246,11 +273,17 @@ export function publicConfig(config: ServerConfig) {
     byokEnabled: config.accessMode === 'byok' || config.accessMode === 'hybrid',
     inviteEnabled,
     aiDisabled: config.limits.aiDisabled,
+    /** 浏览器解不了 / 超过分享上限的背景视频能否交给服务器转码 */
+    videoTranscode: config.limits.videoTranscodeEnabled && Boolean(runtime.ffmpeg),
     limits: {
       maxAudioMb: Math.round((config.limits.maxAudioBytes / 1024 / 1024) * 10) / 10,
       maxAudioMinutes: Math.round((config.limits.maxAudioSeconds / 60) * 10) / 10,
       shareMaxMb: Math.round((config.limits.shareMaxBytes / 1024 / 1024) * 10) / 10,
       shareMaxBytes: config.limits.shareMaxBytes,
+      maxVideoUploadMb: Math.round((config.limits.maxVideoUploadBytes / 1024 / 1024) * 10) / 10,
+      maxVideoUploadBytes: config.limits.maxVideoUploadBytes,
+      shareVideoMaxMb: Math.round((config.limits.shareVideoMaxBytes / 1024 / 1024) * 10) / 10,
+      shareVideoMaxBytes: config.limits.shareVideoMaxBytes,
       aiPerIpPerHour: config.limits.aiPerIpPerHour,
       aiPerCodePerDay: config.limits.aiPerCodePerDay,
     },

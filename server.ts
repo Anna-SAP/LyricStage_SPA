@@ -1,8 +1,9 @@
 import 'dotenv/config';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import type { Server } from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import express from 'express';
@@ -46,6 +47,17 @@ import {
 import { classifyError, logEvent, redactSecrets } from './server/logger.ts';
 import { ActivityTracker, startIdleMonitor, waitUntilQuiet } from './server/lifecycle.ts';
 import { estimateSharePayload } from './src/core/shareLimits.ts';
+import { sanitizeVideoBackgroundForShare } from './src/core/backgroundVideo.ts';
+import {
+  buildTranscodeArgs,
+  normalizeVideoMimeType,
+  parseFfmpegProgressSeconds,
+  parseFfprobeJson,
+  planVideoTranscode,
+  playableVideoMimeType,
+  transcodedFileName,
+  type VideoProbeInfo,
+} from './server/backgroundVideo.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -296,16 +308,183 @@ function readTempAudio(serverAudioId: unknown): { buffer: Buffer; mimeType?: str
   const binPath = path.join(TEMP_AUDIO_DIR, `${safeId}.bin`);
   const metaPath = path.join(TEMP_AUDIO_DIR, `${safeId}.json`);
   if (!fs.existsSync(binPath)) return null;
-  const buffer = fs.readFileSync(binPath);
   let mimeType: string | undefined;
   if (fs.existsSync(metaPath)) {
     try {
-      mimeType = JSON.parse(fs.readFileSync(metaPath, 'utf-8')).mimeType;
+      const meta = JSON.parse(fs.readFileSync(metaPath, 'utf-8'));
+      // 视频背景的临时文件也放在同一个目录，但不能被当成音频拿去对齐或分享
+      if (meta.kind === 'video') return null;
+      mimeType = meta.mimeType;
     } catch {
       mimeType = undefined;
     }
   }
+  const buffer = fs.readFileSync(binPath);
   return { buffer, mimeType };
+}
+
+// ---------------------------------------------------------------------------
+// 视频背景的临时文件：与临时音频同目录、同命名（<id>.bin + <id>.json，meta 里 kind = 'video'），
+// 所以沿用同一套 6 小时清理。视频只按路径流式读写，不整个读进内存。
+// ---------------------------------------------------------------------------
+
+interface TempVideoMeta {
+  id: string;
+  kind: 'video';
+  mimeType: string;
+  fileName: string;
+  sizeBytes: number;
+  createdAt: number;
+  transcoded?: boolean;
+}
+
+interface TempVideoFile {
+  id: string;
+  binPath: string;
+  sizeBytes: number;
+  meta: TempVideoMeta;
+}
+
+function readTempVideo(serverVideoId: unknown): TempVideoFile | null {
+  if (typeof serverVideoId !== 'string') return null;
+  const safeId = sanitizeShareId(serverVideoId);
+  if (!safeId) return null;
+  const binPath = path.join(TEMP_AUDIO_DIR, `${safeId}.bin`);
+  const metaPath = path.join(TEMP_AUDIO_DIR, `${safeId}.json`);
+  try {
+    const meta = JSON.parse(fs.readFileSync(metaPath, 'utf-8')) as TempVideoMeta;
+    if (meta.kind !== 'video') return null;
+    return { id: safeId, binPath, sizeBytes: fs.statSync(binPath).size, meta };
+  } catch {
+    return null;
+  }
+}
+
+/** 把已经写好的文件登记为临时视频（改名，不复制），返回它的 id。 */
+function adoptTempVideo(
+  sourcePath: string,
+  mimeType: string,
+  fileName: string,
+  extra: { transcoded?: boolean } = {},
+): TempVideoFile {
+  const id = crypto.randomBytes(8).toString('base64url');
+  const binPath = path.join(TEMP_AUDIO_DIR, `${id}.bin`);
+  fs.renameSync(sourcePath, binPath);
+  const meta: TempVideoMeta = {
+    id,
+    kind: 'video',
+    mimeType,
+    fileName: fileName.slice(0, 200),
+    sizeBytes: fs.statSync(binPath).size,
+    createdAt: Date.now(),
+    ...(extra.transcoded ? { transcoded: true } : {}),
+  };
+  fs.writeFileSync(path.join(TEMP_AUDIO_DIR, `${id}.json`), JSON.stringify(meta));
+  cleanupTempDir();
+  return { id, binPath, sizeBytes: meta.sizeBytes, meta };
+}
+
+function removeTempVideo(id: string) {
+  fs.rmSync(path.join(TEMP_AUDIO_DIR, `${id}.bin`), { force: true });
+  fs.rmSync(path.join(TEMP_AUDIO_DIR, `${id}.json`), { force: true });
+}
+
+/**
+ * 接收一个视频之前先看数据盘：写完之后剩余空间必须不少于 VIDEO_DISK_RESERVE_MB，
+ * 否则拒绝（507）。视频比其他数据大得多，不能让它把普通分享、临时音频和账本的空间挤掉。
+ */
+function ensureDiskSpaceForVideo(bytes: number, what: string) {
+  let freeBytes: number;
+  try {
+    const st = fs.statfsSync(config.dataDir);
+    freeBytes = st.bavail * st.bsize;
+  } catch {
+    return;
+  }
+  if (freeBytes - bytes < config.limits.videoDiskReserveBytes) {
+    logEvent('video_storage_full', { freeMb: Math.round(freeBytes / 1024 / 1024) }, 'WARNING');
+    throw new AppError(507, 'STORAGE_FULL', `服务器存储空间不足，暂时无法${what}。预览与导出不受影响。`);
+  }
+}
+
+async function probeVideoFile(filePath: string): Promise<VideoProbeInfo> {
+  if (!HAS_FFPROBE) return { hasVideo: true, hasAudio: true, durationSec: null, fps: null };
+  try {
+    const { stdout } = await execFileAsync(
+      config.ffprobePath,
+      [
+        '-v', 'error',
+        '-show_entries',
+        'stream=codec_type,avg_frame_rate,r_frame_rate,duration:stream_disposition=attached_pic:format=duration',
+        '-of', 'json',
+        filePath,
+      ],
+      { timeout: 20000, maxBuffer: 1024 * 1024 },
+    );
+    return parseFfprobeJson(String(stdout));
+  } catch {
+    return { hasVideo: false, hasAudio: false, durationSec: null, fps: null };
+  }
+}
+
+class TranscodeTimeoutError extends Error {}
+
+/** 运行 ffmpeg 转码：低优先级（不跟对齐请求抢 CPU）、带超时、进程退出时一并结束。 */
+function runFfmpegTranscode(
+  args: string[],
+  timeoutMs: number,
+  onProgressSeconds: (sec: number) => void,
+): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(config.ffmpegPath, args, { stdio: ['ignore', 'pipe', 'ignore'] });
+    let timedOut = false;
+    let settled = false;
+    const killChild = () => {
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        // already gone
+      }
+    };
+    try {
+      if (child.pid) os.setPriority(child.pid, 10);
+    } catch {
+      // 调不了优先级不影响转码
+    }
+    const timer = setTimeout(() => {
+      timedOut = true;
+      killChild();
+    }, timeoutMs);
+    process.once('exit', killChild);
+    const finish = (err?: Error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      process.removeListener('exit', killChild);
+      if (err) reject(err);
+      else resolve();
+    };
+    child.stdout?.on('data', (chunk) => {
+      const sec = parseFfmpegProgressSeconds(String(chunk));
+      if (sec !== null) onProgressSeconds(sec);
+    });
+    child.on('error', (err) => finish(err));
+    child.on('close', (code) => {
+      if (timedOut) finish(new TranscodeTimeoutError('ffmpeg timed out'));
+      else if (code === 0) finish();
+      else finish(new Error(`ffmpeg exited with code ${code}`));
+    });
+  });
+}
+
+interface VideoTranscodeJob {
+  id: string;
+  status: 'pending' | 'completed' | 'failed';
+  progress: number;
+  createdAt: number;
+  result?: { serverVideoId: string; sizeBytes: number };
+  error?: string;
+  errorCode?: string;
 }
 
 function streamAudioFileWithRange(
@@ -1177,6 +1356,8 @@ export async function startServer(): Promise<Server> {
   const uploadLimiter = new WindowRateLimiter(config.limits.uploadChunksPerIpPerHour, 3600_000);
   const sunoLimiter = new WindowRateLimiter(config.limits.sunoPerIpPerHour, 3600_000);
   const shareLimiter = new WindowRateLimiter(config.limits.sharesPerIpPerHour, 3600_000);
+  const videoUploadLimiter = new WindowRateLimiter(config.limits.videoChunksPerIpPerHour, 3600_000);
+  const videoTranscodeLimiter = new WindowRateLimiter(config.limits.videoTranscodesPerIpPerHour, 3600_000);
 
   app.use(express.json({ limit: config.limits.jsonBodyLimitBytes }));
 
@@ -1201,7 +1382,7 @@ export async function startServer(): Promise<Server> {
 
   app.get('/api/config', (_req, res) => {
     res.set('Cache-Control', 'no-store');
-    res.json(publicConfig(config));
+    res.json(publicConfig(config, { ffmpeg: HAS_FFMPEG }));
   });
 
   // Chunked binary-safe upload (< 750KB per request) so proxies never hit 413 payload limits
@@ -1296,7 +1477,265 @@ export async function startServer(): Promise<Server> {
       return res.status(404).send('Not found');
     }
     const meta = JSON.parse(fs.readFileSync(metaPath, 'utf-8'));
+    if (meta.kind === 'video') return res.status(404).send('Not found');
     streamAudioFileWithRange(req, res, binPath, meta.mimeType || 'audio/mp3');
+  });
+
+  // -------------------------------------------------------------------------
+  // 视频背景：分片上传（生成分享链接 / 转码前用）、临时文件读取、ffmpeg 转码任务。
+  // 预览与导出都在浏览器里用本地文件完成，不经过这里。
+  // -------------------------------------------------------------------------
+
+  const VIDEO_CHUNK_MAX_BYTES = 2 * 1024 * 1024;
+  const videoUploads = new Map<
+    string,
+    { next: number; bytes: number; totalChunks: number; startedAt: number }
+  >();
+
+  app.post('/api/upload-video/chunk', (req, res) => {
+    try {
+      const { uploadId, chunkIndex, totalChunks, totalBytes, chunkBase64, mimeType, fileName } =
+        req.body ?? {};
+      const safeId = sanitizeShareId(String(uploadId || ''));
+      const maxBytes = config.limits.maxVideoUploadBytes;
+      if (
+        !safeId ||
+        !Number.isInteger(chunkIndex) ||
+        !Number.isInteger(totalChunks) ||
+        totalChunks < 1 ||
+        totalChunks > Math.ceil(maxBytes / (128 * 1024)) + 1 ||
+        chunkIndex < 0 ||
+        chunkIndex >= totalChunks ||
+        typeof totalBytes !== 'number' ||
+        !Number.isFinite(totalBytes) ||
+        totalBytes <= 0 ||
+        typeof chunkBase64 !== 'string'
+      ) {
+        return res.status(400).json({ error: '视频分片参数无效。' });
+      }
+
+      rateLimitOrThrow(
+        videoUploadLimiter,
+        `vupload:${clientIp(req)}`,
+        config.limits.videoChunksPerIpPerHour,
+        '视频上传',
+      );
+
+      const tooLarge = (bytes: number) =>
+        new AppError(
+          413,
+          'VIDEO_TOO_LARGE',
+          `视频文件过大（${formatMb(bytes)} MB），本站上传上限为 ${formatMb(maxBytes)} MB，请压缩或截短后再试。`,
+        );
+      if (totalBytes > maxBytes) throw tooLarge(totalBytes);
+
+      const partPath = path.join(TEMP_AUDIO_DIR, `part_v_${safeId}.bin`);
+      if (chunkIndex === 0) {
+        // 第一片：先确认盘上放得下整个文件，再开始接收
+        ensureDiskSpaceForVideo(totalBytes, '上传视频');
+        const cutoff = Date.now() - TEMP_SCRATCH_TTL_MS;
+        for (const [key, value] of videoUploads.entries()) {
+          if (value.startedAt < cutoff) videoUploads.delete(key);
+        }
+        fs.writeFileSync(partPath, Buffer.alloc(0));
+        videoUploads.set(safeId, { next: 0, bytes: 0, totalChunks, startedAt: Date.now() });
+      }
+      const state = videoUploads.get(safeId);
+      if (!state || state.next !== chunkIndex || state.totalChunks !== totalChunks) {
+        throw new AppError(409, 'UPLOAD_OUT_OF_ORDER', '视频分片顺序不一致（服务器可能刚重启），请重新上传。');
+      }
+
+      const chunkBuffer = Buffer.from(chunkBase64, 'base64');
+      if (chunkBuffer.byteLength === 0 || chunkBuffer.byteLength > VIDEO_CHUNK_MAX_BYTES) {
+        return res.status(400).json({ error: '视频分片大小无效，请刷新页面后重试。' });
+      }
+      if (state.bytes + chunkBuffer.byteLength > maxBytes) {
+        videoUploads.delete(safeId);
+        fs.rmSync(partPath, { force: true });
+        throw tooLarge(state.bytes + chunkBuffer.byteLength);
+      }
+      if (chunkIndex > 0) {
+        // 多个上传同时进行时，开头那次检查可能都通过了：每片再看一眼余量，不够就中止并清掉半成品
+        try {
+          ensureDiskSpaceForVideo(chunkBuffer.byteLength, '上传视频');
+        } catch (err) {
+          videoUploads.delete(safeId);
+          fs.rmSync(partPath, { force: true });
+          throw err;
+        }
+      }
+      fs.appendFileSync(partPath, chunkBuffer);
+      state.next += 1;
+      state.bytes += chunkBuffer.byteLength;
+
+      if (chunkIndex < totalChunks - 1) {
+        return res.json({ complete: false, chunkIndex });
+      }
+
+      videoUploads.delete(safeId);
+      const saved = adoptTempVideo(
+        partPath,
+        normalizeVideoMimeType(mimeType, fileName),
+        typeof fileName === 'string' && fileName.trim() ? fileName.trim() : 'video',
+      );
+      return res.json({
+        complete: true,
+        serverVideoId: saved.id,
+        serverVideoUrl: `/api/temp-video/${saved.id}`,
+        sizeBytes: saved.sizeBytes,
+      });
+    } catch (err) {
+      if (isAppError(err)) return sendAppError(res, err);
+      logEvent('video_upload_error', { errorKind: classifyError(err) }, 'ERROR');
+      return res.status(500).json({ error: '视频分片上传失败，请重试。' });
+    }
+  });
+
+  app.get('/api/temp-video/:id', (req, res) => {
+    const video = readTempVideo(req.params.id);
+    if (!video) return res.status(404).send('Not found');
+    res.set('X-Content-Type-Options', 'nosniff');
+    streamAudioFileWithRange(req, res, video.binPath, video.meta.mimeType);
+  });
+
+  const videoTranscodeJobs = new Map<string, VideoTranscodeJob>();
+  // 单机 shared-cpu：同一时间只转一个，其余请求直接告知稍后再试
+  let activeVideoTranscodes = 0;
+
+  const runVideoTranscode = async (job: VideoTranscodeJob, source: TempVideoFile) => {
+    const started = Date.now();
+    const outPath = path.join(TEMP_AUDIO_DIR, `ds_vt_${job.id}.mp4`);
+    try {
+      const probe = await probeVideoFile(source.binPath);
+      if (!probe.hasVideo) {
+        throw new AppError(422, 'NOT_A_VIDEO', '服务器无法从该文件里读出视频画面，请换一个视频文件。');
+      }
+      const plan = planVideoTranscode({ ...probe, maxBytes: config.limits.shareVideoMaxBytes });
+      if (!plan.ok) {
+        throw new AppError(
+          422,
+          'VIDEO_TOO_LONG',
+          `视频约 ${plan.minutes} 分钟，压到本站上限 ${formatMb(config.limits.shareVideoMaxBytes)} MB 以内画质会过低，请先截短后再上传。`,
+        );
+      }
+      const expectedSec = Math.min(probe.durationSec ?? plan.maxSeconds, plan.maxSeconds);
+      await runFfmpegTranscode(
+        buildTranscodeArgs(source.binPath, outPath, plan),
+        config.limits.videoTranscodeTimeoutSec * 1000,
+        (sec) => {
+          job.progress = Math.max(job.progress, Math.min(0.99, sec / Math.max(0.1, expectedSec)));
+        },
+      );
+      if (fs.statSync(outPath).size < 1024) throw new Error('empty transcode output');
+      const saved = adoptTempVideo(outPath, 'video/mp4', transcodedFileName(source.meta.fileName), {
+        transcoded: true,
+      });
+      // 源文件只为这次转码而传，用完即删，尽快把盘腾出来
+      removeTempVideo(source.id);
+      job.status = 'completed';
+      job.progress = 1;
+      job.result = { serverVideoId: saved.id, sizeBytes: saved.sizeBytes };
+      logEvent('video_transcode', {
+        outcome: 'ok',
+        ms: Date.now() - started,
+        inKb: Math.round(source.sizeBytes / 1024),
+        outKb: Math.round(saved.sizeBytes / 1024),
+        durationSec: probe.durationSec ? Math.round(probe.durationSec) : undefined,
+      });
+    } catch (err) {
+      fs.rmSync(outPath, { force: true });
+      job.status = 'failed';
+      if (isAppError(err)) {
+        job.error = err.message;
+        job.errorCode = err.code;
+      } else if (err instanceof TranscodeTimeoutError) {
+        job.error = '视频转码超时（服务器性能有限）。请换一段更短的视频，或先在本地转成 MP4（H.264）后再上传。';
+        job.errorCode = 'TRANSCODE_TIMEOUT';
+      } else {
+        job.error = '视频转码失败：服务器无法解码该文件。请先在本地转成 MP4（H.264）后再上传。';
+        job.errorCode = 'TRANSCODE_FAILED';
+      }
+      logEvent(
+        'video_transcode',
+        { outcome: 'failed', code: job.errorCode, ms: Date.now() - started, errorKind: classifyError(err) },
+        'WARNING',
+      );
+    }
+  };
+
+  app.post('/api/video/transcode', (req, res) => {
+    try {
+      if (!config.limits.videoTranscodeEnabled || !HAS_FFMPEG) {
+        throw new AppError(
+          503,
+          'TRANSCODE_UNAVAILABLE',
+          '本站未开启视频转码，请先在本地把视频转成 MP4（H.264）后再上传。',
+        );
+      }
+      if (draining) {
+        throw new AppError(503, 'SERVER_RESTARTING', '服务正在更新或进入休眠，请几秒后重试。', 5);
+      }
+      const source = readTempVideo(req.body?.serverVideoId);
+      if (!source) {
+        throw new AppError(410, 'VIDEO_EXPIRED', '上传的视频在服务器上已过期，请重新上传。');
+      }
+      if (activeVideoTranscodes >= 1) {
+        throw new AppError(503, 'TRANSCODE_BUSY', '服务器正在转码另一个视频，请稍等一会儿再试。', 20);
+      }
+      rateLimitOrThrow(
+        videoTranscodeLimiter,
+        `vtranscode:${clientIp(req)}`,
+        config.limits.videoTranscodesPerIpPerHour,
+        '视频转码',
+      );
+      ensureDiskSpaceForVideo(config.limits.shareVideoMaxBytes, '转码视频');
+
+      const cutoff = Date.now() - 3600 * 1000;
+      for (const [key, value] of videoTranscodeJobs.entries()) {
+        if (value.createdAt < cutoff) videoTranscodeJobs.delete(key);
+      }
+      const job: VideoTranscodeJob = {
+        id: crypto.randomBytes(8).toString('hex'),
+        status: 'pending',
+        progress: 0,
+        createdAt: Date.now(),
+      };
+      videoTranscodeJobs.set(job.id, job);
+
+      // 转码期间不许空闲停机；停机信号到来时也会等它（见 hasUnfinishedWork）
+      activeVideoTranscodes += 1;
+      const endWork = activity.beginWork();
+      void runVideoTranscode(job, source).finally(() => {
+        activeVideoTranscodes -= 1;
+        endWork();
+      });
+      return res.status(202).json({ jobId: job.id });
+    } catch (err) {
+      if (isAppError(err)) return sendAppError(res, err);
+      logEvent('video_transcode_error', { errorKind: classifyError(err) }, 'ERROR');
+      return res.status(500).json({ error: '发起视频转码失败，请重试。' });
+    }
+  });
+
+  app.get('/api/video/transcode/:jobId', (req, res) => {
+    const job = videoTranscodeJobs.get(String(req.params.jobId));
+    res.set('Cache-Control', 'no-store');
+    if (!job) {
+      return res.status(404).json({ error: '转码任务不存在或已过期，请重新上传视频。' });
+    }
+    return res.json({
+      status: job.status,
+      progress: Math.round(job.progress * 1000) / 1000,
+      ...(job.result
+        ? {
+            serverVideoId: job.result.serverVideoId,
+            serverVideoUrl: `/api/temp-video/${job.result.serverVideoId}`,
+            sizeBytes: job.result.sizeBytes,
+            mimeType: 'video/mp4',
+          }
+        : {}),
+      ...(job.error ? { error: job.error, code: job.errorCode } : {}),
+    });
   });
 
   app.post('/api/import-suno', async (req, res) => {
@@ -1936,6 +2375,7 @@ export async function startServer(): Promise<Server> {
         serverAudioId,
         audioBase64,
         mimeType,
+        serverVideoId,
       } = req.body ?? {};
 
       if (typeof rawLyrics !== 'string' || !Array.isArray(lines)) {
@@ -1964,6 +2404,35 @@ export async function startServer(): Promise<Server> {
 
       if (!audioBuffer) {
         return res.status(400).json({ error: '缺少音频文件，无法生成分享链接。' });
+      }
+
+      // 视频背景：设置走白名单；视频文件来自先前分片上传的临时文件，稍后另存为 video.bin
+      let safeBackground: unknown = customBackground || { type: 'theme' };
+      let shareVideo: TempVideoFile | null = null;
+      if (customBackground?.type === 'video') {
+        const videoBackground = sanitizeVideoBackgroundForShare(customBackground);
+        if (!videoBackground) {
+          return res.status(400).json({ error: '视频背景设置无效，请重新选择背景视频后再试。' });
+        }
+        shareVideo = readTempVideo(serverVideoId);
+        if (!shareVideo) {
+          throw new AppError(
+            410,
+            'VIDEO_EXPIRED',
+            '背景视频在服务器上的临时文件已过期，请重新点击「生成分享链接」。',
+          );
+        }
+        if (shareVideo.sizeBytes > config.limits.shareVideoMaxBytes) {
+          throw new AppError(
+            413,
+            'SHARE_VIDEO_TOO_LARGE',
+            `背景视频 ${formatMb(shareVideo.sizeBytes)} MB，超过本站分享上限 ${formatMb(
+              config.limits.shareVideoMaxBytes,
+            )} MB。请在「更换背景 → 上传视频」中压缩或换用更短的视频后重试。`,
+          );
+        }
+        ensureDiskSpaceForVideo(shareVideo.sizeBytes, '保存带视频背景的分享');
+        safeBackground = { ...videoBackground, sizeBytes: shareVideo.sizeBytes };
       }
 
       const allowedPositions = new Set([
@@ -2014,11 +2483,13 @@ export async function startServer(): Promise<Server> {
         timingOffset: Number(timingOffset) || 0,
         lyricPosition: safeLyricPosition,
         bilingualDisplayMode: safeBilingualDisplayMode,
-        customBackground: customBackground || { type: 'theme' },
+        customBackground: safeBackground as { type?: unknown },
         // 显示控制（新字段，只追加）：手动改过的情绪标签（没改过时不写该字段）、情绪标签与
         // 中央歌名卡的显隐、歌名卡纵向位置。旧分享没有这些字段，读取端按默认值显示
         ...readTitleCardControls({ moodLabel, showMoodLabel, showTitleCard, titleCardPosition }),
         audioMimeType: resolvedMime,
+        // 视频背景文件的类型（新字段，只追加）：只有 customBackground.type === 'video' 的分享才有
+        ...(shareVideo ? { videoMimeType: playableVideoMimeType(shareVideo.meta.mimeType) } : {}),
         createdAt: new Date().toISOString(),
       };
 
@@ -2037,13 +2508,29 @@ export async function startServer(): Promise<Server> {
 
       const shareFolder = path.join(SHARES_DIR, id);
       fs.mkdirSync(shareFolder, { recursive: true });
-      fs.writeFileSync(path.join(shareFolder, 'audio.bin'), audioBuffer);
-      fs.writeFileSync(path.join(shareFolder, 'meta.json'), metaJson);
+      try {
+        fs.writeFileSync(path.join(shareFolder, 'audio.bin'), audioBuffer);
+        if (shareVideo) {
+          // 同一块盘上用硬链接（不占第二份空间，临时文件过期清理后这一份仍在）；跨盘时复制
+          const videoPath = path.join(shareFolder, 'video.bin');
+          try {
+            fs.linkSync(shareVideo.binPath, videoPath);
+          } catch {
+            fs.copyFileSync(shareVideo.binPath, videoPath);
+          }
+        }
+        // meta.json 最后写：读取端以它为准，写到一半失败不会留下打得开的半个分享
+        fs.writeFileSync(path.join(shareFolder, 'meta.json'), metaJson);
+      } catch (writeErr) {
+        fs.rmSync(shareFolder, { recursive: true, force: true });
+        throw writeErr;
+      }
 
       logEvent('share_created', {
         imageCount: estimate.imageCount,
         metaKb: Math.round(estimate.metaBytes / 1024),
         audioKb: Math.round(audioBuffer.byteLength / 1024),
+        ...(shareVideo ? { videoKb: Math.round(shareVideo.sizeBytes / 1024) } : {}),
       });
 
       const baseUrl = config.appUrl ?? `${req.protocol}://${req.get('host')}`;
@@ -2071,9 +2558,14 @@ export async function startServer(): Promise<Server> {
     }
     try {
       const meta = JSON.parse(fs.readFileSync(metaPath, 'utf-8'));
+      // 视频背景的分享：视频文件在才给出地址；文件不在（被手动清理）就退回情绪动态背景，其余照常播放
+      const isVideoShare = meta?.customBackground?.type === 'video';
+      const hasVideoFile = isVideoShare && fs.existsSync(path.join(SHARES_DIR, id, 'video.bin'));
       return res.json({
         ...meta,
+        ...(isVideoShare && !hasVideoFile ? { customBackground: { type: 'theme' } } : {}),
         audioUrl: `/api/shares/${id}/audio`,
+        ...(hasVideoFile ? { videoUrl: `/api/shares/${id}/video` } : {}),
       });
     } catch (err) {
       logEvent('share_read_error', { errorKind: classifyError(err) }, 'ERROR');
@@ -2095,6 +2587,29 @@ export async function startServer(): Promise<Server> {
 
     const meta = JSON.parse(fs.readFileSync(metaPath, 'utf-8'));
     streamAudioFileWithRange(req, res, audioPath, meta.audioMimeType || 'audio/mp3');
+  });
+
+  app.get('/api/shares/:id/video', (req, res) => {
+    const id = sanitizeShareId(req.params.id);
+    if (!id) {
+      return res.status(400).send('Invalid share ID');
+    }
+    const shareFolder = path.join(SHARES_DIR, id);
+    const metaPath = path.join(shareFolder, 'meta.json');
+    const videoPath = path.join(shareFolder, 'video.bin');
+    if (!fs.existsSync(metaPath) || !fs.existsSync(videoPath)) {
+      return res.status(404).send('Not found');
+    }
+    let videoMimeType: unknown;
+    try {
+      videoMimeType = JSON.parse(fs.readFileSync(metaPath, 'utf-8')).videoMimeType;
+    } catch {
+      videoMimeType = undefined;
+    }
+    // 分享内容不会再变：让浏览器缓存，重复播放不再重新下载
+    res.set('X-Content-Type-Options', 'nosniff');
+    res.set('Cache-Control', 'private, max-age=3600');
+    streamAudioFileWithRange(req, res, videoPath, playableVideoMimeType(videoMimeType));
   });
 
   // 未知的 /api 路径返回 JSON 404，而不是落到前端 index.html

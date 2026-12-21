@@ -7,11 +7,19 @@ import {
   getFrameSizeForAspect,
   updateBackgroundImageFraming,
 } from '../core/backgroundFraming';
+import {
+  getVideoAudioGain,
+  getVideoCropWarning,
+  isVideoBackground,
+  mapSongTimeToVideoTime,
+  updateBackgroundVideoFraming,
+} from '../core/backgroundVideo';
 import type { AudioExportResult } from '../export/audioMp3Exporter';
 import type { VideoExportResult } from '../export/videoExporter';
 import { useLoadedImages } from '../hooks/useLoadedImages';
 import { renderLyricVideoFrame } from '../renderer/lyricVideoRenderer';
 import type { LyricVideoProject } from '../types/lyricVideo';
+import { getBackgroundVideo } from '../video/backgroundVideoStore';
 
 /** 预览默认停在第一句歌词的中间，能同时看到背景构图与歌词排版 */
 function getDefaultPreviewTime(project: LyricVideoProject): number {
@@ -30,6 +38,55 @@ function formatSeconds(t: number): string {
   return `${m}:${String(s).padStart(2, '0')}`;
 }
 
+/**
+ * 预览用的视频背景帧：一个不进页面的静音 <video>，跟着预览时间点 seek 到对应画面。
+ * 返回值里的 version 在画面就绪 / seek 完成时递增，用来触发重画。
+ */
+function usePreviewVideoFrame(src: string | null, videoTime: number) {
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const targetRef = useRef(videoTime);
+  const [version, setVersion] = useState(0);
+
+  useEffect(() => {
+    if (!src) {
+      videoRef.current = null;
+      return;
+    }
+    const video = document.createElement('video');
+    video.muted = true;
+    video.playsInline = true;
+    video.preload = 'auto';
+    const settle = () => {
+      // 拖动时间滑块会连续 seek：上一次完成后再对一次，保证停在最后要的那一帧
+      if (!video.seeking && Math.abs(video.currentTime - targetRef.current) > 0.04) {
+        video.currentTime = targetRef.current;
+        return;
+      }
+      setVersion((v) => v + 1);
+    };
+    video.addEventListener('loadeddata', settle);
+    video.addEventListener('seeked', settle);
+    video.src = src;
+    videoRef.current = video;
+    return () => {
+      video.removeEventListener('loadeddata', settle);
+      video.removeEventListener('seeked', settle);
+      video.removeAttribute('src');
+      video.load();
+      videoRef.current = null;
+    };
+  }, [src]);
+
+  useEffect(() => {
+    targetRef.current = videoTime;
+    const video = videoRef.current;
+    if (!video || video.readyState < 1 || video.seeking) return;
+    if (Math.abs(video.currentTime - videoTime) > 0.04) video.currentTime = videoTime;
+  }, [videoTime, src]);
+
+  return { videoRef, version };
+}
+
 function ExportFramePreview({
   project,
   peaks,
@@ -45,6 +102,13 @@ function ExportFramePreview({
   const [time, setTime] = useState(() => getDefaultPreviewTime(project));
   const frame = getFrameSizeForAspect(aspect);
   const duration = Math.max(0.1, project.duration);
+
+  const videoBg = isVideoBackground(project.customBackground) ? project.customBackground : null;
+  const videoSrc = videoBg ? (getBackgroundVideo(videoBg.videoId)?.url ?? null) : null;
+  const { videoRef, version: videoVersion } = usePreviewVideoFrame(
+    videoSrc,
+    videoBg ? mapSongTimeToVideoTime(time, videoBg.duration) : 0,
+  );
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -62,8 +126,11 @@ function ExportFramePreview({
       audioEnergy: getAudioEnergyAtTime(peaks, duration, time),
       peaks,
       backgroundImages: images,
+      // 视频背景：images[0] 是首帧封面，视频帧就绪前先用它
+      backgroundImage: videoBg ? (images[0] ?? null) : undefined,
+      backgroundVideoFrame: videoBg ? videoRef.current : undefined,
     });
-  }, [project, peaks, images, time, frame.width, frame.height, duration]);
+  }, [project, peaks, images, time, frame.width, frame.height, duration, videoBg, videoRef, videoVersion]);
 
   return (
     <div className="space-y-2">
@@ -136,7 +203,11 @@ export function ExportModal({
   onClose,
 }: ExportModalProps) {
   const bgItems = open && project ? normalizeBackgroundImages(project.customBackground) : [];
-  const bgImages = useLoadedImages(bgItems.map((item) => item.dataUrl));
+  const videoBg = open && project && isVideoBackground(project.customBackground) ? project.customBackground : null;
+  // 视频背景没有图片列表：预览用它的首帧封面兜底
+  const bgImages = useLoadedImages(
+    videoBg ? (videoBg.posterDataUrl ? [videoBg.posterDataUrl] : []) : bgItems.map((item) => item.dataUrl),
+  );
 
   if (!open) return null;
 
@@ -150,6 +221,8 @@ export function ExportModal({
         )
       : [];
   const aspectName = aspect === '9:16' ? '9:16 竖屏' : '16:9 横屏';
+  const videoCropFraction = project && showPreview ? getVideoCropWarning(project.customBackground, aspect) : null;
+  const keepsVideoAudio = Boolean(videoBg) && getVideoAudioGain(videoBg) > 0;
 
   const percent = Math.round(progress * 100);
 
@@ -267,6 +340,48 @@ export function ExportModal({
                   </div>
                 )}
               </div>
+            )}
+
+            {project && videoBg && videoCropFraction !== null && (
+              <div
+                role="alert"
+                data-testid="export-video-crop-warning"
+                className="space-y-2 rounded-lg border border-amber-500/35 bg-amber-950/25 p-3 text-xs text-amber-100"
+              >
+                <div className="flex items-start gap-2">
+                  <TriangleAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
+                  <div className="space-y-1">
+                    <div>
+                      {aspectName}下背景视频会被裁掉 {Math.round(videoCropFraction * 100)}%，画面主体可能出框。
+                    </div>
+                    <div className="text-amber-200/70">
+                      可在“更换背景”里拖动焦点，或改用模糊填充完整保留整个视频画面。
+                    </div>
+                  </div>
+                </div>
+                {onUpdateProject && (
+                  <div className="flex justify-end">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onUpdateProject({
+                          ...project,
+                          customBackground: updateBackgroundVideoFraming(videoBg, { fit: 'contain_blur' }),
+                        })
+                      }
+                      className="rounded-lg bg-amber-500/90 px-3 py-1.5 text-xs font-semibold text-[#1A1206] hover:bg-amber-400 cursor-pointer"
+                    >
+                      一键改用模糊填充
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {keepsVideoAudio && (
+              <p data-testid="export-video-audio-note" className="text-xs text-[#A1A1AA]">
+                已选择保留视频原音：视频文件的音轨是歌曲 + 视频原音；同步导出的 MP3 仍只有歌曲。
+              </p>
             )}
 
             {error && (

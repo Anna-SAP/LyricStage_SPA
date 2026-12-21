@@ -9,12 +9,14 @@ import {
   requestAiAccess,
   type PublicServerConfig,
 } from './api/aiAccess';
+import { uploadBackgroundVideo, VideoApiError } from './api/backgroundVideoApi';
 import { blobToBase64, decodeAudioSummary } from './audio/audioUtils';
 import { AiAccessDialog } from './components/AiAccessDialog';
 import { buildSampleProject } from './audio/sampleSong';
 import { TopBar } from './components/TopBar';
 import { UploadStage } from './components/UploadStage';
 import { applyAlignmentResponse } from './core/alignment';
+import { isVideoBackground } from './core/backgroundVideo';
 import { normalizeLyricPosition } from './core/lyricPosition';
 import { estimateSharePayload } from './core/shareLimits';
 import { buildSharePayload } from './core/sharePayload';
@@ -28,6 +30,13 @@ import {
 import type { AudioExportResult } from './export/audioMp3Exporter';
 import type { VideoExportResult } from './export/videoExporter';
 import type { AlignmentApiResponse, LyricVideoProject } from './types/lyricVideo';
+import {
+  getBackgroundVideo,
+  loadBackgroundVideoBlob,
+  registerBackgroundVideoUrl,
+  releaseBackgroundVideo,
+  setBackgroundVideoServerId,
+} from './video/backgroundVideoStore';
 
 // 代码分割：播放页（含背景/时间轴/歌词位置面板）与导出器（mp4-muxer、lamejs）按需加载，
 // 首屏只下载制作台。首屏渲染后在空闲时预取播放页，避免点击时出现额外等待。
@@ -92,6 +101,7 @@ export default function App() {
 
   // Share state
   const [isSharing, setIsSharing] = useState(false);
+  const [sharingLabel, setSharingLabel] = useState<string | null>(null);
   const [shareUrl, setShareUrl] = useState<string | null>(null);
   const [shareError, setShareError] = useState<string | null>(null);
   const [shareLoading, setShareLoading] = useState(false);
@@ -162,6 +172,18 @@ export default function App() {
     }
   }, []);
 
+  // 项目换掉（重新生成、载入示例等）后，上一个项目的视频背景文件不再有人引用：释放掉
+  const currentVideoId = isVideoBackground(project?.customBackground) ? project.customBackground.videoId : undefined;
+  const previousVideoIdRef = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    const previous = previousVideoIdRef.current;
+    previousVideoIdRef.current = currentVideoId;
+    if (previous && previous !== currentVideoId) {
+      // 稍等一下，让仍在用旧地址的 <video> 先卸载
+      window.setTimeout(() => releaseBackgroundVideo(previous), 2000);
+    }
+  }, [currentVideoId]);
+
   const handleLoadSample = useCallback(async () => {
     setErrorMessage(null);
     setShareUrl(null);
@@ -209,6 +231,8 @@ export default function App() {
             titleCardPosition?: LyricVideoProject['titleCardPosition'];
             createdAt: string;
             audioUrl: string;
+            /** 新字段：只有视频背景的分享才有 */
+            videoUrl?: string;
             error?: string;
           }>(res, '无法加载分享作品');
           if (!res.ok) {
@@ -224,6 +248,13 @@ export default function App() {
           setActiveAudioBuffer(decoded.audioBuffer);
           setActivePeaks(decoded.peaks);
           const sharedTitleTranslation = normalizeTitleTranslation(data.titleTranslation);
+          // 视频背景：文件不在 meta 里，登记服务端地址后由播放器直接流式播放；缺文件时退回默认背景
+          let sharedBackground: LyricVideoProject['customBackground'] = data.customBackground || { type: 'theme' };
+          if (isVideoBackground(sharedBackground)) {
+            sharedBackground = data.videoUrl
+              ? { ...sharedBackground, videoId: registerBackgroundVideoUrl(data.videoUrl) }
+              : { type: 'theme' };
+          }
           setProject({
             id: data.id,
             title: data.title,
@@ -241,7 +272,7 @@ export default function App() {
               data.lines,
               getEffectiveTitleTranslation(data.title, sharedTitleTranslation),
             ),
-            customBackground: data.customBackground || { type: 'theme' },
+            customBackground: sharedBackground,
             ...readTitleCardControls(data),
             createdAt: data.createdAt,
           });
@@ -668,11 +699,42 @@ export default function App() {
         }
       }
 
-      const sharePayload = buildSharePayload(project, {
-        serverAudioId,
-        mimeType: activeAudioBlob.type || 'audio/mp3',
-      });
-      const shareBody = JSON.stringify(sharePayload);
+      // 视频背景：文件单独上传（已上传过且未过期的直接复用），分享数据里只带服务端临时文件 id
+      const videoBg = isVideoBackground(project.customBackground) ? project.customBackground : null;
+      const uploadShareVideo = async (): Promise<string | undefined> => {
+        if (!videoBg) return undefined;
+        const entry = getBackgroundVideo(videoBg.videoId);
+        if (!entry) {
+          throw new Error('背景视频已失效，请在「更换背景 → 上传视频」中重新上传后再生成分享链接。');
+        }
+        if (entry.serverVideoId) return entry.serverVideoId;
+        const videoBlob = await loadBackgroundVideoBlob(entry.id);
+        const shareVideoMaxBytes = serverConfig?.limits.shareVideoMaxBytes;
+        if (shareVideoMaxBytes && videoBlob.size > shareVideoMaxBytes) {
+          throw new Error(
+            `背景视频 ${(videoBlob.size / 1024 / 1024).toFixed(1)} MB，超过分享上限 ${(
+              shareVideoMaxBytes / 1024 / 1024
+            ).toFixed(0)} MB。请在「更换背景 → 上传视频」中压缩视频或换用更小的视频后重试（预览与导出不受影响）。`,
+          );
+        }
+        setSharingLabel('正在上传背景视频 0%');
+        const uploadedId = await uploadBackgroundVideo(videoBlob, {
+          fileName: videoBg.fileName,
+          mimeType: videoBg.mimeType || videoBlob.type,
+          onProgress: (ratio) => setSharingLabel(`正在上传背景视频 ${Math.round(ratio * 100)}%`),
+        });
+        setBackgroundVideoServerId(entry.id, uploadedId);
+        setSharingLabel(null);
+        return uploadedId;
+      };
+      let serverVideoId = await uploadShareVideo();
+
+      let sharePayload = buildSharePayload(
+        project,
+        { serverAudioId, mimeType: activeAudioBlob.type || 'audio/mp3' },
+        { serverVideoId },
+      );
+      let shareBody = JSON.stringify(sharePayload);
       const shareMaxBytes = serverConfig?.limits.shareMaxBytes;
       if (shareMaxBytes) {
         const estimate = estimateSharePayload(shareBody, sharePayload.customBackground);
@@ -685,24 +747,46 @@ export default function App() {
         }
       }
 
-      const res = await fetch('/api/shares', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: shareBody,
-      });
-      const data = await safeParseApiJson<{ sharePath?: string; error?: string }>(
-        res,
-        '生成分享链接失败',
-      );
+      const postShare = async () => {
+        const response = await fetch('/api/shares', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: shareBody,
+        });
+        const parsed = await safeParseApiJson<{ sharePath?: string; error?: string; code?: string }>(
+          response,
+          '生成分享链接失败',
+        );
+        return { response, parsed };
+      };
+      let { response: res, parsed: data } = await postShare();
+      // 之前上传的视频在服务器上已过期（临时文件 6 小时清理）：重新上传一次再试
+      if (res.status === 410 && data?.code === 'VIDEO_EXPIRED' && videoBg?.videoId) {
+        setBackgroundVideoServerId(videoBg.videoId, undefined);
+        serverVideoId = await uploadShareVideo();
+        sharePayload = buildSharePayload(
+          project,
+          { serverAudioId, mimeType: activeAudioBlob.type || 'audio/mp3' },
+          { serverVideoId },
+        );
+        shareBody = JSON.stringify(sharePayload);
+        ({ response: res, parsed: data } = await postShare());
+      }
       if (!res.ok || !data.sharePath) {
         throw new Error(data?.error || '生成分享链接失败。');
       }
       const resolvedUrl = `${window.location.origin}${data.sharePath}`;
       setShareUrl(resolvedUrl);
     } catch (err: unknown) {
-      setShareError((err as Error)?.message || '生成分享链接失败，请重试。');
+      const message = (err as Error)?.message;
+      setShareError(
+        err instanceof VideoApiError && message
+          ? `背景视频上传失败：${message}`
+          : message || '生成分享链接失败，请重试。',
+      );
     } finally {
       setIsSharing(false);
+      setSharingLabel(null);
     }
   };
 
@@ -901,6 +985,7 @@ export default function App() {
               sunoCoverDataUrl={sunoCoverDataUrl}
               isShareView={mode === 'share'}
               isSharing={isSharing}
+              sharingLabel={sharingLabel}
               shareUrl={shareUrl}
               shareError={shareError}
               onUpdateProject={(updated) => setProject(updated)}
