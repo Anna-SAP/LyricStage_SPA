@@ -33,6 +33,11 @@ export interface VisualThemeSpec {
     | 'spotlight_rise';
   grainOpacity: number;
   letterbox: boolean;
+  /**
+   * 墨色来自用户选的歌词颜色（`applyLyricColor`）。这时正在唱的字也用所选颜色点亮，
+   * 不再用主题强调色（张力节奏主题原本用强调色点亮）。
+   */
+  customInk?: boolean;
 }
 
 export const VISUAL_THEMES: Record<VisualDirectionId, VisualThemeSpec> = {

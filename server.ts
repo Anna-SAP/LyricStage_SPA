@@ -27,6 +27,7 @@ import {
   sanitizeTranslatedTitle,
 } from './src/core/songTitle.ts';
 import { readTitleCardControls } from './src/core/titleCard.ts';
+import { readLyricColor } from './src/core/lyricColor.ts';
 import {
   extractSunoTrackFromHtml,
   isAllowedSunoMediaUrl,
@@ -2366,6 +2367,7 @@ export async function startServer(): Promise<Server> {
         analysis,
         timingOffset,
         lyricPosition,
+        lyricColor,
         bilingualDisplayMode,
         customBackground,
         moodLabel,
@@ -2482,6 +2484,8 @@ export async function startServer(): Promise<Server> {
         analysis,
         timingOffset: Number(timingOffset) || 0,
         lyricPosition: safeLyricPosition,
+        // 歌词颜色（新字段，只追加）：色板 id，只在选过颜色时才写；旧分享没有该字段，按默认字色显示
+        ...readLyricColor({ lyricColor }),
         bilingualDisplayMode: safeBilingualDisplayMode,
         customBackground: safeBackground as { type?: unknown },
         // 显示控制（新字段，只追加）：手动改过的情绪标签（没改过时不写该字段）、情绪标签与

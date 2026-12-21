@@ -17,6 +17,7 @@ import { TopBar } from './components/TopBar';
 import { UploadStage } from './components/UploadStage';
 import { applyAlignmentResponse } from './core/alignment';
 import { isVideoBackground } from './core/backgroundVideo';
+import { readLyricColor } from './core/lyricColor';
 import { normalizeLyricPosition } from './core/lyricPosition';
 import { estimateSharePayload } from './core/shareLimits';
 import { buildSharePayload } from './core/sharePayload';
@@ -222,6 +223,8 @@ export default function App() {
             analysis: LyricVideoProject['analysis'];
             timingOffset?: number;
             lyricPosition?: LyricVideoProject['lyricPosition'];
+            /** 新字段：旧分享没有，按默认字色显示 */
+            lyricColor?: string;
             bilingualDisplayMode?: LyricVideoProject['bilingualDisplayMode'];
             customBackground?: LyricVideoProject['customBackground'];
             /** 新字段：旧分享没有，按默认值显示（AI 标签、显示、居中） */
@@ -267,6 +270,7 @@ export default function App() {
             analysis: data.analysis,
             timingOffset: data.timingOffset || 0,
             lyricPosition: normalizeLyricPosition(data.lyricPosition),
+            ...readLyricColor(data),
             bilingualDisplayMode: resolveBilingualDisplayMode(
               data.bilingualDisplayMode,
               data.lines,

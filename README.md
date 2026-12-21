@@ -119,7 +119,7 @@ bun run build && bun run start    # 默认端口 3000，可用 PORT 覆盖
 
 ## 分享与数据存储
 
-- 分享链接格式 `/?share=<id>`（与原版一致，旧链接继续可用）。数据存于 `$DATA_DIR/shares/<id>/meta.json` + `audio.bin`（背景是视频的分享另有 `video.bin`，meta 里追加 `videoMimeType` 与视频背景设置；视频文件丢失时该分享退回默认背景，仍可打开）；`meta.json` 字段只追加不改义，包含歌词与时间轴、译文、歌名译文（`titleTranslation`；旧分享没有该字段时标题按仅原文显示）、双语显示模式、歌词位置、背景设置（多图、轮播、过渡，以及每张图的焦点与填充方式；旧分享没有这些字段时按居中裁切显示）、情绪标签与中央歌名卡的显示控制（`moodLabel` / `showMoodLabel` / `showTitleCard` / `titleCardPosition`；旧分享没有这些字段时显示 AI 原标签、歌名卡居中显示）。
+- 分享链接格式 `/?share=<id>`（与原版一致，旧链接继续可用）。数据存于 `$DATA_DIR/shares/<id>/meta.json` + `audio.bin`（背景是视频的分享另有 `video.bin`，meta 里追加 `videoMimeType` 与视频背景设置；视频文件丢失时该分享退回默认背景，仍可打开）；`meta.json` 字段只追加不改义，包含歌词与时间轴、译文、歌名译文（`titleTranslation`；旧分享没有该字段时标题按仅原文显示）、双语显示模式、歌词位置、歌词颜色（`lyricColor`，预设色板的 id；只在选过颜色时才写，旧分享没有该字段时按默认字色显示）、背景设置（多图、轮播、过渡，以及每张图的焦点与填充方式；旧分享没有这些字段时按居中裁切显示）、情绪标签与中央歌名卡的显示控制（`moodLabel` / `showMoodLabel` / `showTitleCard` / `titleCardPosition`；旧分享没有这些字段时显示 AI 原标签、歌名卡居中显示）。
 - 线上 `DATA_DIR=/app/.data`，挂载 Fly Volume `lyricstage_data`；目录结构与原版 `.data` 相同：`shares/`（分享）、`temp/`（临时音频与临时视频，6 小时清理）、`state/`（用量账本）。重新部署、停机唤醒都不会清空分享——每次部署都会实测（见下文 CD 步骤）。
 - Fly 每天自动给 Volume 做快照，保留 5 天（10 GB 以内免费），误删可用 `fly volumes snapshots list` 找回。
 - 前端不使用 IndexedDB；浏览器只保存「AI 访问」里的 Key / 邀请码。

@@ -16,6 +16,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { buildSharePayload } from '../src/core/sharePayload.ts';
 import { readTitleCardControls, resolveMoodLabel } from '../src/core/titleCard.ts';
+import { readLyricColor, resolveLyricInk } from '../src/core/lyricColor.ts';
 import type { LyricVideoProject } from '../src/types/lyricVideo';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
@@ -980,6 +981,105 @@ test('server integration with mock Gemini', async (t) => {
         titleCardPosition: 'center',
       });
       assert.equal(resolveMoodLabel({ ...oldJson, ...readTitleCardControls(oldJson) }, '占位'), '深夜守候');
+    } finally {
+      await app.stop();
+    }
+  });
+
+  await t.test('shares keep the chosen lyric colour; shares written before it open with the default ink', async () => {
+    const app = await startApp({ GEMINI_BASE_URL: mock.baseUrl });
+    try {
+      const audioId = await uploadAudio(app.base);
+      const lines = [{ lineIndex: 0, rawText: LYRIC_LINE, isBlank: false, isDirective: false, tokens: [] }];
+      const analysis = { directionId: 'nocturne_editorial', moodLabelZh: '深夜守候' };
+      const readMeta = async (id: string) =>
+        (await (await fetch(`${app.base}/api/shares/${id}`)).json()) as Record<string, unknown>;
+      const project = (extra: Record<string, unknown>) =>
+        ({
+          id: 'local',
+          title: 'Porch Lamp',
+          rawLyrics: LYRIC_LINE,
+          duration: 1,
+          lines,
+          analysis,
+          timingOffset: 0,
+          createdAt: new Date(0).toISOString(),
+          ...extra,
+        }) as unknown as LyricVideoProject;
+
+      // 两端白名单往返：前端 buildSharePayload → 服务端 meta.json → 读回 → 读取端规范化
+      const payload = buildSharePayload(project({ lyricColor: 'deep_navy' }), {
+        serverAudioId: audioId,
+        mimeType: 'audio/mpeg',
+      });
+      assert.equal(payload.lyricColor, 'deep_navy');
+      const created = await postJson(`${app.base}/api/shares`, payload);
+      assert.equal(created.status, 200, JSON.stringify(created.json));
+      const meta = await readMeta(String(created.json.id));
+      assert.equal(meta.lyricColor, 'deep_navy');
+      const onDisk = JSON.parse(
+        fs.readFileSync(path.join(app.dataDir, 'shares', String(created.json.id), 'meta.json'), 'utf-8'),
+      ) as Record<string, unknown>;
+      assert.equal(onDisk.lyricColor, 'deep_navy');
+      assert.deepEqual(readLyricColor(meta), { lyricColor: 'deep_navy' });
+      assert.equal(resolveLyricInk(meta.lyricColor)?.inkActive, '#14285A');
+
+      // 没选过颜色的项目不带该字段，meta 里也不写
+      const plainPayload = buildSharePayload(project({}), { serverAudioId: audioId, mimeType: 'audio/mpeg' });
+      assert.ok(!('lyricColor' in plainPayload));
+      const plain = await postJson(`${app.base}/api/shares`, plainPayload);
+      assert.equal(plain.status, 200);
+      assert.ok(!('lyricColor' in (await readMeta(String(plain.json.id)))));
+
+      // 服务端自己也校验：不在色板里的值（任意颜色、脚本、非字符串）一律不写进 meta
+      for (const bogus of ['#FF0000', 'red', '<script>', 'macaron_pink ', 7, { id: 'macaron_pink' }, ['macaron_pink']]) {
+        const r = await postJson(`${app.base}/api/shares`, {
+          title: 'Porch Lamp',
+          rawLyrics: LYRIC_LINE,
+          lines,
+          analysis,
+          serverAudioId: audioId,
+          lyricColor: bogus,
+        });
+        assert.equal(r.status, 200);
+        const m = await readMeta(String(r.json.id));
+        assert.ok(!('lyricColor' in m), `bogus lyricColor ${JSON.stringify(bogus)} is dropped`);
+      }
+
+      // 该字段出现之前写入的分享：原样可读、不补字段，读取端按默认字色显示
+      const oldId = 'OldColor01';
+      const oldDir = path.join(app.dataDir, 'shares', oldId);
+      fs.mkdirSync(oldDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(oldDir, 'meta.json'),
+        JSON.stringify({
+          id: oldId,
+          title: 'Porch Lamp',
+          artist: '',
+          rawLyrics: LYRIC_LINE,
+          lyricsSource: 'user',
+          duration: 1,
+          lines,
+          analysis,
+          timingOffset: 0,
+          lyricPosition: 'bottom_center',
+          bilingualDisplayMode: 'original',
+          customBackground: { type: 'theme' },
+          showMoodLabel: true,
+          showTitleCard: true,
+          titleCardPosition: 'center',
+          audioMimeType: 'audio/wav',
+          createdAt: '2026-12-20T00:00:00Z',
+        }),
+      );
+      fs.writeFileSync(path.join(oldDir, 'audio.bin'), silentWav());
+      const old = await fetch(`${app.base}/api/shares/${oldId}`);
+      assert.equal(old.status, 200);
+      const oldJson = (await old.json()) as Record<string, unknown>;
+      assert.ok(!('lyricColor' in oldJson), 'legacy meta is returned untouched');
+      assert.equal(oldJson.lyricPosition, 'bottom_center');
+      assert.deepEqual(readLyricColor(oldJson), {});
+      assert.equal(resolveLyricInk(oldJson.lyricColor), null);
     } finally {
       await app.stop();
     }

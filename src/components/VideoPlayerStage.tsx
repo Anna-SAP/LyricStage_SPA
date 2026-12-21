@@ -13,6 +13,7 @@ import {
   Loader2,
   Palette,
   LayoutGrid,
+  Baseline,
 } from 'lucide-react';
 import { formatTimecode, getAudioEnergyAtTime } from '../audio/audioUtils';
 import { getActiveLyricState } from '../core/alignment';
@@ -32,6 +33,7 @@ import {
   formatBilingualTxtDownload,
   formatBilingualTxtExport,
 } from '../core/bilingualTranslate';
+import { getLyricColorOption, normalizeLyricColor } from '../core/lyricColor';
 import { getLyricPositionLabel, normalizeLyricPosition } from '../core/lyricPosition';
 import {
   getVisibleLyricLineText,
@@ -64,6 +66,7 @@ import type {
 } from '../types/lyricVideo';
 import { getBackgroundVideo } from '../video/backgroundVideoStore';
 import { BackgroundDrawer } from './BackgroundDrawer';
+import { LyricColorDrawer } from './LyricColorDrawer';
 import { LyricPositionDrawer } from './LyricPositionDrawer';
 import { LyricTranslationToolbar } from './LyricTranslationToolbar';
 import { TimingDrawer } from './TimingDrawer';
@@ -129,6 +132,7 @@ export function VideoPlayerStage({
   const [timingOpen, setTimingOpen] = useState(false);
   const [bgDrawerOpen, setBgDrawerOpen] = useState(false);
   const [positionDrawerOpen, setPositionDrawerOpen] = useState(false);
+  const [colorDrawerOpen, setColorDrawerOpen] = useState(false);
   const [bgImageVersion, setBgImageVersion] = useState(0);
   const [copied, setCopied] = useState(false);
 
@@ -623,6 +627,8 @@ export function VideoPlayerStage({
   );
   // 页面信息行里的情绪标签：与画面里的中央歌名卡同一来源，关掉或清空后两处都不显示
   const pageMoodLabel = resolveMoodLabel(project, '情绪适配');
+  // 用户选过的歌词颜色（没选过 = 默认字色，信息行里不显示这一项）
+  const lyricColorOption = getLyricColorOption(project.lyricColor);
   const activeModeLabel =
     BILINGUAL_MODE_OPTIONS.find((opt) => opt.id === effectiveDisplayMode)?.label || '仅原文';
 
@@ -704,6 +710,19 @@ export function VideoPlayerStage({
             )}
             <span aria-hidden="true">·</span>
             <span>歌词位置：{getLyricPositionLabel(project.lyricPosition)}</span>
+            {lyricColorOption && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span data-testid="page-lyric-color" className="inline-flex items-center gap-1.5">
+                  <span>歌词颜色：{lyricColorOption.labelZh}</span>
+                  <span
+                    aria-hidden="true"
+                    className="h-2.5 w-2.5 rounded-full border border-white/30"
+                    style={{ backgroundColor: lyricColorOption.hex }}
+                  />
+                </span>
+              </>
+            )}
             {hasBilingual && (
               <>
                 <span aria-hidden="true">·</span>
@@ -739,6 +758,7 @@ export function VideoPlayerStage({
                 onClick={() => {
                   setBgDrawerOpen((v) => !v);
                   setPositionDrawerOpen(false);
+                  setColorDrawerOpen(false);
                   setTimingOpen(false);
                 }}
                 className={`inline-flex items-center gap-2 rounded-lg border px-4 py-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
@@ -756,6 +776,7 @@ export function VideoPlayerStage({
                 onClick={() => {
                   setPositionDrawerOpen((v) => !v);
                   setBgDrawerOpen(false);
+                  setColorDrawerOpen(false);
                   setTimingOpen(false);
                 }}
                 className={`inline-flex items-center gap-2 rounded-lg border px-4 py-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
@@ -771,9 +792,28 @@ export function VideoPlayerStage({
               <button
                 type="button"
                 onClick={() => {
+                  setColorDrawerOpen((v) => !v);
+                  setBgDrawerOpen(false);
+                  setPositionDrawerOpen(false);
+                  setTimingOpen(false);
+                }}
+                className={`inline-flex items-center gap-2 rounded-lg border px-4 py-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  colorDrawerOpen
+                    ? 'border-[#E04F33] bg-[#E04F33]/15 text-[#F4F2ED]'
+                    : 'border-white/15 text-[#D4D4D8] hover:bg-white/5'
+                }`}
+              >
+                <Baseline className="h-3.5 w-3.5" />
+                <span>歌词颜色</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
                   setTimingOpen((v) => !v);
                   setBgDrawerOpen(false);
                   setPositionDrawerOpen(false);
+                  setColorDrawerOpen(false);
                 }}
                 className={`inline-flex items-center gap-2 rounded-lg border px-4 py-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                   timingOpen
@@ -1008,6 +1048,16 @@ export function VideoPlayerStage({
             onUpdateProject({ ...project, lyricPosition: nextPosition })
           }
           onClose={() => setPositionDrawerOpen(false)}
+        />
+      )}
+
+      {/* Optional Lyric Color Drawer */}
+      {!isShareView && (
+        <LyricColorDrawer
+          open={colorDrawerOpen}
+          lyricColor={normalizeLyricColor(project.lyricColor)}
+          onChange={(nextColor) => onUpdateProject({ ...project, lyricColor: nextColor })}
+          onClose={() => setColorDrawerOpen(false)}
         />
       )}
 

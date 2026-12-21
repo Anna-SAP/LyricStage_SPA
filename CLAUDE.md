@@ -26,7 +26,7 @@ Express 服务端 (server.ts，Node 22)
 | --- | --- |
 | `server.ts` | 服务端入口：路由、Gemini 调用与兜底链、Suno 解析、分享存储 |
 | `server/` | 服务端模块：配置、访问控制与限流、熔断账本、安全日志（迁移后新增）；`backgroundVideo.ts` 是视频转码的纯计算（码率预算、ffmpeg 参数） |
-| `src/core/` | 纯逻辑（歌词解析、对齐、均衡换行、双语翻译分批、轮播、背景构图、视频背景的时间映射 / 音量 / 分享白名单、Suno 解析），**前后端共用**，不得引用浏览器全局对象 |
+| `src/core/` | 纯逻辑（歌词解析、对齐、均衡换行、双语翻译分批、轮播、背景构图、歌词颜色色板、视频背景的时间映射 / 音量 / 分享白名单、Suno 解析），**前后端共用**，不得引用浏览器全局对象 |
 | `src/renderer/` | Canvas 歌词视频渲染器：预览、分享页与导出共用同一渲染器 |
 | `src/export/` | 浏览器端视频/MP3 导出 |
 | `src/video/` | 视频背景的浏览器端工具：会话内文件登记表（`videoId` → Blob / 分享地址）、探测（时长 / 尺寸 / 首帧 / 是否有音轨）、导出取帧、原音解码与混音 |
@@ -109,6 +109,7 @@ bun run start                   # 生产启动（NODE_ENV=production，服务 di
 - 歌名是双语数据的一部分：`title`（原文）+ `titleTranslation`（译文，可选；项目与分享 meta.json 里都是追加字段，缺省 = 仅原文）。显示规则集中在 `src/core/songTitle.ts` 的 `resolveTitleDisplay`，左上角小标题与片头 / 片尾大标题都走它（双语 = 原文 + 小一号译文；仅译文无译文时回退原文）。批量 AI 翻译（含「重新翻译全部」）随第一批一并翻译歌名但**不覆盖已有歌名译文**，只有「重译歌名」入口才替换；歌名译文缺失 / 无效不得让歌词行翻译失败。分享数据两端都是字段白名单（前端 `src/core/sharePayload.ts` 的 `buildSharePayload`、服务端 `/api/shares` 写 meta 处），新增随分享保存的字段两处都要加。「下载双语歌词 TXT」首行是 `[歌名：原文 / 译文]` 标注行（`formatBilingualTxtDownload`；写成方括号标注是为了再次上传时不被当成歌词对齐），项目里的 `rawLyrics` 不带这一行（见 `src/core/bilingualTranslate.test.ts`、`src/renderer/titleDisplay.test.ts`）。
 - 预览、分享、导出必须走同一渲染器，三处一致。
 - 中央歌名卡与情绪标签的显示控制（都是项目与分享 meta.json 的追加字段，缺省 = 改动前的画面）：`moodLabel`（用户手动改过的情绪标签；缺省 = 没改过，用 AI 的 `analysis.moodLabelZh`；空字符串 = 清空隐藏）、`showMoodLabel`（缺省 true）、`showTitleCard`（缺省 true；关掉后片头 / 间奏 / 片尾不画大标题、歌名译文、情绪标签、倒计时与圆环，左上角小标题不受影响）、`titleCardPosition`（`top` / `center` / `bottom`，缺省 `center`）。取值与排版集中在 `src/core/titleCard.ts`（`resolveMoodLabel`、`computeTitleCardLayout`），页面信息行与渲染器都走它；三档只平移卡片锚点，卡片内部间距不变。手动编辑不改 `analysis`；同一音频重新对齐时只保留用户改过 / 关掉的情绪标签（`carryOverMoodLabelControls`），没改过的照常用新生成的（见 `src/core/titleCard.test.ts`、`src/renderer/titleDisplay.test.ts`）。
+- 歌词颜色（`lyricColor`，项目与分享 meta.json 的追加字段；缺省 / 不认识的值 = 没选过，字色仍由视觉风格与背景自动决定，画面与改动前逐项相同）：值是预设色板里的 id，不存 RGB。色板、id 校验与四档墨色的换算集中在 `src/core/lyricColor.ts`：选了颜色后 `inkActive` / `inkPast` / `inkFuture` / `inkSecondary` 是同一种颜色的四档浓淡（已唱 / 未唱、当前行 / 相邻行仍靠浓淡区分），歌词、歌名卡、左上角小标题与情绪标签一起换色；背景、声波条与强调色不动。渲染器在画完背景之后调用 `applyLyricColor`，不得在别处单独给歌词上色。**已发布的色板 id 不得改名或删除**（旧分享靠它还原颜色），新颜色只能追加；改色板后 `src/core/lyricColor.test.ts` 的覆盖范围（每档灰底都选得到对比度 ≥ 4.5 的颜色）与层次断言必须仍然通过。分享两端都走 `readLyricColor`（见 `src/renderer/lyricColor.test.ts` 与集成测试里的 lyric colour 用例）。
 - 背景构图（阶段二）：每张背景图的 `focalX` / `focalY`（0–1，缺省 0.5）与 `fit`（`cover` / `contain_blur` / `contain_solid`，缺省 `cover`）存在 `customBackground.images[]` 里；缺字段必须等同原版居中裁切（见 `src/renderer/backgroundLayers.test.ts` 的基线对照测试）。转场的平移 / 缩放 / 透明度作用于整个图层，不得绕开 `drawBackgroundImageLayer` 单独画图。背景面板构图区的「前一张 / 后一张」（含键盘 ← / →，到头不循环）只切换当前调整的是哪一张，不读写背景数据，边界与按键归属判断在 `src/core/backgroundImageNav.ts`；图片超过 12 张时顶部缩略图列表限高并在自身内部滚动，选中项只在列表内滚入可视区，不带动整页（见 `src/core/backgroundImageNav.test.ts`）。
 - 视频背景（`customBackground.type === 'video'`，项目与分享 meta.json 的追加类型；旧数据没有，不受影响）：
   - 设置字段 `audioMode`（`mute` 去除原音，缺省；`keep` 保留原音）、`audioReductionPercent`（0–100，0 = 原视频音量，100 = 完全消音；增益 = 1 − 百分比 / 100）、`focalX` / `focalY` / `fit`（与背景图同一套构图，缺省居中裁切铺满）、`scrimOpacity` / `blurPx`。取值与换算集中在 `src/core/backgroundVideo.ts`，面板、播放器、导出都走它。

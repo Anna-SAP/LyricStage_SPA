@@ -186,6 +186,11 @@ export interface LyricVideoProject {
   analysis: SongMoodAnalysis;
   timingOffset: number;
   lyricPosition?: LyricPosition;
+  /**
+   * 歌词字体颜色：预设色板里的 id（见 `src/core/lyricColor.ts`）。缺省 = 没选过，
+   * 字色由视觉风格与背景自动决定。旧项目 / 旧分享没有该字段。
+   */
+  lyricColor?: string;
   bilingualDisplayMode?: BilingualDisplayMode;
   customBackground?: CustomBackground;
   /**

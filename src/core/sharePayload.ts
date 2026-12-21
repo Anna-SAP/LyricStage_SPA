@@ -1,5 +1,6 @@
 import type { CustomBackground, LyricVideoProject } from '../types/lyricVideo';
 import { sanitizeVideoBackgroundForShare } from './backgroundVideo.ts';
+import { readLyricColor } from './lyricColor.ts';
 import { normalizeLyricPosition } from './lyricPosition.ts';
 import { resolveBilingualDisplayMode } from './lyrics.ts';
 import { getEffectiveTitleTranslation, normalizeTitleTranslation } from './songTitle.ts';
@@ -33,6 +34,8 @@ export function buildSharePayload(
     analysis: project.analysis,
     timingOffset: project.timingOffset,
     lyricPosition: normalizeLyricPosition(project.lyricPosition),
+    // 歌词颜色（色板 id）：只在用户选过时才带上
+    ...readLyricColor(project),
     bilingualDisplayMode: resolveBilingualDisplayMode(
       project.bilingualDisplayMode,
       project.lines,
