@@ -40,6 +40,8 @@ interface BackgroundDrawerProps {
   songDuration?: number;
   onChange: (next: CustomBackground) => void;
   onClose: () => void;
+  /** 视频背景的封面选择用：让预览回到开头并暂停 */
+  onShowVideoCover?: () => void;
 }
 
 const SOLID_PRESETS = [
@@ -104,6 +106,7 @@ export function BackgroundDrawer({
   songDuration,
   onChange,
   onClose,
+  onShowVideoCover,
 }: BackgroundDrawerProps) {
   const [activeTab, setActiveTab] = useState<BackgroundTab>(customBackground.type);
   const [lastSolidColor, setLastSolidColor] = useState(
@@ -744,6 +747,7 @@ export function BackgroundDrawer({
         <BackgroundVideoPanel
           customBackground={customBackground}
           songDuration={songDuration}
+          onShowCoverInPreview={onShowVideoCover}
           onChange={(next) => {
             setActiveTab('video');
             onChange(next);

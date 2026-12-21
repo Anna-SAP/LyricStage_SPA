@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Download, Loader2, X, CheckCircle2, AlertCircle, TriangleAlert } from 'lucide-react';
 import { getAudioEnergyAtTime } from '../audio/audioUtils';
 import { normalizeBackgroundImages } from '../core/backgroundCarousel';
@@ -12,6 +12,7 @@ import {
   getVideoCropWarning,
   isVideoBackground,
   mapSongTimeToVideoTime,
+  readVideoCover,
   updateBackgroundVideoFraming,
 } from '../core/backgroundVideo';
 import type { AudioExportResult } from '../export/audioMp3Exporter';
@@ -105,6 +106,11 @@ function ExportFramePreview({
 
   const videoBg = isVideoBackground(project.customBackground) ? project.customBackground : null;
   const videoSrc = videoBg ? (getBackgroundVideo(videoBg.videoId)?.url ?? null) : null;
+  const videoCoverUrl = useMemo(
+    () => (videoBg ? readVideoCover(videoBg)?.coverDataUrl : undefined),
+    [videoBg?.coverDataUrl, videoBg?.coverTimeSec, videoBg?.duration],
+  );
+  const [videoCover] = useLoadedImages(videoCoverUrl ? [videoCoverUrl] : []);
   const { videoRef, version: videoVersion } = usePreviewVideoFrame(
     videoSrc,
     videoBg ? mapSongTimeToVideoTime(time, videoBg.duration) : 0,
@@ -129,8 +135,10 @@ function ExportFramePreview({
       // 视频背景：images[0] 是首帧封面，视频帧就绪前先用它
       backgroundImage: videoBg ? (images[0] ?? null) : undefined,
       backgroundVideoFrame: videoBg ? videoRef.current : undefined,
+      // 拖到开头时看到的就是导出文件的第一帧：用户选定的封面
+      backgroundVideoCover: videoBg ? videoCover : undefined,
     });
-  }, [project, peaks, images, time, frame.width, frame.height, duration, videoBg, videoRef, videoVersion]);
+  }, [project, peaks, images, videoCover, time, frame.width, frame.height, duration, videoBg, videoRef, videoVersion]);
 
   return (
     <div className="space-y-2">

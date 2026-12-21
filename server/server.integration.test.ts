@@ -1269,6 +1269,83 @@ test('server integration with mock Gemini', async (t) => {
     }
   });
 
+  await t.test('video background: a chosen cover is saved with the share; invalid ones are dropped', async () => {
+    const app = await startApp({ GEMINI_BASE_URL: mock.baseUrl });
+    try {
+      const audioId = await uploadAudio(app.base);
+      const coverDataUrl = `data:image/jpeg;base64,${Buffer.alloc(30_000, 9).toString('base64')}`;
+      const projectWith = (cover: Record<string, unknown>) =>
+        ({
+          title: 'Cover Share',
+          rawLyrics: LYRIC_LINE,
+          duration: 1,
+          lines: [],
+          analysis: null,
+          timingOffset: 0,
+          customBackground: {
+            type: 'video',
+            videoId: 'vid_local_only',
+            duration: 2.5,
+            width: 320,
+            height: 180,
+            scrimOpacity: 0.4,
+            blurPx: 0,
+            ...cover,
+          },
+          createdAt: '2026-12-21T00:00:00.000Z',
+        }) as unknown as LyricVideoProject;
+      const share = async (cover: Record<string, unknown>, uploadId: string, viaClientWhitelist = true) => {
+        const videoId = await uploadVideo(app.base, Buffer.alloc(4096, 5), { uploadId, chunkBytes: 4096 });
+        const project = projectWith(cover);
+        // 不经前端白名单直接提交：服务端自己也要过滤
+        const payload = viaClientWhitelist
+          ? buildSharePayload(project, { serverAudioId: audioId, mimeType: 'audio/wav' }, { serverVideoId: videoId })
+          : { ...project, serverAudioId: audioId, serverVideoId: videoId };
+        const created = await postJson(`${app.base}/api/shares`, payload);
+        assert.equal(created.status, 200);
+        const id = String(created.json.id);
+        const read = (await (await fetch(`${app.base}/api/shares/${id}`)).json()) as {
+          customBackground: Record<string, unknown>;
+        };
+        const onDisk = JSON.parse(fs.readFileSync(path.join(app.dataDir, 'shares', id, 'meta.json'), 'utf-8'));
+        assert.deepEqual(onDisk.customBackground, read.customBackground);
+        return read.customBackground;
+      };
+
+      // 选了封面：时间点与画面原样读回
+      const kept = await share({ coverTimeSec: 1.25, coverDataUrl }, 'it_cover_ok');
+      assert.equal(kept.coverTimeSec, 1.25);
+      assert.equal(kept.coverDataUrl, coverDataUrl);
+      assert.equal('videoId' in kept, false);
+
+      // 时间超出视频长度：夹回时间线内
+      const clamped = await share({ coverTimeSec: 99, coverDataUrl }, 'it_cover_clamp', false);
+      assert.equal(clamped.coverTimeSec, 2.5);
+
+      // 没选过封面（也是这个功能之前的分享的样子）：不出现这两个字段
+      const none = await share({}, 'it_cover_none');
+      assert.equal('coverTimeSec' in none, false);
+      assert.equal('coverDataUrl' in none, false);
+
+      // 不是图片 dataUrl / 超长：整个封面丢弃，分享照常生成
+      for (const [index, bad] of [
+        'https://evil.example/cover.jpg',
+        'data:text/html;base64,PHNjcmlwdD4=',
+        `data:image/jpeg;base64,${'A'.repeat(1_400_001)}`,
+      ].entries()) {
+        const dropped = await share({ coverTimeSec: 1, coverDataUrl: bad }, `it_cover_bad_${index}`, false);
+        assert.equal('coverTimeSec' in dropped, false);
+        assert.equal('coverDataUrl' in dropped, false);
+        assert.equal(dropped.type, 'video');
+      }
+
+      // 日志不记录封面内容
+      assert.ok(!app.logs().includes(coverDataUrl.slice(0, 64)));
+    } finally {
+      await app.stop();
+    }
+  });
+
   await t.test('video background: low disk space refuses video uploads only; everything else keeps working', async (st) => {
     const reserveMb = 100_000;
     const probe = fs.statfsSync(os.tmpdir());
