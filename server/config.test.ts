@@ -110,3 +110,48 @@ test('video background limits: defaults, env overrides and what the browser is t
   assert.equal(custom.limits.shareVideoMaxBytes, 12 * 1024 * 1024);
   assert.equal(publicConfig(custom, { ffmpeg: true }).videoTranscode, false);
 });
+
+test('video URL import: defaults, env overrides, and the proxy setting never leaks', () => {
+  const cfg = loadConfig({}, '/app');
+  assert.equal(cfg.limits.videoUrlImportEnabled, true);
+  assert.equal(cfg.limits.videoUrlImportsPerIpPerHour, 6);
+  assert.equal(cfg.limits.videoUrlMaxSeconds, 15 * 60);
+  assert.equal(cfg.limits.videoUrlImportTimeoutSec, 300);
+  assert.equal(cfg.limits.videoUrlDailyBudgetBytes, 500 * 1024 * 1024);
+  assert.equal(cfg.limits.videoUrlAllowPrivateHosts, false);
+  assert.equal(cfg.ytdlpPath, '/usr/local/bin/yt-dlp');
+  assert.equal(cfg.videoUrlProxy, null);
+  // 只有开关打开且服务器确实装了 yt-dlp 时才对前端宣称可用
+  assert.equal(publicConfig(cfg).videoUrlImport, false);
+  assert.equal(publicConfig(cfg, { ytdlp: true }).videoUrlImport, true);
+  assert.equal(publicConfig(cfg, { ytdlp: true }).limits.videoUrlMaxMinutes, 15);
+
+  const custom = loadConfig({
+    NODE_ENV: 'production',
+    VIDEO_URL_IMPORT_ENABLED: 'false',
+    VIDEO_URL_MAX_MINUTES: '5',
+    VIDEO_URL_IMPORT_DAILY_MB: '0',
+    VIDEO_URL_IMPORT_PER_IP_PER_HOUR: '2',
+    VIDEO_URL_PROXY: 'http://proxy-user:proxy-pass@proxy.example:8080',
+    VIDEO_URL_ALLOW_PRIVATE_HOSTS: 'true',
+    YTDLP_PATH: '/opt/yt-dlp',
+  });
+  assert.equal(publicConfig(custom, { ytdlp: true }).videoUrlImport, false);
+  assert.equal(custom.limits.videoUrlMaxSeconds, 300);
+  assert.equal(custom.limits.videoUrlDailyBudgetBytes, 0);
+  assert.equal(custom.limits.videoUrlImportsPerIpPerHour, 2);
+  assert.equal(custom.ytdlpPath, '/opt/yt-dlp');
+  assert.equal(custom.videoUrlProxy, 'http://proxy-user:proxy-pass@proxy.example:8080');
+  // 生产环境放开内网地址必须有醒目的警告
+  assert.ok(custom.warnings.some((w) => w.includes('VIDEO_URL_ALLOW_PRIVATE_HOSTS')));
+  // 代理地址（可能带账号密码）不进前端配置，也不进警告
+  const exposed = JSON.stringify(publicConfig(custom, { ytdlp: true })) + custom.warnings.join('\n');
+  assert.equal(exposed.includes('proxy-pass'), false);
+  assert.equal(exposed.includes('proxy.example'), false);
+
+  // 写错的代理地址：忽略并警告，不回显取值
+  const bad = loadConfig({ VIDEO_URL_PROXY: 'socks5://u:secretpw@1.2.3.4:1080' });
+  assert.equal(bad.videoUrlProxy, null);
+  assert.ok(bad.warnings.some((w) => w.includes('VIDEO_URL_PROXY')));
+  assert.equal(bad.warnings.join('\n').includes('secretpw'), false);
+});

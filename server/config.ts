@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { parseUpstreamProxy } from './egressGuard.ts';
 
 /**
  * 服务端配置：全部来自环境变量（部署平台 Secrets / 环境变量，本地用 .env）。
@@ -48,6 +49,16 @@ export interface LimitConfig {
   /** 是否允许用服务器上的 ffmpeg 转码浏览器解不了 / 超过分享上限的视频（还需要镜像里有 ffmpeg） */
   videoTranscodeEnabled: boolean;
   videoTranscodeTimeoutSec: number;
+  /** 是否允许「从链接导入视频」（还需要镜像里有 yt-dlp） */
+  videoUrlImportEnabled: boolean;
+  videoUrlImportsPerIpPerHour: number;
+  /** 链接导入的视频时长上限（秒）；体积上限沿用 maxVideoUploadBytes */
+  videoUrlMaxSeconds: number;
+  videoUrlImportTimeoutSec: number;
+  /** 链接导入每天（UTC）最多经服务器中转多少字节；0 = 不限 */
+  videoUrlDailyBudgetBytes: number;
+  /** 仅测试 / 本地开发：允许链接指向本机与内网地址。生产环境不要设置。 */
+  videoUrlAllowPrivateHosts: boolean;
 }
 
 export interface TimeoutConfig {
@@ -72,6 +83,9 @@ export interface ServerConfig {
   staticDir: string;
   ffmpegPath: string;
   ffprobePath: string;
+  ytdlpPath: string;
+  /** 链接导入的上游 HTTP 代理（可能带账号密码，按密钥对待：只放部署平台 Secrets，不进日志） */
+  videoUrlProxy: string | null;
   geminiApiKey: string;
   /** 仅用于测试：把 Gemini 请求指向本地 mock 服务。生产环境不要设置。 */
   geminiBaseUrl: string | null;
@@ -188,6 +202,15 @@ export function loadConfig(env: Env = process.env, cwd: string = process.cwd()):
     warnings.push(`ACCESS_MODE=${accessMode} 但未配置 GEMINI_API_KEY：邀请码通道不可用`);
   }
 
+  const videoUrlProxy = readString(env, 'VIDEO_URL_PROXY');
+  if (videoUrlProxy && !parseUpstreamProxy(videoUrlProxy)) {
+    // 不回显取值：代理地址里可能带账号密码
+    warnings.push('VIDEO_URL_PROXY 不是有效的 http:// 代理地址，链接导入将不经代理直接连接');
+  }
+  if (env.NODE_ENV === 'production' && readBool(env, 'VIDEO_URL_ALLOW_PRIVATE_HOSTS', false)) {
+    warnings.push('VIDEO_URL_ALLOW_PRIVATE_HOSTS=true：链接导入可以访问本机与内网地址，只应在测试环境使用');
+  }
+
   const shareMaxMb = readNumber(env, 'SHARE_MAX_MB', 24, warnings, { min: 1, max: 30 });
   const jsonBodyLimitMb = readNumber(env, 'JSON_BODY_LIMIT_MB', 30, warnings, { min: 2, max: 50 });
 
@@ -208,6 +231,8 @@ export function loadConfig(env: Env = process.env, cwd: string = process.cwd()):
     staticDir: path.resolve(cwd, readString(env, 'STATIC_DIR', 'dist')),
     ffmpegPath: readString(env, 'FFMPEG_PATH', '/usr/bin/ffmpeg'),
     ffprobePath: readString(env, 'FFPROBE_PATH', '/usr/bin/ffprobe'),
+    ytdlpPath: readString(env, 'YTDLP_PATH', '/usr/local/bin/yt-dlp'),
+    videoUrlProxy: parseUpstreamProxy(videoUrlProxy) ? videoUrlProxy : null,
     geminiApiKey: ownerKeyUsable ? geminiApiKey : '',
     geminiBaseUrl: readString(env, 'GEMINI_BASE_URL') || null,
     models: {
@@ -246,6 +271,19 @@ export function loadConfig(env: Env = process.env, cwd: string = process.cwd()):
         min: 30,
         max: 3600,
       }),
+      videoUrlImportEnabled: readBool(env, 'VIDEO_URL_IMPORT_ENABLED', true),
+      videoUrlImportsPerIpPerHour: readNumber(env, 'VIDEO_URL_IMPORT_PER_IP_PER_HOUR', 6, warnings, { min: 1 }),
+      videoUrlMaxSeconds: Math.round(
+        readNumber(env, 'VIDEO_URL_MAX_MINUTES', 15, warnings, { min: 1, max: 120 }) * 60,
+      ),
+      videoUrlImportTimeoutSec: readNumber(env, 'VIDEO_URL_IMPORT_TIMEOUT_SECONDS', 300, warnings, {
+        min: 30,
+        max: 1800,
+      }),
+      videoUrlDailyBudgetBytes: Math.round(
+        readNumber(env, 'VIDEO_URL_IMPORT_DAILY_MB', 500, warnings, { min: 0, max: 1_000_000 }) * 1024 * 1024,
+      ),
+      videoUrlAllowPrivateHosts: readBool(env, 'VIDEO_URL_ALLOW_PRIVATE_HOSTS', false),
     },
     lifecycle: {
       idleShutdownMinutes: readNumber(env, 'IDLE_SHUTDOWN_MINUTES', 0, warnings, { min: 0, max: 24 * 60 }),
@@ -262,8 +300,8 @@ export function loadConfig(env: Env = process.env, cwd: string = process.cwd()):
   };
 }
 
-/** 给前端的公开配置：不含任何密钥、邀请码或预算余量。runtime.ffmpeg = 服务器上实际有没有 ffmpeg。 */
-export function publicConfig(config: ServerConfig, runtime: { ffmpeg?: boolean } = {}) {
+/** 给前端的公开配置：不含任何密钥、邀请码或预算余量。runtime = 服务器上实际有没有 ffmpeg / yt-dlp。 */
+export function publicConfig(config: ServerConfig, runtime: { ffmpeg?: boolean; ytdlp?: boolean } = {}) {
   const inviteEnabled =
     (config.accessMode === 'invite' || config.accessMode === 'hybrid') &&
     config.accessCodes.length > 0 &&
@@ -275,6 +313,8 @@ export function publicConfig(config: ServerConfig, runtime: { ffmpeg?: boolean }
     aiDisabled: config.limits.aiDisabled,
     /** 浏览器解不了 / 超过分享上限的背景视频能否交给服务器转码 */
     videoTranscode: config.limits.videoTranscodeEnabled && Boolean(runtime.ffmpeg),
+    /** 背景视频能否从链接导入（视频网站页面或视频文件直链，由服务器下载） */
+    videoUrlImport: config.limits.videoUrlImportEnabled && Boolean(runtime.ytdlp),
     limits: {
       maxAudioMb: Math.round((config.limits.maxAudioBytes / 1024 / 1024) * 10) / 10,
       maxAudioMinutes: Math.round((config.limits.maxAudioSeconds / 60) * 10) / 10,
@@ -284,6 +324,7 @@ export function publicConfig(config: ServerConfig, runtime: { ffmpeg?: boolean }
       maxVideoUploadBytes: config.limits.maxVideoUploadBytes,
       shareVideoMaxMb: Math.round((config.limits.shareVideoMaxBytes / 1024 / 1024) * 10) / 10,
       shareVideoMaxBytes: config.limits.shareVideoMaxBytes,
+      videoUrlMaxMinutes: Math.round((config.limits.videoUrlMaxSeconds / 60) * 10) / 10,
       aiPerIpPerHour: config.limits.aiPerIpPerHour,
       aiPerCodePerDay: config.limits.aiPerCodePerDay,
     },

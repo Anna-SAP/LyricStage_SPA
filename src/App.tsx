@@ -711,9 +711,13 @@ export default function App() {
         if (!entry) {
           throw new Error('背景视频已失效，请在「更换背景 → 上传视频」中重新上传后再生成分享链接。');
         }
-        if (entry.serverVideoId) return entry.serverVideoId;
-        const videoBlob = await loadBackgroundVideoBlob(entry.id);
+        // 服务器上已有这份文件（从链接导入 / 转码 / 之前上传过）时不用再传；体积超限的照样先拦下来
         const shareVideoMaxBytes = serverConfig?.limits.shareVideoMaxBytes;
+        const knownSize = entry.blob?.size ?? videoBg.sizeBytes ?? 0;
+        if (entry.serverVideoId && !(shareVideoMaxBytes && knownSize > shareVideoMaxBytes)) {
+          return entry.serverVideoId;
+        }
+        const videoBlob = await loadBackgroundVideoBlob(entry.id);
         if (shareVideoMaxBytes && videoBlob.size > shareVideoMaxBytes) {
           throw new Error(
             `背景视频 ${(videoBlob.size / 1024 / 1024).toFixed(1)} MB，超过分享上限 ${(

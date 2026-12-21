@@ -17,6 +17,7 @@ Express 服务端 (server.ts，Node 22)
   ├─ Suno 分享链接解析与音频下载（含解密、可选 ffmpeg 转码）
   ├─ 分享数据持久化（DATA_DIR/shares/<id>/{meta.json,audio.bin}，视频背景的分享另有 video.bin）
   ├─ 视频背景：分片上传（仅分享 / 转码时）、浏览器播不了的格式用 ffmpeg 转成 MP4
+  ├─ 视频背景「从链接导入」：yt-dlp 把视频网站页面 / 视频直链下载成临时视频（出站连接全部经本机防护代理）
   └─ 临时音频 / 临时视频（TEMP_DIR，6 小时自动清理）
 ```
 
@@ -25,16 +26,16 @@ Express 服务端 (server.ts，Node 22)
 | 路径 | 内容 |
 | --- | --- |
 | `server.ts` | 服务端入口：路由、Gemini 调用与兜底链、Suno 解析、分享存储 |
-| `server/` | 服务端模块：配置、访问控制与限流、熔断账本、安全日志（迁移后新增）；`backgroundVideo.ts` 是视频转码的纯计算（码率预算、ffmpeg 参数） |
-| `src/core/` | 纯逻辑（歌词解析、对齐、均衡换行、双语翻译分批、轮播、背景构图、歌词颜色色板、视频背景的时间映射 / 音量 / 分享白名单、Suno 解析），**前后端共用**，不得引用浏览器全局对象 |
+| `server/` | 服务端模块：配置、访问控制与限流、熔断账本、安全日志（迁移后新增）；`backgroundVideo.ts` 是视频转码的纯计算（码率预算、ffmpeg 参数）；`videoUrlImport.ts` 是视频背景从链接导入（yt-dlp 的参数、输出解析、失败归类、每日流量账本、整个导入流程）；`egressGuard.ts` 是它的出站防护代理（只放行公网地址） |
+| `src/core/` | 纯逻辑（歌词解析、对齐、均衡换行、双语翻译分批、轮播、背景构图、歌词颜色色板、视频背景的时间映射 / 音量 / 分享白名单、视频链接校验、Suno 解析），**前后端共用**，不得引用浏览器全局对象 |
 | `src/renderer/` | Canvas 歌词视频渲染器：预览、分享页与导出共用同一渲染器 |
 | `src/export/` | 浏览器端视频/MP3 导出 |
 | `src/video/` | 视频背景的浏览器端工具：会话内文件登记表（`videoId` → Blob / 分享地址）、探测（时长 / 尺寸 / 首帧 / 是否有音轨）、导出取帧、原音解码与混音 |
 | `src/components/` | React 组件 |
 | `src/api/` | 前端调用服务端的封装（`aiAccess.ts`：AI 访问凭证、`aiFetch`） |
 | `src/hooks/` · `src/audio/` · `src/types/` | React hooks、音频工具与示例歌曲、类型 |
-| `test/fixtures/` | 测试夹具（歌词样例） |
-| `Dockerfile` · `fly.toml` · `deploy/` | 生产镜像；Fly.io 部署配置；容器入口（Volume 权限）、部署与自动回滚（`fly-deploy.sh`）、部署后健康检查、测试分享脚本 |
+| `test/fixtures/` | 测试夹具（歌词样例；`fake-yt-dlp.mjs` 是不联网的假 yt-dlp，链接导入的测试用它） |
+| `Dockerfile` · `fly.toml` · `deploy/` | 生产镜像（含 ffmpeg 与固定版本的 yt-dlp）；Fly.io 部署配置；容器入口（Volume 权限）、部署与自动回滚（`fly-deploy.sh`）、部署后健康检查、测试分享脚本 |
 | `.github/workflows/ci-cd.yml` | CI（job `build-test`）与部署到 Fly.io（job `deploy`） |
 | `docs/reference/aistudio/` | 迁移前 AI Studio 对话中的参考截图（不参与构建） |
 
@@ -50,6 +51,9 @@ Express 服务端 (server.ts，Node 22)
 | GET | `/api/temp-video/:id` | 读取临时视频（支持 Range） | 否 |
 | POST | `/api/video/transcode` | 把已上传的临时视频转成 MP4（H.264 + AAC，体积压到分享上限内），返回 `jobId`；全站同时只转一个 | 否 |
 | GET | `/api/video/transcode/:jobId` | 轮询转码任务（进度、结果的 `serverVideoId`） | 否 |
+| POST | `/api/video/import-url` | 视频背景从链接导入：`{ url }`（视频网站页面或视频直链）→ `jobId`；服务器用 yt-dlp 下载成临时视频。全站同时只下载一个，不与转码同时进行 | 否 |
+| GET | `/api/video/import-url/:jobId` | 轮询导入任务（阶段、进度、结果的 `serverVideoId` / `serverVideoUrl` / `fileName`） | 否 |
+| DELETE | `/api/video/import-url/:jobId` | 取消进行中的导入 | 否 |
 | POST | `/api/import-suno` | 解析 Suno 分享链接并下载音频/封面 | 否 |
 | POST | `/api/align/start` | 发起异步对齐任务（有歌词：对齐；无歌词：先听写再对齐） | 是 |
 | GET | `/api/align/status/:jobId` | 轮询对齐任务 | 否 |
@@ -78,9 +82,9 @@ Express 服务端 (server.ts，Node 22)
 ## 数据存储
 
 - 分享：`$DATA_DIR/shares/<id>/meta.json` + `audio.bin`；背景是视频的分享另有 `video.bin`（meta 里追加 `videoMimeType`）。生产环境 `DATA_DIR=/app/.data`，挂载 Fly Volume `lyricstage_data`（目录结构与原版 `.data` 相同），重新部署、停机唤醒不得清空。
-- 临时音频与临时视频：`$TEMP_DIR`（默认 `$DATA_DIR/temp`），6 小时清理；分片残留 1 小时清理。视频只在生成分享链接或需要服务器转码时才上传，预览与导出用浏览器里的本地文件。
+- 临时音频与临时视频：`$TEMP_DIR`（默认 `$DATA_DIR/temp`），6 小时清理；分片残留 1 小时清理。视频只在生成分享链接或需要服务器转码时才上传，预览与导出用浏览器里的本地文件。从链接导入的视频也先落在这里（下载用的工作目录 `ds_url_<jobId>/` 用完即删），浏览器取回后同样只用本地那一份。
 - 视频背景文件本身不进项目数据：项目里只有一个 `videoId`，文件登记在 `src/video/backgroundVideoStore.ts`（内存，刷新即失效，与项目本身一致）。
-- 用量账本（熔断计数）：`$DATA_DIR/state/`。
+- 用量账本（熔断计数）：`$DATA_DIR/state/`；链接导入的每日流量账本也在这里（`video-url-import.json`）。
 - 前端不使用 IndexedDB；访客自带的 Gemini Key / 邀请码只存在浏览器 sessionStorage（勾选“记住”时 localStorage）。
 
 ## 安全红线
@@ -118,7 +122,8 @@ bun run start                   # 生产启动（NODE_ENV=production，服务 di
   - 导出时原音在浏览器里解码、重采样、按视频时长循环后混进歌曲音轨（`src/video/videoAudio.ts` + `mixLoopedOverlayAudio`）；同步导出的 MP3 始终只有歌曲。
   - 分享：设置走白名单 `sanitizeVideoBackgroundForShare`（前端 `buildSharePayload` 与服务端 `/api/shares` 两处都用它，`videoId` 不随分享保存）；新增随分享保存的视频字段要加进这个函数。
   - 服务端转码是后台任务：用 `activity.beginWork()` 登记，全站同时只转一个，并受磁盘余量保护（`VIDEO_DISK_RESERVE_MB`）。视频相关上限见 README「环境变量」；调高 `SHARE_VIDEO_MAX_MB` / `MAX_VIDEO_UPLOAD_MB` 前先按 MIGRATION.md §12.4 重新估算磁盘与出站流量成本。
-  - 见 `src/core/backgroundVideo.test.ts`、`src/renderer/backgroundVideoLayer.test.ts`、`server/backgroundVideo.test.ts` 与集成测试里的两个 video 用例。
+  - 从链接导入（面板里的「从链接导入」，`POST /api/video/import-url`）：服务器用 yt-dlp 把链接下载成临时视频，浏览器取回成 Blob 后登记进 `backgroundVideoStore`（带上 `serverVideoId`），**此后与本地上传的视频没有任何区别**——不得为链接视频另开预览 / 导出 / 分享的分支，项目与分享数据里也不保存来源链接。链接校验在 `src/core/videoUrl.ts`（前后端共用）；导入流程在 `server/videoUrlImport.ts`。不得绕开的保护：yt-dlp 的出站连接必须全部经 `server/egressGuard.ts`（只放行公网地址，防 SSRF）；子进程环境只能用 `childEnv`（不带任何密钥）；链接作为参数必须放在 `--` 之后；日志不记录链接与标题；任务用 `activity.beginWork()` 登记；每日流量上限 `VIDEO_URL_IMPORT_DAILY_MB` 是成本上限的一部分，调高前先按 MIGRATION.md §14.4 重新估算。yt-dlp 版本固定在 `Dockerfile`（`YTDLP_VERSION` + 两个 SHA-256），升级时三处一起改。
+  - 见 `src/core/backgroundVideo.test.ts`、`src/renderer/backgroundVideoLayer.test.ts`、`server/backgroundVideo.test.ts`、`src/core/videoUrl.test.ts`、`server/egressGuard.test.ts`、`server/videoUrlImport.test.ts` 与集成测试里的 video 用例。
 - 每次改动后跑 `bun run typecheck && bun run test && bun run build`；CI 也跑同样的步骤。
 - 合并进 `main` 即自动部署 live demo（见 `.github/workflows/ci-cd.yml`）；部署后检查失败会自动回滚到上一个成功版本。
 
