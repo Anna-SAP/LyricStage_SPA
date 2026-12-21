@@ -141,6 +141,13 @@ export interface BackgroundVideoSettings {
   hasAudio?: boolean;
   /** 封面帧（小尺寸 JPEG dataUrl）：缩略图、构图面板，以及视频帧尚未就绪时的画面。 */
   posterDataUrl?: string;
+  /**
+   * 用户选定的封面：`coverTimeSec` 是它在视频时间线上的位置（秒），`coverDataUrl` 是那一帧的画面
+   * （JPEG dataUrl，长边 ≤ 1280）。两者成对出现；缺省 = 没选过，未播放时照常显示视频开头。
+   * 歌词 MV 未播放时（歌曲时间在开头）背景画这一帧，导出的视频文件里它是第一帧。
+   */
+  coverTimeSec?: number;
+  coverDataUrl?: string;
   /** 原音处理，缺省 mute。 */
   audioMode?: BackgroundVideoAudioMode;
   /** 保留原音时的音量降低幅度（0–100）：0 = 不降低，100 = 完全消音。缺省 0。 */

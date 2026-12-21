@@ -108,8 +108,14 @@ function imageBackground(patch: { fit?: BackgroundFitMode; focalX?: number; foca
 function drawsOf(
   project: LyricVideoProject,
   frame: [number, number],
-  sources: { video?: CanvasImageSource | null; poster?: CanvasImageSource | null; images?: CanvasImageSource[] },
+  sources: {
+    video?: CanvasImageSource | null;
+    poster?: CanvasImageSource | null;
+    cover?: CanvasImageSource | null;
+    images?: CanvasImageSource[];
+  },
   target: unknown,
+  currentTime = 5,
 ) {
   const { ctx, draws } = createDrawRecordingContext();
   renderLyricVideoFrame({
@@ -117,12 +123,13 @@ function drawsOf(
     width: frame[0],
     height: frame[1],
     project,
-    currentTime: 5,
+    currentTime,
     audioEnergy: 0.3,
     peaks: [],
     backgroundImages: sources.images,
     backgroundImage: sources.poster,
     backgroundVideoFrame: sources.video,
+    backgroundVideoCover: sources.cover,
   });
   return draws.filter((d) => d.source === target).map((d) => d.args);
 }
@@ -201,4 +208,62 @@ test('a video background without any frame yet still renders (dark base, no thro
     }),
   );
   assert.equal(draws.length, 0);
+});
+
+// ---------------------------------------------------------------------------
+// 封面：未播放（歌曲时间在开头）时背景画用户选定的那一帧
+// ---------------------------------------------------------------------------
+
+test('cover: drawn instead of the video frame only while the song has not started', () => {
+  const project = buildProject(videoBackground());
+  const video = fakeVideo();
+  const poster = fakeImage('poster');
+  const cover = fakeImage('cover');
+  const sources = { video, poster, cover };
+
+  // 停在开头：画封面，不画视频帧，也不画首帧兜底图
+  assert.ok(drawsOf(project, [1280, 720], sources, cover, 0).length > 0);
+  assert.equal(drawsOf(project, [1280, 720], sources, video, 0).length, 0);
+  assert.equal(drawsOf(project, [1280, 720], sources, poster, 0).length, 0);
+
+  // 导出：30 fps 时只有第 0 帧是封面，第 1 帧（1/30 秒）起就是视频画面
+  assert.ok(drawsOf(project, [1280, 720], sources, cover, 0 / 30).length > 0);
+  for (const t of [1 / 30, 2 / 30, 0.5, 5, 59.9]) {
+    assert.equal(drawsOf(project, [1280, 720], sources, cover, t).length, 0, `t=${t}`);
+    assert.ok(drawsOf(project, [1280, 720], sources, video, t).length > 0, `t=${t}`);
+  }
+});
+
+test('cover: uses the same framing as the video frame (focus, fit, both aspects)', () => {
+  const cover = fakeImage('cover');
+  const video = fakeVideo();
+  for (const fit of ['cover', 'contain_blur', 'contain_solid'] as const) {
+    for (const frame of FRAMES) {
+      const project = buildProject(videoBackground({ fit, focalX: 0.2, focalY: 0.7 }));
+      const coverDraws = drawsOf(project, frame, { video, cover }, cover, 0);
+      const videoDraws = drawsOf(project, frame, { video, cover }, video, 5);
+      assert.ok(coverDraws.length > 0);
+      // 主体画面（最后一次绘制）落在同一个位置：封面与随后的视频画面不会跳一下
+      assert.deepEqual(coverDraws[coverDraws.length - 1], videoDraws[videoDraws.length - 1], `${fit} ${frame.join('x')}`);
+    }
+  }
+});
+
+test('cover: without one (or before it has loaded) the start looks exactly as before', () => {
+  const project = buildProject(videoBackground());
+  const video = fakeVideo();
+  const poster = fakeImage('poster');
+  const baseline = drawsOf(project, [1280, 720], { video, poster }, video, 0);
+  assert.ok(baseline.length > 0);
+  assert.deepEqual(drawsOf(project, [1280, 720], { video, poster, cover: null }, video, 0), baseline);
+  const loading = { name: 'cover', naturalWidth: 0, naturalHeight: 0, complete: false } as unknown as CanvasImageSource;
+  assert.deepEqual(drawsOf(project, [1280, 720], { video, poster, cover: loading }, video, 0), baseline);
+  assert.equal(drawsOf(project, [1280, 720], { video, poster, cover: loading }, loading, 0).length, 0);
+
+  // 封面只属于视频背景：图片背景不受这个参数影响
+  const image = fakeImage('a');
+  const cover = fakeImage('cover');
+  const imageProject = buildProject(imageBackground());
+  assert.equal(drawsOf(imageProject, [1280, 720], { images: [image], cover }, cover, 0).length, 0);
+  assert.ok(drawsOf(imageProject, [1280, 720], { images: [image], cover }, image, 0).length > 0);
 });

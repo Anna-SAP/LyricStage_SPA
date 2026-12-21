@@ -2,8 +2,18 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   clampAudioReductionPercent,
+  clampVideoCoverTime,
   describeVideoAudio,
+  formatVideoCoverTime,
   formatVideoDuration,
+  getVideoCoverSize,
+  isVideoCoverMoment,
+  MAX_VIDEO_COVER_CHARS,
+  readVideoCover,
+  setVideoCover,
+  VIDEO_COVER_CAPTURE_STEPS,
+  VIDEO_COVER_HOLD_SEC,
+  VIDEO_COVER_LONG_SIDE,
   getLoopedTimeDrift,
   getVideoAudioGain,
   getVideoCropWarning,
@@ -257,4 +267,147 @@ test('small drift is corrected by nudging playback speed, never by more than 8%'
   // 偏差再大也只调 8%（更大的偏差由 shouldResyncVideo 触发 seek）
   assert.equal(getVideoCatchUpRate(0, 0.29, 6), 1.08);
   assert.equal(getVideoCatchUpRate(0.29, 0, 6), 0.92);
+});
+
+// ---------------------------------------------------------------------------
+// 封面
+// ---------------------------------------------------------------------------
+
+const COVER_URL = 'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQ==';
+
+test('cover moment: only the very start of the song; exactly one frame of a 30 fps export', () => {
+  assert.equal(isVideoCoverMoment(0), true);
+  assert.equal(isVideoCoverMoment(0.01), true);
+  assert.equal(isVideoCoverMoment(1 / 30), false);
+  assert.equal(isVideoCoverMoment(1.5), false);
+  assert.equal(isVideoCoverMoment(-0.2), true);
+  assert.equal(isVideoCoverMoment(Number.NaN), true);
+  // 逐帧导出：第 0 帧是封面，之后都不是（24 / 25 / 30 fps）
+  for (const fps of [24, 25, 30]) {
+    const coverFrames = Array.from({ length: fps * 3 }, (_, i) => i / fps).filter(isVideoCoverMoment);
+    assert.deepEqual(coverFrames, [0], `${fps} fps`);
+  }
+  assert.ok(VIDEO_COVER_HOLD_SEC < 1 / 30);
+});
+
+test('cover time is clamped to the video timeline', () => {
+  assert.equal(clampVideoCoverTime(3.14159, 8), 3.142);
+  assert.equal(clampVideoCoverTime(99, 8), 8);
+  assert.equal(clampVideoCoverTime(-1, 8), 0);
+  assert.equal(clampVideoCoverTime(Number.NaN, 8), 0);
+  assert.equal(clampVideoCoverTime('3', 8), 0);
+  // 时长未知时只保证不为负
+  assert.equal(clampVideoCoverTime(12.5, 0), 12.5);
+});
+
+test('readVideoCover: needs a real image data URL within the size limit; otherwise there is no cover', () => {
+  assert.deepEqual(readVideoCover({ coverTimeSec: 3, coverDataUrl: COVER_URL, duration: 8 }), {
+    coverTimeSec: 3,
+    coverDataUrl: COVER_URL,
+  });
+  // 时间缺失 / 越界：仍然有封面（画面才是封面本身），时间夹回时间线内
+  assert.equal(readVideoCover({ coverDataUrl: COVER_URL, duration: 8 })?.coverTimeSec, 0);
+  assert.equal(readVideoCover({ coverTimeSec: 99, coverDataUrl: COVER_URL, duration: 8 })?.coverTimeSec, 8);
+
+  assert.equal(readVideoCover(null), null);
+  assert.equal(readVideoCover({}), null);
+  assert.equal(readVideoCover({ coverTimeSec: 3 }), null);
+  for (const bad of [
+    'https://evil.example/cover.jpg',
+    'javascript:alert(1)',
+    'data:text/html;base64,PHNjcmlwdD4=',
+    'data:image/svg+xml;base64,PHN2Zz4=',
+    'data:image/jpeg;base64,AA" onerror="x',
+    'data:image/jpeg;base64,',
+    42,
+  ]) {
+    assert.equal(readVideoCover({ coverTimeSec: 1, coverDataUrl: bad, duration: 8 }), null, String(bad));
+  }
+  const prefix = 'data:image/jpeg;base64,';
+  const atLimit = prefix + 'A'.repeat(MAX_VIDEO_COVER_CHARS - prefix.length);
+  assert.ok(readVideoCover({ coverTimeSec: 1, coverDataUrl: atLimit, duration: 8 }));
+  assert.equal(readVideoCover({ coverTimeSec: 1, coverDataUrl: `${atLimit}AAAA`, duration: 8 }), null);
+});
+
+test('setVideoCover sets or clears the cover without touching any other setting', () => {
+  const withCover = setVideoCover(VIDEO, { coverTimeSec: 3.5, coverDataUrl: COVER_URL });
+  assert.deepEqual(withCover, { ...VIDEO, coverTimeSec: 3.5, coverDataUrl: COVER_URL });
+  // 换一帧：整体替换
+  const moved = setVideoCover(withCover, { coverTimeSec: 99, coverDataUrl: COVER_URL });
+  assert.equal(moved.coverTimeSec, VIDEO.duration);
+  // 恢复默认：两个字段都不留，其余不变
+  const cleared = setVideoCover(withCover, null);
+  assert.deepEqual(cleared, VIDEO);
+  assert.equal('coverTimeSec' in cleared, false);
+  assert.equal('coverDataUrl' in cleared, false);
+  // 无效的画面 = 清除
+  assert.deepEqual(setVideoCover(withCover, { coverTimeSec: 1, coverDataUrl: 'nope' }), VIDEO);
+  // 不改入参
+  assert.equal('coverDataUrl' in VIDEO, false);
+});
+
+test('share whitelist carries a valid cover and drops an invalid one; old data has none', () => {
+  const shared = sanitizeVideoBackgroundForShare({ ...VIDEO, coverTimeSec: 3.5, coverDataUrl: COVER_URL });
+  assert.equal(shared?.coverTimeSec, 3.5);
+  assert.equal(shared?.coverDataUrl, COVER_URL);
+
+  // 没选过封面（以及这个功能之前生成的分享）：两个字段都不出现
+  const plain = sanitizeVideoBackgroundForShare(VIDEO);
+  assert.ok(plain);
+  assert.equal('coverTimeSec' in plain, false);
+  assert.equal('coverDataUrl' in plain, false);
+
+  // 画面无效时连时间一起丢掉，其他设置照常保留
+  const bad = sanitizeVideoBackgroundForShare({ ...VIDEO, coverTimeSec: 3.5, coverDataUrl: 'https://evil.example/x.jpg' });
+  assert.ok(bad);
+  assert.equal('coverTimeSec' in bad, false);
+  assert.equal('coverDataUrl' in bad, false);
+  assert.equal(bad.audioMode, 'keep');
+
+  // 随分享提交的项目数据也带着封面
+  const project: LyricVideoProject = {
+    title: 't',
+    rawLyrics: '',
+    duration: 20,
+    lines: [],
+    analysis: {
+      directionId: 'nocturne_editorial',
+      moodLabelZh: '',
+      visualRationaleZh: '',
+      bpmEstimate: 90,
+      genreFeelZh: '',
+      songTitleGuess: 't',
+    },
+    timingOffset: 0,
+    createdAt: '2026-12-21T00:00:00.000Z',
+    customBackground: setVideoCover(VIDEO, { coverTimeSec: 3.5, coverDataUrl: COVER_URL }),
+  };
+  const payload = buildSharePayload(project, { serverAudioId: 'audio_1', mimeType: 'audio/mpeg' }, { serverVideoId: 'video_1' });
+  const background = payload.customBackground as BackgroundVideoSettings;
+  assert.equal(background.coverTimeSec, 3.5);
+  assert.equal(background.coverDataUrl, COVER_URL);
+  assert.equal('videoId' in background, false);
+});
+
+test('cover capture size keeps the aspect ratio, never upscales, and the steps only go down', () => {
+  assert.deepEqual(getVideoCoverSize(1920, 1080), { width: 1280, height: 720 });
+  assert.deepEqual(getVideoCoverSize(1080, 1920), { width: 720, height: 1280 });
+  assert.deepEqual(getVideoCoverSize(640, 360), { width: 640, height: 360 });
+  assert.deepEqual(getVideoCoverSize(3840, 2160, 960), { width: 960, height: 540 });
+  assert.deepEqual(getVideoCoverSize(0, 1080), { width: 0, height: 0 });
+  assert.equal(VIDEO_COVER_CAPTURE_STEPS[0].longSide, VIDEO_COVER_LONG_SIDE);
+  for (let i = 1; i < VIDEO_COVER_CAPTURE_STEPS.length; i += 1) {
+    const prev = VIDEO_COVER_CAPTURE_STEPS[i - 1];
+    const step = VIDEO_COVER_CAPTURE_STEPS[i];
+    assert.ok(step.longSide < prev.longSide || step.quality < prev.quality);
+  }
+});
+
+test('cover time label shows hundredths so neighbouring frames can be told apart', () => {
+  assert.equal(formatVideoCoverTime(0), '0:00.00');
+  assert.equal(formatVideoCoverTime(3), '0:03.00');
+  assert.equal(formatVideoCoverTime(3 + 1 / 30), '0:03.03');
+  assert.equal(formatVideoCoverTime(69.81), '1:09.81');
+  assert.equal(formatVideoCoverTime(599.999), '10:00.00');
+  assert.equal(formatVideoCoverTime(Number.NaN), '0:00.00');
 });

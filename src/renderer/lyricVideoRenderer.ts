@@ -17,6 +17,7 @@ import {
   type LyricTextMeasurer,
   type WrappedVisualLine,
 } from '../core/lyricLineLayout';
+import { isVideoCoverMoment } from '../core/backgroundVideo';
 import { applyLyricColor } from '../core/lyricColor';
 import { resolveBilingualDisplayMode, tokenizeLine } from '../core/lyrics';
 import { getEffectiveTitleTranslation, resolveTitleDisplay } from '../core/songTitle';
@@ -54,6 +55,11 @@ export interface RenderFrameParams {
    * （视频的封面帧）；两者都没有时只画底色与遮罩。
    */
   backgroundVideoFrame?: CanvasImageSource | null;
+  /**
+   * 视频背景的封面帧（用户选定的那一帧，见 `coverDataUrl`）。歌曲还没开始播放时
+   * （`isVideoCoverMoment(currentTime)`）背景画它而不是视频帧；没有 / 未就绪时照常画视频帧。
+   */
+  backgroundVideoCover?: CanvasImageSource | null;
 }
 
 let cachedGrainCanvas: HTMLCanvasElement | null = null;
@@ -914,6 +920,7 @@ export function renderLyricVideoFrame({
   backgroundImage,
   backgroundImages,
   backgroundVideoFrame,
+  backgroundVideoCover,
 }: RenderFrameParams): void {
   const baseTheme = getVisualTheme(project.analysis?.directionId);
   const customBg = project.customBackground;
@@ -949,7 +956,12 @@ export function renderLyricVideoFrame({
     const liveFrame =
       backgroundVideoFrame && isImageSourceReady(backgroundVideoFrame) ? backgroundVideoFrame : null;
     const poster = backgroundImage && isImageSourceReady(backgroundImage) ? backgroundImage : null;
-    const frame = liveFrame ?? poster;
+    // 未播放（歌曲时间在开头）：画用户选定的封面帧。构图、遮罩与虚化与视频帧完全相同
+    const cover =
+      backgroundVideoCover && isVideoCoverMoment(currentTime) && isImageSourceReady(backgroundVideoCover)
+        ? backgroundVideoCover
+        : null;
+    const frame = cover ?? liveFrame ?? poster;
     drawImageBackground(
       ctx,
       width,
@@ -961,7 +973,7 @@ export function renderLyricVideoFrame({
       undefined,
       customBg.scrimOpacity,
       customBg.blurPx,
-      Boolean(liveFrame),
+      Boolean(liveFrame) && !cover,
     );
     drawWaveformAndGrain(
       ctx,

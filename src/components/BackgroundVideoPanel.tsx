@@ -9,7 +9,9 @@ import {
   isVideoBackground,
   MAX_VIDEO_BLUR_PX,
   MAX_VIDEO_SCRIM_OPACITY,
+  readVideoCover,
   resolveVideoAudioMode,
+  setVideoCover,
   updateBackgroundVideoFraming,
 } from '../core/backgroundVideo';
 import { describeVideoUrlRejection, parseVideoImportUrl } from '../core/videoUrl';
@@ -25,6 +27,7 @@ import {
 } from '../video/backgroundVideoStore';
 import { probeVideoBlob, UnsupportedVideoError, type VideoProbeResult } from '../video/probeVideo';
 import { BackgroundFramingEditor } from './BackgroundFramingEditor';
+import { VideoCoverPicker } from './VideoCoverPicker';
 
 /** 选文件时不按格式拦：浏览器能解的直接用，解不了的交给服务器转码 */
 const VIDEO_ACCEPT =
@@ -46,6 +49,8 @@ interface BackgroundVideoPanelProps {
   onChange: (next: CustomBackground) => void;
   /** 移除视频后背景回到情绪动态默认，但面板要留在“上传视频”这一页 */
   onRemove: () => void;
+  /** 让预览回到开头并暂停（封面就是那时的画面） */
+  onShowCoverInPreview?: () => void;
 }
 
 export function BackgroundVideoPanel({
@@ -53,6 +58,7 @@ export function BackgroundVideoPanel({
   songDuration,
   onChange,
   onRemove,
+  onShowCoverInPreview,
 }: BackgroundVideoPanelProps) {
   const video = isVideoBackground(customBackground) ? customBackground : null;
   const [busy, setBusy] = useState<{ label: string; ratio?: number } | null>(null);
@@ -105,6 +111,8 @@ export function BackgroundVideoPanel({
       fit: prev?.fit,
       focalX: meta.keepFraming ? prev?.focalX : undefined,
       focalY: meta.keepFraming ? prev?.focalY : undefined,
+      // 封面是某一帧画面：同一段视频（服务器压缩后）沿用，换了视频就回到默认
+      ...(meta.keepFraming && prev ? (readVideoCover({ ...prev, duration: probe.duration }) ?? {}) : {}),
       scrimOpacity: prev?.scrimOpacity ?? prevImage?.scrimOpacity ?? DEFAULT_VIDEO_SCRIM_OPACITY,
       blurPx: prev?.blurPx ?? prevImage?.blurPx ?? 0,
     });
@@ -437,9 +445,9 @@ export function BackgroundVideoPanel({
         <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4">
           <div className="overflow-hidden rounded-lg border border-[#E04F33] bg-[#0A0A0C]" data-testid="bg-video-thumb">
             <div className="relative aspect-video w-full overflow-hidden bg-black/40">
-              {video.posterDataUrl ? (
+              {(video.coverDataUrl ?? video.posterDataUrl) ? (
                 <img
-                  src={video.posterDataUrl}
+                  src={video.coverDataUrl ?? video.posterDataUrl}
                   alt={video.fileName || '背景视频封面'}
                   className={`h-full w-full ${video.fit && video.fit !== 'cover' ? 'object-contain' : 'object-cover'}`}
                   style={
@@ -464,6 +472,18 @@ export function BackgroundVideoPanel({
               </span>
             </div>
           </div>
+          <VideoCoverPicker
+            key={video.videoId || 'background-video'}
+            video={video}
+            src={getBackgroundVideo(video.videoId)?.url ?? null}
+            disabled={Boolean(busy)}
+            onCommit={(cover) => {
+              // 截图是异步的：按最新的背景设置接上（期间可能调过别的滑块）
+              const latest = isVideoBackground(latestRef.current) ? latestRef.current : video;
+              onChange(setVideoCover(latest, cover));
+            }}
+            onShowInPreview={onShowCoverInPreview}
+          />
         </div>
       )}
 

@@ -6,6 +6,7 @@ import {
   getVideoCatchUpRate,
   isVideoBackground,
   mapSongTimeToVideoTime,
+  readVideoCover,
   shouldResyncVideo,
 } from '../core/backgroundVideo';
 import { renderLyricVideoFrame } from '../renderer/lyricVideoRenderer';
@@ -41,6 +42,8 @@ interface ExportVideoBackground {
   blob: Blob;
   duration: number;
   poster: HTMLImageElement | null;
+  /** 用户选定的封面帧：导出文件的第一帧画它 */
+  cover: HTMLImageElement | null;
 }
 
 type InternalExportOptions = VideoExportOptions & {
@@ -266,6 +269,8 @@ async function encodeWebCodecsMp4(
       backgroundImages,
       backgroundImage: videoBackground?.poster ?? undefined,
       backgroundVideoFrame,
+      // 第 0 帧（currentTime = 0）由渲染器画成封面，之后照常是视频画面
+      backgroundVideoCover: videoBackground?.cover ?? undefined,
     });
 
     const timestampUs = Math.round(currentTime * 1_000_000);
@@ -405,6 +410,21 @@ async function exportWithMediaRecorder({
       reject(new Error('浏览器视频录制失败，请重试。'));
     };
 
+    // 录制开始前先把开头那一帧（有封面时就是封面）画上去：录到的第一帧就是它，而不是空白画布
+    renderLyricVideoFrame({
+      ctx,
+      width,
+      height,
+      project,
+      currentTime: 0,
+      audioEnergy: getAudioEnergyAtTime(peaks, duration, 0),
+      peaks,
+      backgroundImages,
+      backgroundImage: videoBackground?.poster ?? undefined,
+      backgroundVideoFrame: realtimeVideo?.video ?? null,
+      backgroundVideoCover: videoBackground?.cover ?? undefined,
+    });
+
     recorder.start(250);
     const startAudioTime = audioCtx.currentTime;
     source.start(0);
@@ -447,6 +467,7 @@ async function exportWithMediaRecorder({
         backgroundImages,
         backgroundImage: videoBackground?.poster ?? undefined,
         backgroundVideoFrame: realtimeVideo?.video ?? null,
+        backgroundVideoCover: videoBackground?.cover ?? undefined,
       });
 
       onProgress?.(Math.min(0.98, clampedTime / duration), '正在实时合成音画视频...');
@@ -484,7 +505,9 @@ export async function exportLyricVideo(options: VideoExportOptions): Promise<Vid
     const blob = await loadBackgroundVideoBlob(customBg.videoId);
     if (options.signal?.aborted) throw abortError();
     const poster = customBg.posterDataUrl ? await loadImageForCanvas(customBg.posterDataUrl) : null;
-    videoBackground = { blob, duration: customBg.duration, poster };
+    const coverUrl = readVideoCover(customBg)?.coverDataUrl;
+    const cover = coverUrl ? await loadImageForCanvas(coverUrl) : null;
+    videoBackground = { blob, duration: customBg.duration, poster, cover };
 
     const gain = getVideoAudioGain(customBg);
     if (gain > 0) {

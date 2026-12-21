@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Play,
   Pause,
@@ -25,6 +25,7 @@ import {
   getVideoCatchUpRate,
   isVideoBackground,
   mapSongTimeToVideoTime,
+  readVideoCover,
   shouldResyncVideo,
 } from '../core/backgroundVideo';
 import {
@@ -204,6 +205,14 @@ export function VideoPlayerStage({
   const [videoPoster] = useLoadedImages(videoBg?.posterDataUrl ? [videoBg.posterDataUrl] : []);
   const videoPosterRef = useRef<HTMLImageElement | null>(null);
   videoPosterRef.current = videoPoster ?? null;
+  // 用户选定的封面帧：未播放（停在开头）时由渲染器画它
+  const videoCoverUrl = useMemo(
+    () => (videoBg ? readVideoCover(videoBg)?.coverDataUrl : undefined),
+    [videoBg?.coverDataUrl, videoBg?.coverTimeSec, videoBg?.duration],
+  );
+  const [videoCover] = useLoadedImages(videoCoverUrl ? [videoCoverUrl] : []);
+  const videoCoverRef = useRef<HTMLImageElement | null>(null);
+  videoCoverRef.current = videoCover ?? null;
   const videoDurationRef = useRef(0);
   videoDurationRef.current = videoDuration;
 
@@ -363,6 +372,7 @@ export function VideoPlayerStage({
         backgroundImages: bgImagesRef.current,
         backgroundImage: videoPosterRef.current,
         backgroundVideoFrame: bgVideoRef.current,
+        backgroundVideoCover: videoCoverRef.current,
       });
       ctx.restore();
 
@@ -379,7 +389,7 @@ export function VideoPlayerStage({
     return () => {
       if (rafId) cancelAnimationFrame(rafId);
     };
-  }, [project, peaks, duration, isPlaying, bgImageVersion, stageAspect, videoPoster]);
+  }, [project, peaks, duration, isPlaying, bgImageVersion, stageAspect, videoPoster, videoCover]);
 
   const togglePlay = async () => {
     const audio = audioRef.current;
@@ -430,6 +440,7 @@ export function VideoPlayerStage({
         backgroundImages: bgImagesRef.current,
         backgroundImage: videoPosterRef.current,
         backgroundVideoFrame: bgVideoRef.current,
+        backgroundVideoCover: videoCoverRef.current,
       });
       ctx.restore();
     }
@@ -1036,6 +1047,11 @@ export function VideoPlayerStage({
             onUpdateProject({ ...project, customBackground: nextBg })
           }
           onClose={() => setBgDrawerOpen(false)}
+          onShowVideoCover={() => {
+            // 封面是未播放时的画面：暂停并回到开头，画面随即就是封面
+            audioRef.current?.pause();
+            handleSeek(0);
+          }}
         />
       )}
 
