@@ -1,8 +1,9 @@
 /**
- * 导出时把视频原音混进歌曲音轨：解码视频里的音轨 → 重采样到歌曲采样率 → 按视频时长循环叠加。
+ * 导出时把视频原音混进歌曲音轨：逐条解码视频里的音轨 → 重采样到歌曲采样率 → 按播放列表的时间线叠加
+ * （每一条只在轮到它的那一段出声，整个列表循环到歌曲结束）。
  */
 import { ALL_FORMATS, AudioBufferSink, BlobSource, Input } from 'mediabunny';
-import { mixLoopedOverlayAudio } from '../core/backgroundVideo';
+import { mixPlaylistItemAudio } from '../core/backgroundVideoPlaylist';
 
 type OfflineCtor = typeof OfflineAudioContext;
 
@@ -84,27 +85,39 @@ export async function decodeVideoAudioTrack(
   }
 }
 
-/** 歌曲 + 循环的视频原音 → 新的 AudioBuffer（长度、声道、采样率与歌曲一致）。 */
-export function mixVideoAudioIntoSong(
-  song: AudioBuffer,
-  videoAudio: AudioBuffer,
-  videoDurationSec: number,
-  gain: number,
-): AudioBuffer {
+/** 把歌曲音轨复制成可以就地混音的声道数据（最多两个声道）。 */
+export function copySongChannels(song: AudioBuffer): Float32Array[] {
   const channels = Math.min(2, song.numberOfChannels || 1);
-  const songData: Float32Array[] = [];
-  for (let ch = 0; ch < channels; ch += 1) songData.push(song.getChannelData(ch));
+  const data: Float32Array[] = [];
+  for (let ch = 0; ch < channels; ch += 1) data.push(new Float32Array(song.getChannelData(ch)));
+  return data;
+}
+
+/**
+ * 把播放列表里某一条视频的原音混进歌曲声道（就地修改 songChannels）。placement 是这一条在音轨上的位置
+ * （见 core/backgroundVideoPlaylist.ts 的 getVideoPlaylistSamplePlan）：每一遍里只在它自己的那一段出声，
+ * 整个列表循环到歌曲结束。
+ */
+export function mixVideoItemAudioIntoSong(
+  songChannels: Float32Array[],
+  videoAudio: AudioBuffer,
+  placement: { offsetSamples: number; itemSamples: number; cycleSamples: number },
+  gain: number,
+): void {
   const overlayData: Float32Array[] = [];
   for (let ch = 0; ch < Math.min(2, videoAudio.numberOfChannels); ch += 1) {
     overlayData.push(videoAudio.getChannelData(ch));
   }
-  const loopLength = Math.max(1, Math.round(videoDurationSec * song.sampleRate));
-  const mixed = mixLoopedOverlayAudio(songData, overlayData, loopLength, gain);
+  mixPlaylistItemAudio(songChannels, overlayData, placement, gain);
+}
+
+/** 混好的声道数据 → 新的 AudioBuffer（长度、采样率与歌曲一致）。 */
+export function buildMixedAudioBuffer(song: AudioBuffer, channels: Float32Array[]): AudioBuffer {
   const out = new AudioBuffer({
     length: song.length,
-    numberOfChannels: channels,
+    numberOfChannels: channels.length,
     sampleRate: song.sampleRate,
   });
-  mixed.forEach((data, ch) => out.copyToChannel(data as Float32Array<ArrayBuffer>, ch));
+  channels.forEach((data, ch) => out.copyToChannel(data as Float32Array<ArrayBuffer>, ch));
   return out;
 }

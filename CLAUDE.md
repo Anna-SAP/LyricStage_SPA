@@ -10,12 +10,12 @@
 
 ```
 浏览器 (React 19 + Vite 8 + Tailwind 4)
-  ├─ 上传/预览/微调/轮播/视频背景/双语显示/渲染/视频导出 —— 全部在浏览器内完成（Canvas + WebCodecs + mp4-muxer + mediabunny + lamejs），不耗 AI token
+  ├─ 上传/预览/微调/轮播/视频背景（播放列表）/双语显示/渲染/视频导出 —— 全部在浏览器内完成（Canvas + WebCodecs + mp4-muxer + mediabunny + lamejs），不耗 AI token
   └─ fetch /api/*
 Express 服务端 (server.ts，Node 22)
   ├─ AI：@google/genai，只在服务端调用 Gemini（对齐 / 自动听写 / 翻译）
   ├─ Suno 分享链接解析与音频下载（含解密、可选 ffmpeg 转码）
-  ├─ 分享数据持久化（DATA_DIR/shares/<id>/{meta.json,audio.bin}，视频背景的分享另有 video.bin）
+  ├─ 分享数据持久化（DATA_DIR/shares/<id>/{meta.json,audio.bin}，视频背景的分享另有 video-<n>.bin，每条视频一个；播放列表之前的旧分享是单个 video.bin）
   ├─ 视频背景：分片上传（仅分享 / 转码时）、浏览器播不了的格式用 ffmpeg 转成 MP4
   ├─ 视频背景「从链接导入」：yt-dlp 把视频网站页面 / 视频直链下载成临时视频（出站连接全部经本机防护代理）
   └─ 临时音频 / 临时视频（TEMP_DIR，6 小时自动清理）
@@ -27,10 +27,10 @@ Express 服务端 (server.ts，Node 22)
 | --- | --- |
 | `server.ts` | 服务端入口：路由、Gemini 调用与兜底链、Suno 解析、分享存储 |
 | `server/` | 服务端模块：配置、访问控制与限流、熔断账本、安全日志（迁移后新增）；`backgroundVideo.ts` 是视频转码的纯计算（码率预算、ffmpeg 参数）；`videoUrlImport.ts` 是视频背景从链接导入（yt-dlp 的参数、输出解析、失败归类、每日流量账本、整个导入流程）；`egressGuard.ts` 是它的出站防护代理（只放行公网地址） |
-| `src/core/` | 纯逻辑（歌词解析、对齐、均衡换行、双语翻译分批、轮播、背景构图、歌词颜色色板、视频背景的时间映射 / 音量 / 分享白名单、视频链接校验、Suno 解析），**前后端共用**，不得引用浏览器全局对象 |
+| `src/core/` | 纯逻辑（歌词解析、对齐、均衡换行、双语翻译分批、轮播、背景构图、歌词颜色色板、视频背景的时间映射 / 音量 / 分享白名单、视频播放列表（`backgroundVideoPlaylist.ts`：歌曲时间 → 第几条第几秒、两个播放槽的分配、列表增删排序、总时长与循环说明、分享额度、按条混音）、视频链接校验、Suno 解析），**前后端共用**，不得引用浏览器全局对象 |
 | `src/renderer/` | Canvas 歌词视频渲染器：预览、分享页与导出共用同一渲染器 |
 | `src/export/` | 浏览器端视频/MP3 导出 |
-| `src/video/` | 视频背景的浏览器端工具：会话内文件登记表（`videoId` → Blob / 分享地址）、探测（时长 / 尺寸 / 首帧 / 是否有音轨）、导出取帧、原音解码与混音 |
+| `src/video/` | 视频背景的浏览器端工具：会话内文件登记表（`videoId` → Blob / 分享地址）、探测（时长 / 尺寸 / 首帧 / 是否有音轨）、播放列表播放器（`videoPlaylistPlayer.ts`：两个 `<video>`，当前条 + 预载下一条）、导出取帧、原音解码与混音 |
 | `src/components/` | React 组件 |
 | `src/api/` | 前端调用服务端的封装（`aiAccess.ts`：AI 访问凭证、`aiFetch`） |
 | `src/hooks/` · `src/audio/` · `src/types/` | React hooks、音频工具与示例歌曲、类型 |
@@ -49,7 +49,7 @@ Express 服务端 (server.ts，Node 22)
 | GET | `/api/temp-audio/:id` | 读取临时音频（支持 Range） | 否 |
 | POST | `/api/upload-video/chunk` | 分片上传视频背景（每片 1 MB base64，必须按序）；只在生成分享链接或需要服务器转码时调用 | 否 |
 | GET | `/api/temp-video/:id` | 读取临时视频（支持 Range） | 否 |
-| POST | `/api/video/transcode` | 把已上传的临时视频转成 MP4（H.264 + AAC，体积压到分享上限内），返回 `jobId`；全站同时只转一个 | 否 |
+| POST | `/api/video/transcode` | 把已上传的临时视频转成 MP4（H.264 + AAC，体积压到分享上限内），返回 `jobId`；全站同时只转一个。可选 `targetBytes`：压到更小（播放列表里每条视频按时长分摊分享总上限），服务端不会让它超过分享总上限 | 否 |
 | GET | `/api/video/transcode/:jobId` | 轮询转码任务（进度、结果的 `serverVideoId`） | 否 |
 | POST | `/api/video/import-url` | 视频背景从链接导入：`{ url }`（视频网站页面或视频直链）→ `jobId`；服务器用 yt-dlp 下载成临时视频。全站同时只下载一个，不与转码同时进行 | 否 |
 | GET | `/api/video/import-url/:jobId` | 轮询导入任务（阶段、进度、结果的 `serverVideoId` / `serverVideoUrl` / `fileName`） | 否 |
@@ -59,10 +59,11 @@ Express 服务端 (server.ts，Node 22)
 | GET | `/api/align/status/:jobId` | 轮询对齐任务 | 否 |
 | POST | `/api/align` | 同步对齐兜底接口 | 是 |
 | POST | `/api/translate-lyrics` | AI 翻译一批歌词（按 lineIndex 对位）；可选 `songTitle` + `translateTitle` 一并翻译歌名，响应带 `titleTranslation`（旧客户端不带这两个字段时行为不变） | 是 |
-| POST | `/api/shares` | 生成分享（视频背景时带 `serverVideoId`，服务端把临时视频另存为 `video.bin`） | 否 |
-| GET | `/api/shares/:id` | 读取分享数据（视频背景的分享多一个 `videoUrl`） | 否 |
+| POST | `/api/shares` | 生成分享（视频背景时带 `serverVideoIds`——与 `customBackground.videos` 按位置一一对应的临时视频 id，服务端逐条另存为 `video-<n>.bin`；旧客户端的单个 `serverVideoId` 仍然接受） | 否 |
+| GET | `/api/shares/:id` | 读取分享数据（视频背景的分享多出 `videoUrls`——与返回的 `customBackground.videos` 按位置一一对应，以及 `videoUrl` = 第一条） | 否 |
 | GET | `/api/shares/:id/audio` | 读取分享音频（支持 Range） | 否 |
-| GET | `/api/shares/:id/video` | 读取分享的视频背景（支持 Range） | 否 |
+| GET | `/api/shares/:id/video/:index` | 读取分享里第 `index` 条背景视频（`video-<index>.bin`，支持 Range） | 否 |
+| GET | `/api/shares/:id/video` | 单个视频的旧路径（= 第 0 条；播放列表之前的分享一直用它，支持 Range） | 否 |
 
 分享链接格式固定为 `/?share=<id>`，`id` 匹配 `^[A-Za-z0-9_-]{6,32}$`。**不得改变此格式与 meta.json 字段含义**，新字段只能追加且必须对旧数据有默认值。
 
@@ -81,9 +82,9 @@ Express 服务端 (server.ts，Node 22)
 
 ## 数据存储
 
-- 分享：`$DATA_DIR/shares/<id>/meta.json` + `audio.bin`；背景是视频的分享另有 `video.bin`（meta 里追加 `videoMimeType`）。生产环境 `DATA_DIR=/app/.data`，挂载 Fly Volume `lyricstage_data`（目录结构与原版 `.data` 相同），重新部署、停机唤醒不得清空。
+- 分享：`$DATA_DIR/shares/<id>/meta.json` + `audio.bin`；背景是视频的分享另有 `video-0.bin`、`video-1.bin`…（每条视频一个，序号 = 播放列表里的位置；meta 里追加 `videoMimeTypes` 数组）。改成播放列表之前的视频分享是单个 `video.bin` + `videoMimeType`，**读取端必须一直认它**（它就是第 0 条）。生产环境 `DATA_DIR=/app/.data`，挂载 Fly Volume `lyricstage_data`（目录结构与原版 `.data` 相同），重新部署、停机唤醒不得清空。
 - 临时音频与临时视频：`$TEMP_DIR`（默认 `$DATA_DIR/temp`），6 小时清理；分片残留 1 小时清理。视频只在生成分享链接或需要服务器转码时才上传，预览与导出用浏览器里的本地文件。从链接导入的视频也先落在这里（下载用的工作目录 `ds_url_<jobId>/` 用完即删），浏览器取回后同样只用本地那一份。
-- 视频背景文件本身不进项目数据：项目里只有一个 `videoId`，文件登记在 `src/video/backgroundVideoStore.ts`（内存，刷新即失效，与项目本身一致）。
+- 视频背景文件本身不进项目数据：项目里每条视频只有一个 `videoId`，文件登记在 `src/video/backgroundVideoStore.ts`（内存，刷新即失效，与项目本身一致）。
 - 用量账本（熔断计数）：`$DATA_DIR/state/`；链接导入的每日流量账本也在这里（`video-url-import.json`）。
 - 前端不使用 IndexedDB；访客自带的 Gemini Key / 邀请码只存在浏览器 sessionStorage（勾选“记住”时 localStorage）。
 
@@ -115,16 +116,20 @@ bun run start                   # 生产启动（NODE_ENV=production，服务 di
 - 中央歌名卡与情绪标签的显示控制（都是项目与分享 meta.json 的追加字段，缺省 = 改动前的画面）：`moodLabel`（用户手动改过的情绪标签；缺省 = 没改过，用 AI 的 `analysis.moodLabelZh`；空字符串 = 清空隐藏）、`showMoodLabel`（缺省 true）、`showTitleCard`（缺省 true；关掉后片头 / 间奏 / 片尾不画大标题、歌名译文、情绪标签、倒计时与圆环，左上角小标题不受影响）、`titleCardPosition`（`top` / `center` / `bottom`，缺省 `center`）。取值与排版集中在 `src/core/titleCard.ts`（`resolveMoodLabel`、`computeTitleCardLayout`），页面信息行与渲染器都走它；三档只平移卡片锚点，卡片内部间距不变。手动编辑不改 `analysis`；同一音频重新对齐时只保留用户改过 / 关掉的情绪标签（`carryOverMoodLabelControls`），没改过的照常用新生成的（见 `src/core/titleCard.test.ts`、`src/renderer/titleDisplay.test.ts`）。
 - 歌词颜色（`lyricColor`，项目与分享 meta.json 的追加字段；缺省 / 不认识的值 = 没选过，字色仍由视觉风格与背景自动决定，画面与改动前逐项相同）：值是预设色板里的 id，不存 RGB。色板、id 校验与四档墨色的换算集中在 `src/core/lyricColor.ts`：选了颜色后 `inkActive` / `inkPast` / `inkFuture` / `inkSecondary` 是同一种颜色的四档浓淡（已唱 / 未唱、当前行 / 相邻行仍靠浓淡区分），歌词、歌名卡、左上角小标题与情绪标签一起换色；背景、声波条与强调色不动。渲染器在画完背景之后调用 `applyLyricColor`，不得在别处单独给歌词上色。**已发布的色板 id 不得改名或删除**（旧分享靠它还原颜色），新颜色只能追加；改色板后 `src/core/lyricColor.test.ts` 的覆盖范围（每档灰底都选得到对比度 ≥ 4.5 的颜色）与层次断言必须仍然通过。分享两端都走 `readLyricColor`（见 `src/renderer/lyricColor.test.ts` 与集成测试里的 lyric colour 用例）。
 - 背景构图（阶段二）：每张背景图的 `focalX` / `focalY`（0–1，缺省 0.5）与 `fit`（`cover` / `contain_blur` / `contain_solid`，缺省 `cover`）存在 `customBackground.images[]` 里；缺字段必须等同原版居中裁切（见 `src/renderer/backgroundLayers.test.ts` 的基线对照测试）。转场的平移 / 缩放 / 透明度作用于整个图层，不得绕开 `drawBackgroundImageLayer` 单独画图。背景面板构图区的「前一张 / 后一张」（含键盘 ← / →，到头不循环）只切换当前调整的是哪一张，不读写背景数据，边界与按键归属判断在 `src/core/backgroundImageNav.ts`；图片超过 12 张时顶部缩略图列表限高并在自身内部滚动，选中项只在列表内滚入可视区，不带动整页（见 `src/core/backgroundImageNav.test.ts`）。
-- 视频背景（`customBackground.type === 'video'`，项目与分享 meta.json 的追加类型；旧数据没有，不受影响）：
-  - 设置字段 `audioMode`（`mute` 去除原音，缺省；`keep` 保留原音）、`audioReductionPercent`（0–100，0 = 原视频音量，100 = 完全消音；增益 = 1 − 百分比 / 100）、`focalX` / `focalY` / `fit`（与背景图同一套构图，缺省居中裁切铺满）、`scrimOpacity` / `blurPx`。取值与换算集中在 `src/core/backgroundVideo.ts`，面板、播放器、导出都走它。
-  - MV 长度始终由歌曲决定：视频比歌曲短就循环（原音跟着循环），比歌曲长只用到歌曲结束（`mapSongTimeToVideoTime`）。
-  - 视频帧必须经 `renderLyricVideoFrame` 的 `backgroundVideoFrame` 进入画面，由 `drawImageBackground` / `drawBackgroundImageLayer` 按构图绘制，不得绕开渲染器单独画；预览与分享页给的是跟随歌曲时间的 `<video>`，导出给的是按帧解码的画面（`src/video/videoFrameProvider.ts`，解不了时退回 `<video>` 逐帧 seek），帧未就绪时用首帧封面 `posterDataUrl` 兜底。
-  - 封面（面板里视频缩略图右侧的「视频封面」）：`coverTimeSec`（所选那一帧在视频时间线上的位置，秒）+ `coverDataUrl`（那一帧的画面，JPEG dataUrl，长边 ≤ 1280，长度 ≤ `MAX_VIDEO_COVER_CHARS`），两个字段成对追加在视频背景设置里；缺省 = 没选过，画面与改动前逐项相同（开头就是视频的开头）。封面是歌词 MV 未播放时的画面，也是导出视频的第一帧：**只由渲染器决定何时画它**——歌曲时间还在开头（`isVideoCoverMoment`，短于 30 fps 的一帧）时，`renderLyricVideoFrame` 用 `backgroundVideoCover` 代替视频帧，仍经 `drawImageBackground` 按同一套构图 / 遮罩 / 虚化绘制，歌名卡等叠加内容照常。预览、分享页、导出预览与两条导出路径都只是把这张图交给渲染器，不得在别处判断「该不该显示封面」。读写与校验走 `readVideoCover` / `setVideoCover`（`src/core/backgroundVideo.ts`），截帧在 `src/video/videoCover.ts`；本地上传与从链接导入的视频没有区别。换了视频封面回到默认，同一段视频经服务器压缩后沿用。
-  - 导出时原音在浏览器里解码、重采样、按视频时长循环后混进歌曲音轨（`src/video/videoAudio.ts` + `mixLoopedOverlayAudio`）；同步导出的 MP3 始终只有歌曲。
-  - 分享：设置走白名单 `sanitizeVideoBackgroundForShare`（前端 `buildSharePayload` 与服务端 `/api/shares` 两处都用它，`videoId` 不随分享保存）；新增随分享保存的视频字段要加进这个函数。
-  - 服务端转码是后台任务：用 `activity.beginWork()` 登记，全站同时只转一个，并受磁盘余量保护（`VIDEO_DISK_RESERVE_MB`）。视频相关上限见 README「环境变量」；调高 `SHARE_VIDEO_MAX_MB` / `MAX_VIDEO_UPLOAD_MB` 前先按 MIGRATION.md §12.4 重新估算磁盘与出站流量成本。
+- 视频背景（`customBackground.type === 'video'`，项目与分享 meta.json 的追加类型；旧数据没有，不受影响）是一个**播放列表**，参照图片轮播的 `images` 数组：
+  - 数据：`customBackground.videos[]`（按播放顺序），每一条有自己的 `id`（列表内的身份，选中 / 排序 / 删除用）、`videoId`（会话内的文件句柄）、时长 / 尺寸 / 体积 / 首帧小图，以及**逐条**的设置：`audioMode`（`mute` 去除原音，缺省；`keep` 保留原音）、`audioReductionPercent`（0–100，0 = 原视频音量，100 = 完全消音；增益 = 1 − 百分比 / 100）、`focalX` / `focalY` / `fit`（与背景图同一套构图，缺省居中裁切铺满）、封面 `coverTimeSec` / `coverDataUrl`。`scrimOpacity` / `blurPx` 写在背景这一层，**全部视频共用**（与图片轮播一致：硬切时歌词的对比度不会跳）。取值与换算集中在 `src/core/backgroundVideo.ts`，面板、播放器、导出都走它。
+  - 旧数据（改成播放列表之前的项目与分享）没有 `videos`，各项设置直接写在背景这一层：**一律经 `getBackgroundVideos` 读取**，它把旧数据当成只有一条的列表，显示与以前逐项相同（见基线对照测试）。不得在别处直接读 `customBackground.duration` / `.videoId` 这类旧字段；写回时用 `buildVideoBackground` / `patchBackgroundVideos`，只写列表形式。
+  - 播放规则（预览、分享页、导出三处同一个函数 `mapSongTimeToVideoPlaylist`，seek 到任意时刻由它算出第几条第几秒）：按列表顺序依次播放，条与条之间直接硬切、不做转场；每一条自己不循环；列表总时长短于歌曲时整表从头循环（原音跟着循环），长于歌曲时在歌曲结束处截断。MV 长度始终由歌曲决定。只有一条时结果与原来的 `mapSongTimeToVideoTime` 逐位相同。
+  - 内存：多条视频不全部常驻解码。预览、分享页与实时录制只用两个 `<video>`（`src/video/videoPlaylistPlayer.ts`：当前条 + 预载的下一条，槽位分配是纯函数 `planVideoPlaylistSlots`）；逐帧导出同一时间最多开两个解码器（`createPlaylistFrameSource`）；原音一条一条解码、混完即释放。不得改成每条视频各开一个 `<video>` / 解码器。
+  - 视频帧必须经 `renderLyricVideoFrame` 进入画面：调用方按列表位置给出 `backgroundVideoFrames[]`（没准备好的位置留空）与首帧小图 `backgroundVideoPosters[]`，**该画第几条由渲染器按歌曲时间自己决定**，再由 `drawImageBackground` / `drawBackgroundImageLayer` 按那一条的构图绘制，不得绕开渲染器单独画；这一条的帧未就绪时用它自己的首帧小图兜底，不会画成相邻条的画面。
+  - 封面（面板里「视频封面」）：每条视频都可以选一帧（`coverTimeSec` + `coverDataUrl`，JPEG dataUrl，长边 ≤ 1280，长度 ≤ `MAX_VIDEO_COVER_CHARS`，两个字段成对；缺省 = 没选过）。**整个背景的封面取列表第一条的**（`getVideoBackgroundCover`），规则与单条视频时相同：它是歌词 MV 未播放时的画面，也是导出视频的第一帧，**只由渲染器决定何时画它**——歌曲时间还在开头（`isVideoCoverMoment`，短于 30 fps 的一帧）时用 `backgroundVideoCover` 代替视频帧，仍经 `drawImageBackground` 按第一条的构图 / 遮罩 / 虚化绘制，歌名卡等叠加内容照常；整表循环回到第一条时不再出现。其余各条的封面只是列表缩略图（把它排到第一位就生效）。读写与校验走 `readVideoCover` / `setVideoCover`，截帧在 `src/video/videoCover.ts`。同一段视频经服务器压缩后沿用封面。
+  - 面板（`BackgroundVideoPanel`）：添加是**追加**（本地多选 / 逐条粘贴链接），不替换已有的；一次处理多个文件时逐个进行，单个失败只记在逐条的失败列表里，不影响其余。列表操作（追加、删除、排序、删除后选中谁、总时长与「循环 N 遍」）都是 `src/core/backgroundVideoPlaylist.ts` 里的纯函数。视频文件的释放集中在 `App.tsx`（比较前后两份 `videoId` 集合），面板与抽屉不得自己释放。
+  - 导出时保留原音的各条在浏览器里逐条解码、重采样，按它在列表时间线上的位置（整表循环）混进歌曲音轨（`src/video/videoAudio.ts` + `mixPlaylistItemAudio` / `getVideoPlaylistSamplePlan`）；同步导出的 MP3 始终只有歌曲。
+  - 分享：设置走白名单 `sanitizeVideoBackgroundForShare`（前端 `buildSharePayload` 与服务端 `/api/shares` 两处都用它；输出一律是列表形式，`videoId` 不随分享保存，封面只保留第一条的）；新增随分享保存的视频字段要加进这个函数。视频文件逐条上传，服务端按列表顺序存成 `video-<n>.bin`、按序号读取；某一条的文件丢失时读取端跳过那一条，全丢了才退回默认背景。
+  - 上限（界面上明示，超限拒绝并提示）：条数 `SHARE_VIDEO_MAX_COUNT`（缺省 8，硬上限 `MAX_VIDEO_PLAYLIST_ITEMS` = 20；添加时与生成分享时都检查）；体积 `SHARE_VIDEO_MAX_MB` 是**一个分享里全部视频合计**的上限（缺省 30 MB，生成分享时前端预检 + 服务端 413；预览与导出不受合计体积限制）。合计超限时面板提供「由服务器压缩」：每条按时长占比分到一份体积（`getVideoShareBudgets`），超出份额的逐条转码（`targetBytes`）。**不得把 `SHARE_VIDEO_MAX_MB` 改成按单条计**——那会让单个分享占用的 Volume 成倍增加。
+  - 服务端转码是后台任务：用 `activity.beginWork()` 登记，全站同时只转一个，并受磁盘余量保护（`VIDEO_DISK_RESERVE_MB`）。视频相关上限见 README「环境变量」；调高 `SHARE_VIDEO_MAX_MB` / `MAX_VIDEO_UPLOAD_MB` 前先按 MIGRATION.md §12.4 重新估算磁盘与出站流量成本（`SHARE_VIDEO_MAX_COUNT` 只影响条数，不影响这两项）。
   - 从链接导入（面板里的「从链接导入」，`POST /api/video/import-url`）：服务器用 yt-dlp 把链接下载成临时视频，浏览器取回成 Blob 后登记进 `backgroundVideoStore`（带上 `serverVideoId`），**此后与本地上传的视频没有任何区别**——不得为链接视频另开预览 / 导出 / 分享的分支，项目与分享数据里也不保存来源链接。链接校验在 `src/core/videoUrl.ts`（前后端共用）；导入流程在 `server/videoUrlImport.ts`。不得绕开的保护：yt-dlp 的出站连接必须全部经 `server/egressGuard.ts`（只放行公网地址，防 SSRF）；子进程环境只能用 `childEnv`（不带任何密钥）；链接作为参数必须放在 `--` 之后；日志不记录链接与标题；任务用 `activity.beginWork()` 登记；每日流量上限 `VIDEO_URL_IMPORT_DAILY_MB` 是成本上限的一部分，调高前先按 MIGRATION.md §14.4 重新估算。yt-dlp 版本固定在 `Dockerfile`（`YTDLP_VERSION` + 两个 SHA-256），升级时三处一起改。
-  - 见 `src/core/backgroundVideo.test.ts`、`src/renderer/backgroundVideoLayer.test.ts`、`server/backgroundVideo.test.ts`、`src/core/videoUrl.test.ts`、`server/egressGuard.test.ts`、`server/videoUrlImport.test.ts` 与集成测试里的 video 用例（封面：前两个文件里的 cover 用例与集成测试的 chosen cover 用例）。
+  - 见 `src/core/backgroundVideo.test.ts`、`src/core/backgroundVideoPlaylist.test.ts`、`src/renderer/backgroundVideoLayer.test.ts`、`server/backgroundVideo.test.ts`、`src/core/videoUrl.test.ts`、`server/egressGuard.test.ts`、`server/videoUrlImport.test.ts` 与集成测试里的 video 用例（封面：cover 用例与集成测试的 chosen cover 用例；播放列表：playlist 用例，含「改成播放列表之前的分享照常打开」）。
 - 每次改动后跑 `bun run typecheck && bun run test && bun run build`；CI 也跑同样的步骤。
 - 合并进 `main` 即自动部署 live demo（见 `.github/workflows/ci-cd.yml`）；部署后检查失败会自动回滚到上一个成功版本。
 

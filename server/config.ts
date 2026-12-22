@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { DEFAULT_VIDEO_PLAYLIST_MAX_ITEMS, MAX_VIDEO_PLAYLIST_ITEMS } from '../src/core/backgroundVideo.ts';
 import { parseUpstreamProxy } from './egressGuard.ts';
 
 /**
@@ -40,8 +41,10 @@ export interface LimitConfig {
   jsonBodyLimitBytes: number;
   /** 视频背景：上传到服务端（转码源文件）的单个文件上限 */
   maxVideoUploadBytes: number;
-  /** 视频背景：随分享保存的视频文件上限（也是转码输出的目标体积上限） */
+  /** 视频背景：一个分享里全部视频文件合计的上限（也是转码输出的目标体积上限） */
   shareVideoMaxBytes: number;
+  /** 视频背景：播放列表最多几条（一个分享最多保存几个视频文件） */
+  shareVideoMaxCount: number;
   videoChunksPerIpPerHour: number;
   videoTranscodesPerIpPerHour: number;
   /** 接收视频（上传 / 转码 / 分享）后数据盘至少要剩下的空间，保证普通分享与临时音频还有地方写 */
@@ -261,6 +264,12 @@ export function loadConfig(env: Env = process.env, cwd: string = process.cwd()):
       shareVideoMaxBytes: Math.round(
         readNumber(env, 'SHARE_VIDEO_MAX_MB', 30, warnings, { min: 1, max: 200 }) * 1024 * 1024,
       ),
+      shareVideoMaxCount: Math.round(
+        readNumber(env, 'SHARE_VIDEO_MAX_COUNT', DEFAULT_VIDEO_PLAYLIST_MAX_ITEMS, warnings, {
+          min: 1,
+          max: MAX_VIDEO_PLAYLIST_ITEMS,
+        }),
+      ),
       videoChunksPerIpPerHour: readNumber(env, 'VIDEO_UPLOAD_CHUNKS_PER_IP_PER_HOUR', 400, warnings, { min: 10 }),
       videoTranscodesPerIpPerHour: readNumber(env, 'VIDEO_TRANSCODE_PER_IP_PER_HOUR', 6, warnings, { min: 1 }),
       videoDiskReserveBytes: Math.round(
@@ -324,6 +333,7 @@ export function publicConfig(config: ServerConfig, runtime: { ffmpeg?: boolean; 
       maxVideoUploadBytes: config.limits.maxVideoUploadBytes,
       shareVideoMaxMb: Math.round((config.limits.shareVideoMaxBytes / 1024 / 1024) * 10) / 10,
       shareVideoMaxBytes: config.limits.shareVideoMaxBytes,
+      shareVideoMaxCount: config.limits.shareVideoMaxCount,
       videoUrlMaxMinutes: Math.round((config.limits.videoUrlMaxSeconds / 60) * 10) / 10,
       aiPerIpPerHour: config.limits.aiPerIpPerHour,
       aiPerCodePerDay: config.limits.aiPerCodePerDay,

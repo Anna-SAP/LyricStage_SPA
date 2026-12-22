@@ -120,6 +120,15 @@ export function planVideoTranscode(input: {
 }
 
 /**
+ * 转码输出的体积上限：客户端可以要求压得更小（播放列表里每条视频按时长分摊分享的总上限），
+ * 但不能超过站点上限；没给 / 给的不是正数时就用站点上限。
+ */
+export function resolveTranscodeTargetBytes(requested: unknown, maxBytes: number): number {
+  if (typeof requested !== 'number' || !Number.isFinite(requested) || requested <= 0) return maxBytes;
+  return Math.min(maxBytes, Math.floor(requested));
+}
+
+/**
  * 统一转成浏览器都能播、也都能导出的 MP4：H.264（yuv420p）+ AAC，长边不超过 1280、不放大，
  * 最多 30fps，2 秒一个关键帧（循环回到开头与对时 seek 更快），moov 前置便于边下边播。
  */

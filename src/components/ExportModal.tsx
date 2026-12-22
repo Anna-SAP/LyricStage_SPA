@@ -8,13 +8,14 @@ import {
   updateBackgroundImageFraming,
 } from '../core/backgroundFraming';
 import {
+  getBackgroundVideos,
   getVideoAudioGain,
+  getVideoBackgroundCover,
   getVideoCropWarning,
   isVideoBackground,
-  mapSongTimeToVideoTime,
-  readVideoCover,
   updateBackgroundVideoFraming,
 } from '../core/backgroundVideo';
+import { mapSongTimeToVideoPlaylist } from '../core/backgroundVideoPlaylist';
 import type { AudioExportResult } from '../export/audioMp3Exporter';
 import type { VideoExportResult } from '../export/videoExporter';
 import { useLoadedImages } from '../hooks/useLoadedImages';
@@ -40,7 +41,8 @@ function formatSeconds(t: number): string {
 }
 
 /**
- * 预览用的视频背景帧：一个不进页面的静音 <video>，跟着预览时间点 seek 到对应画面。
+ * 预览用的视频背景帧：一个不进页面的静音 <video>，装的是预览时间点所在的那一条视频（src），
+ * 跟着预览时间点 seek 到它自己时间轴上的对应画面（videoTime）。
  * 返回值里的 version 在画面就绪 / seek 完成时递增，用来触发重画。
  */
 function usePreviewVideoFrame(src: string | null, videoTime: number) {
@@ -105,16 +107,20 @@ function ExportFramePreview({
   const duration = Math.max(0.1, project.duration);
 
   const videoBg = isVideoBackground(project.customBackground) ? project.customBackground : null;
-  const videoSrc = videoBg ? (getBackgroundVideo(videoBg.videoId)?.url ?? null) : null;
+  // 播放列表：预览时间点落在第几条、那一条的第几秒，与导出逐帧用的是同一个映射
+  const videoItems = getBackgroundVideos(project.customBackground);
+  const videoPos = mapSongTimeToVideoPlaylist(
+    time,
+    videoItems.map((item) => item.duration),
+  );
+  const videoIndex = videoPos?.index ?? 0;
+  const videoSrc = videoBg ? (getBackgroundVideo(videoItems[videoIndex]?.videoId)?.url ?? null) : null;
   const videoCoverUrl = useMemo(
-    () => (videoBg ? readVideoCover(videoBg)?.coverDataUrl : undefined),
-    [videoBg?.coverDataUrl, videoBg?.coverTimeSec, videoBg?.duration],
+    () => getVideoBackgroundCover(project.customBackground)?.coverDataUrl,
+    [videoItems[0]?.coverDataUrl, videoItems[0]?.coverTimeSec, videoItems[0]?.duration],
   );
   const [videoCover] = useLoadedImages(videoCoverUrl ? [videoCoverUrl] : []);
-  const { videoRef, version: videoVersion } = usePreviewVideoFrame(
-    videoSrc,
-    videoBg ? mapSongTimeToVideoTime(time, videoBg.duration) : 0,
-  );
+  const { videoRef, version: videoVersion } = usePreviewVideoFrame(videoSrc, videoPos?.videoTime ?? 0);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -132,13 +138,16 @@ function ExportFramePreview({
       audioEnergy: getAudioEnergyAtTime(peaks, duration, time),
       peaks,
       backgroundImages: images,
-      // 视频背景：images[0] 是首帧封面，视频帧就绪前先用它
-      backgroundImage: videoBg ? (images[0] ?? null) : undefined,
-      backgroundVideoFrame: videoBg ? videoRef.current : undefined,
+      // 视频背景：images 是各条的首帧小图（下标 = 列表序号），视频帧就绪前先用它；
+      // 预览只开一个 <video>，装的是预览时间点所在的那一条（换到另一条时上面的 hook 已经先换好了）
+      backgroundVideoPosters: videoBg ? images : undefined,
+      backgroundVideoFrames: videoBg
+        ? videoItems.map((_, i) => (i === videoIndex ? videoRef.current : null))
+        : undefined,
       // 拖到开头时看到的就是导出文件的第一帧：用户选定的封面
       backgroundVideoCover: videoBg ? videoCover : undefined,
     });
-  }, [project, peaks, images, videoCover, time, frame.width, frame.height, duration, videoBg, videoRef, videoVersion]);
+  }, [project, peaks, images, videoCover, time, frame.width, frame.height, duration, videoBg, videoRef, videoVersion, videoSrc]);
 
   return (
     <div className="space-y-2">
@@ -212,9 +221,11 @@ export function ExportModal({
 }: ExportModalProps) {
   const bgItems = open && project ? normalizeBackgroundImages(project.customBackground) : [];
   const videoBg = open && project && isVideoBackground(project.customBackground) ? project.customBackground : null;
-  // 视频背景没有图片列表：预览用它的首帧封面兜底
+  // 视频背景没有图片列表：预览用各条视频的首帧小图兜底（下标 = 播放列表里的序号）
   const bgImages = useLoadedImages(
-    videoBg ? (videoBg.posterDataUrl ? [videoBg.posterDataUrl] : []) : bgItems.map((item) => item.dataUrl),
+    videoBg
+      ? getBackgroundVideos(videoBg).map((item) => item.posterDataUrl ?? '')
+      : bgItems.map((item) => item.dataUrl),
   );
 
   if (!open) return null;
@@ -229,8 +240,9 @@ export function ExportModal({
         )
       : [];
   const aspectName = aspect === '9:16' ? '9:16 竖屏' : '16:9 横屏';
-  const videoCropFraction = project && showPreview ? getVideoCropWarning(project.customBackground, aspect) : null;
-  const keepsVideoAudio = Boolean(videoBg) && getVideoAudioGain(videoBg) > 0;
+  const videoCropWarning = project && showPreview ? getVideoCropWarning(project.customBackground, aspect) : null;
+  const videoCount = getBackgroundVideos(videoBg).length;
+  const keepsVideoAudio = getBackgroundVideos(videoBg).some((item) => getVideoAudioGain(item) > 0);
 
   const percent = Math.round(progress * 100);
 
@@ -350,7 +362,7 @@ export function ExportModal({
               </div>
             )}
 
-            {project && videoBg && videoCropFraction !== null && (
+            {project && videoBg && videoCropWarning !== null && (
               <div
                 role="alert"
                 data-testid="export-video-crop-warning"
@@ -360,7 +372,11 @@ export function ExportModal({
                   <TriangleAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
                   <div className="space-y-1">
                     <div>
-                      {aspectName}下背景视频会被裁掉 {Math.round(videoCropFraction * 100)}%，画面主体可能出框。
+                      {videoCount > 1
+                        ? `${aspectName}下有 ${videoCropWarning.itemIds.length} 条背景视频会被裁掉较多（最多 ${Math.round(
+                            videoCropWarning.cropFraction * 100,
+                          )}%），画面主体可能出框。`
+                        : `${aspectName}下背景视频会被裁掉 ${Math.round(videoCropWarning.cropFraction * 100)}%，画面主体可能出框。`}
                     </div>
                     <div className="text-amber-200/70">
                       可在“更换背景”里拖动焦点，或改用模糊填充完整保留整个视频画面。
@@ -374,7 +390,9 @@ export function ExportModal({
                       onClick={() =>
                         onUpdateProject({
                           ...project,
-                          customBackground: updateBackgroundVideoFraming(videoBg, { fit: 'contain_blur' }),
+                          customBackground: updateBackgroundVideoFraming(videoBg, videoCropWarning.itemIds, {
+                            fit: 'contain_blur',
+                          }),
                         })
                       }
                       className="rounded-lg bg-amber-500/90 px-3 py-1.5 text-xs font-semibold text-[#1A1206] hover:bg-amber-400 cursor-pointer"

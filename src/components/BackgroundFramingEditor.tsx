@@ -138,7 +138,7 @@ export function BackgroundFramingEditor({
   onApplyFitToAll,
   onNavigate,
 }: {
-  /** image：背景图（缺省）；video：视频背景，item.dataUrl 是视频的封面帧 */
+  /** image：背景图（缺省）；video：视频背景播放列表里的一条，item.dataUrl 是它的首帧小图 */
   kind?: 'image' | 'video';
   item: BackgroundImageItem;
   index: number;
@@ -147,12 +147,14 @@ export function BackgroundFramingEditor({
   blurPx: number;
   /** 修改当前这一张（或这个视频）的焦点 / 填充方式 */
   onCommit: (patch: FramingPatch) => void;
-  /** 把填充方式应用到全部图片（多图时才有） */
+  /** 把填充方式应用到全部图片 / 全部视频（多于一项时才有） */
   onApplyFitToAll?: (fit: BackgroundFitMode) => void;
   /** 切到第 nextIndex 张（从 0 开始）来调构图；只换当前调整对象，不改任何背景数据 */
   onNavigate?: (nextIndex: number) => void;
 }) {
   const isVideo = kind === 'video';
+  // 视频背景是播放列表：导航与提示里说“条”，背景图说“张”
+  const unit = isVideo ? '条' : '张';
   const image = useDecodedImage(item.dataUrl);
   const padRef = useRef<HTMLDivElement | null>(null);
   const framing = resolveImageFraming(item);
@@ -208,7 +210,7 @@ export function BackgroundFramingEditor({
           <h3 className="flex items-center gap-1.5 text-xs font-semibold text-[#F4F2ED]">
             <Crosshair className="h-3.5 w-3.5 text-[#E04F33]" />
             <span className="truncate">
-              {isVideo ? `构图 · ${labelName}` : `构图 · #${index + 1} ${labelName}`}
+              {isVideo && imageCount <= 1 ? `构图 · ${labelName}` : `构图 · #${index + 1} ${labelName}`}
             </span>
           </h3>
           <p className="mt-0.5 text-[11px] text-[#A1A1AA]">
@@ -313,7 +315,7 @@ export function BackgroundFramingEditor({
 
           {nav.count > 1 && (
             <nav
-              aria-label="切换要调整构图的图片"
+              aria-label={isVideo ? '切换要调整构图的视频' : '切换要调整构图的图片'}
               data-testid="bg-framing-nav"
               className="flex items-center justify-center gap-3"
             >
@@ -323,17 +325,17 @@ export function BackgroundFramingEditor({
                 data-testid="bg-framing-prev"
                 aria-disabled={!nav.canPrev}
                 aria-keyshortcuts="ArrowLeft"
-                title={nav.canPrev ? '前一张（键盘 ←）' : '已经是第一张'}
+                title={nav.canPrev ? `前一${unit}（键盘 ←）` : `已经是第一${unit}`}
                 onClick={() => navigate(-1)}
                 className={NAV_BUTTON_CLASS}
               >
                 <ArrowLeft className="h-3.5 w-3.5" />
-                <span>前一张</span>
+                <span>前一{unit}</span>
               </button>
               <span
                 data-testid="bg-framing-counter"
                 aria-live="polite"
-                aria-label={`第 ${nav.position} 张，共 ${nav.count} 张`}
+                aria-label={`第 ${nav.position} ${unit}，共 ${nav.count} ${unit}`}
                 className="min-w-[4.5rem] text-center font-mono text-xs tabular-nums text-[#F4F2ED]"
               >
                 #{nav.position} / {nav.count}
@@ -343,11 +345,11 @@ export function BackgroundFramingEditor({
                 data-testid="bg-framing-next"
                 aria-disabled={!nav.canNext}
                 aria-keyshortcuts="ArrowRight"
-                title={nav.canNext ? '后一张（键盘 →）' : '已经是最后一张'}
+                title={nav.canNext ? `后一${unit}（键盘 →）` : `已经是最后一${unit}`}
                 onClick={() => navigate(1)}
                 className={NAV_BUTTON_CLASS}
               >
-                <span>后一张</span>
+                <span>后一{unit}</span>
                 <ArrowRight className="h-3.5 w-3.5" />
               </button>
             </nav>
@@ -371,7 +373,7 @@ export function BackgroundFramingEditor({
                 onClick={() => onApplyFitToAll(framing.fit)}
                 className="rounded border border-white/10 px-2 py-0.5 text-[#D4D4D8] hover:bg-white/5 cursor-pointer"
               >
-                “{FIT_MODE_OPTIONS.find((o) => o.id === framing.fit)?.label}”应用到全部 {imageCount} 张
+                “{FIT_MODE_OPTIONS.find((o) => o.id === framing.fit)?.label}”应用到全部 {imageCount} {unit}
               </button>
             )}
           </div>

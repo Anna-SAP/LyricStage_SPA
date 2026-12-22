@@ -7,6 +7,7 @@ import {
   parseFfprobeJson,
   planVideoTranscode,
   playableVideoMimeType,
+  resolveTranscodeTargetBytes,
   transcodedFileName,
 } from './backgroundVideo.ts';
 
@@ -78,6 +79,32 @@ test('transcode budget fits the share limit; long videos get a lower bitrate, ve
 
   const silent = planVideoTranscode({ durationSec: 5, fps: null, hasAudio: false, maxBytes: 30 * MB });
   assert.ok(silent.ok && silent.audioKbps === 0 && silent.limitFps === true);
+});
+
+test('transcode target: a playlist item may ask for less than the site limit, never for more', () => {
+  const MB = 1024 * 1024;
+  assert.equal(resolveTranscodeTargetBytes(undefined, 30 * MB), 30 * MB);
+  assert.equal(resolveTranscodeTargetBytes(10 * MB, 30 * MB), 10 * MB);
+  assert.equal(resolveTranscodeTargetBytes(10.7 * MB + 0.5, 30 * MB), Math.floor(10.7 * MB + 0.5));
+  assert.equal(resolveTranscodeTargetBytes(300 * MB, 30 * MB), 30 * MB);
+  for (const bad of [0, -5, Number.NaN, Number.POSITIVE_INFINITY, '5000000', null, {}]) {
+    assert.equal(resolveTranscodeTargetBytes(bad, 30 * MB), 30 * MB, String(bad));
+  }
+  // 三条视频按时长分摊 30 MB：每条按自己的份额算码率，合计仍在 30 MB 内
+  const durations = [60, 120, 180];
+  const total = durations.reduce((a, b) => a + b, 0);
+  let bytes = 0;
+  for (const d of durations) {
+    const plan = planVideoTranscode({
+      durationSec: d,
+      fps: 30,
+      hasAudio: true,
+      maxBytes: resolveTranscodeTargetBytes((30 * MB * d) / total, 30 * MB),
+    });
+    assert.ok(plan.ok);
+    if (plan.ok) bytes += ((plan.videoKbps + plan.audioKbps) * 1000 * d) / 8;
+  }
+  assert.ok(bytes <= 30 * MB);
 });
 
 test('ffmpeg arguments: H.264 + AAC MP4, capped size / fps / bitrate, no shell interpolation', () => {

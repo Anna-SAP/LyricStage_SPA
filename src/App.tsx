@@ -16,7 +16,13 @@ import { buildSampleProject } from './audio/sampleSong';
 import { TopBar } from './components/TopBar';
 import { UploadStage } from './components/UploadStage';
 import { applyAlignmentResponse } from './core/alignment';
-import { isVideoBackground } from './core/backgroundVideo';
+import {
+  buildVideoBackground,
+  DEFAULT_VIDEO_PLAYLIST_MAX_ITEMS,
+  getBackgroundVideos,
+  isVideoBackground,
+} from './core/backgroundVideo';
+import { getVideoShareUsage } from './core/backgroundVideoPlaylist';
 import { readLyricColor } from './core/lyricColor';
 import { normalizeLyricPosition } from './core/lyricPosition';
 import { estimateSharePayload } from './core/shareLimits';
@@ -173,17 +179,22 @@ export default function App() {
     }
   }, []);
 
-  // 项目换掉（重新生成、载入示例等）后，上一个项目的视频背景文件不再有人引用：释放掉
-  const currentVideoId = isVideoBackground(project?.customBackground) ? project.customBackground.videoId : undefined;
-  const previousVideoIdRef = useRef<string | undefined>(undefined);
+  // 视频背景的文件只登记在内存里：列表里不再出现的（删掉一条、压缩后换了文件、换成别的背景、
+  // 换了项目）没有人再引用，统一在这里释放。面板与播放器都不用各自操心。
+  const currentVideoIds = getBackgroundVideos(project?.customBackground)
+    .map((item) => item.videoId)
+    .filter((id): id is string => Boolean(id));
+  const currentVideoIdsKey = currentVideoIds.join('|');
+  const previousVideoIdsRef = useRef<string[]>([]);
   useEffect(() => {
-    const previous = previousVideoIdRef.current;
-    previousVideoIdRef.current = currentVideoId;
-    if (previous && previous !== currentVideoId) {
+    const current = currentVideoIdsKey ? currentVideoIdsKey.split('|') : [];
+    const dropped = previousVideoIdsRef.current.filter((id) => !current.includes(id));
+    previousVideoIdsRef.current = current;
+    if (dropped.length > 0) {
       // 稍等一下，让仍在用旧地址的 <video> 先卸载
-      window.setTimeout(() => releaseBackgroundVideo(previous), 2000);
+      window.setTimeout(() => dropped.forEach((id) => releaseBackgroundVideo(id)), 2000);
     }
-  }, [currentVideoId]);
+  }, [currentVideoIdsKey]);
 
   const handleLoadSample = useCallback(async () => {
     setErrorMessage(null);
@@ -234,8 +245,10 @@ export default function App() {
             titleCardPosition?: LyricVideoProject['titleCardPosition'];
             createdAt: string;
             audioUrl: string;
-            /** 新字段：只有视频背景的分享才有 */
+            /** 只有视频背景的分享才有：旧分享（单条视频）只有 videoUrl */
             videoUrl?: string;
+            /** 新字段：播放列表里各条视频的地址，顺序与 customBackground.videos 一致 */
+            videoUrls?: string[];
             error?: string;
           }>(res, '无法加载分享作品');
           if (!res.ok) {
@@ -251,12 +264,21 @@ export default function App() {
           setActiveAudioBuffer(decoded.audioBuffer);
           setActivePeaks(decoded.peaks);
           const sharedTitleTranslation = normalizeTitleTranslation(data.titleTranslation);
-          // 视频背景：文件不在 meta 里，登记服务端地址后由播放器直接流式播放；缺文件时退回默认背景
+          // 视频背景：文件不在 meta 里，逐条登记服务端地址后由播放器直接流式播放；缺文件时退回默认背景。
+          // 旧分享只有一条视频（videoUrl，字段直接写在背景上）：getBackgroundVideos 把它当成只有一条的列表
           let sharedBackground: LyricVideoProject['customBackground'] = data.customBackground || { type: 'theme' };
           if (isVideoBackground(sharedBackground)) {
-            sharedBackground = data.videoUrl
-              ? { ...sharedBackground, videoId: registerBackgroundVideoUrl(data.videoUrl) }
-              : { type: 'theme' };
+            const urls = Array.isArray(data.videoUrls)
+              ? data.videoUrls
+              : data.videoUrl
+                ? [data.videoUrl]
+                : [];
+            const sharedVideos = getBackgroundVideos(sharedBackground)
+              .map((item, index) => ({ item, url: urls[index] }))
+              .filter((entry): entry is { item: typeof entry.item; url: string } => typeof entry.url === 'string' && entry.url.length > 0)
+              .map(({ item, url }) => ({ ...item, videoId: registerBackgroundVideoUrl(url) }));
+            sharedBackground =
+              sharedVideos.length > 0 ? buildVideoBackground(sharedVideos, sharedBackground) : { type: 'theme' };
           }
           setProject({
             id: data.id,
@@ -703,44 +725,71 @@ export default function App() {
         }
       }
 
-      // 视频背景：文件单独上传（已上传过且未过期的直接复用），分享数据里只带服务端临时文件 id
-      const videoBg = isVideoBackground(project.customBackground) ? project.customBackground : null;
-      const uploadShareVideo = async (): Promise<string | undefined> => {
-        if (!videoBg) return undefined;
-        const entry = getBackgroundVideo(videoBg.videoId);
-        if (!entry) {
-          throw new Error('背景视频已失效，请在「更换背景 → 上传视频」中重新上传后再生成分享链接。');
-        }
-        // 服务器上已有这份文件（从链接导入 / 转码 / 之前上传过）时不用再传；体积超限的照样先拦下来
-        const shareVideoMaxBytes = serverConfig?.limits.shareVideoMaxBytes;
-        const knownSize = entry.blob?.size ?? videoBg.sizeBytes ?? 0;
-        if (entry.serverVideoId && !(shareVideoMaxBytes && knownSize > shareVideoMaxBytes)) {
-          return entry.serverVideoId;
-        }
-        const videoBlob = await loadBackgroundVideoBlob(entry.id);
-        if (shareVideoMaxBytes && videoBlob.size > shareVideoMaxBytes) {
+      // 视频背景：播放列表里的文件逐条单独上传（已上传过且未过期的直接复用），分享数据里只带
+      // 各条的服务端临时文件 id（顺序与列表一致）
+      const shareVideos = getBackgroundVideos(project.customBackground);
+      const uploadShareVideos = async (): Promise<string[] | undefined> => {
+        if (shareVideos.length === 0) return undefined;
+        const entries = shareVideos.map((item, index) => {
+          const entry = getBackgroundVideo(item.videoId);
+          if (!entry) {
+            throw new Error(
+              `第 ${index + 1} 条背景视频已失效，请在「更换背景 → 上传视频」中移除后重新添加，再生成分享链接。`,
+            );
+          }
+          return entry;
+        });
+        // 条数与合计体积先拦下来：超限的分享服务端也会拒绝，不必白传一遍
+        const usage = getVideoShareUsage(
+          shareVideos.map((item, index) => entries[index].blob?.size ?? item.sizeBytes ?? 0),
+          {
+            maxCount: serverConfig?.limits.shareVideoMaxCount ?? DEFAULT_VIDEO_PLAYLIST_MAX_ITEMS,
+            maxTotalBytes: serverConfig?.limits.shareVideoMaxBytes,
+          },
+        );
+        const maxCount = serverConfig?.limits.shareVideoMaxCount ?? DEFAULT_VIDEO_PLAYLIST_MAX_ITEMS;
+        if (usage.overCount) {
           throw new Error(
-            `背景视频 ${(videoBlob.size / 1024 / 1024).toFixed(1)} MB，超过分享上限 ${(
-              shareVideoMaxBytes / 1024 / 1024
+            `背景视频有 ${usage.count} 条，超过分享上限 ${maxCount} 条。请在「更换背景 → 上传视频」中移除几条后重试（预览与导出不受影响）。`,
+          );
+        }
+        if (usage.overBytes) {
+          throw new Error(
+            `背景视频${usage.count > 1 ? `共 ${usage.count} 条、合计` : ''} ${(usage.totalBytes / 1024 / 1024).toFixed(1)} MB，超过分享上限 ${(
+              (serverConfig?.limits.shareVideoMaxBytes ?? 0) / 1024 / 1024
             ).toFixed(0)} MB。请在「更换背景 → 上传视频」中压缩视频或换用更小的视频后重试（预览与导出不受影响）。`,
           );
         }
-        setSharingLabel('正在上传背景视频 0%');
-        const uploadedId = await uploadBackgroundVideo(videoBlob, {
-          fileName: videoBg.fileName,
-          mimeType: videoBg.mimeType || videoBlob.type,
-          onProgress: (ratio) => setSharingLabel(`正在上传背景视频 ${Math.round(ratio * 100)}%`),
-        });
-        setBackgroundVideoServerId(entry.id, uploadedId);
+        const ids: string[] = [];
+        for (let index = 0; index < shareVideos.length; index += 1) {
+          const item = shareVideos[index];
+          const entry = entries[index];
+          // 服务器上已有这份文件（从链接导入 / 转码 / 之前上传过）时不用再传
+          if (entry.serverVideoId) {
+            ids.push(entry.serverVideoId);
+            continue;
+          }
+          const videoBlob = await loadBackgroundVideoBlob(entry.id);
+          const label =
+            shareVideos.length > 1 ? `正在上传背景视频 ${index + 1}/${shareVideos.length}` : '正在上传背景视频';
+          setSharingLabel(`${label} 0%`);
+          const uploadedId = await uploadBackgroundVideo(videoBlob, {
+            fileName: item.fileName,
+            mimeType: item.mimeType || videoBlob.type,
+            onProgress: (ratio) => setSharingLabel(`${label} ${Math.round(ratio * 100)}%`),
+          });
+          setBackgroundVideoServerId(entry.id, uploadedId);
+          ids.push(uploadedId);
+        }
         setSharingLabel(null);
-        return uploadedId;
+        return ids;
       };
-      let serverVideoId = await uploadShareVideo();
+      let serverVideoIds = await uploadShareVideos();
 
       let sharePayload = buildSharePayload(
         project,
         { serverAudioId, mimeType: activeAudioBlob.type || 'audio/mp3' },
-        { serverVideoId },
+        { serverVideoIds },
       );
       let shareBody = JSON.stringify(sharePayload);
       const shareMaxBytes = serverConfig?.limits.shareMaxBytes;
@@ -768,14 +817,16 @@ export default function App() {
         return { response, parsed };
       };
       let { response: res, parsed: data } = await postShare();
-      // 之前上传的视频在服务器上已过期（临时文件 6 小时清理）：重新上传一次再试
-      if (res.status === 410 && data?.code === 'VIDEO_EXPIRED' && videoBg?.videoId) {
-        setBackgroundVideoServerId(videoBg.videoId, undefined);
-        serverVideoId = await uploadShareVideo();
+      // 之前上传的视频在服务器上已过期（临时文件 6 小时清理）：全部重新上传一次再试
+      if (res.status === 410 && data?.code === 'VIDEO_EXPIRED' && shareVideos.length > 0) {
+        for (const item of shareVideos) {
+          if (item.videoId) setBackgroundVideoServerId(item.videoId, undefined);
+        }
+        serverVideoIds = await uploadShareVideos();
         sharePayload = buildSharePayload(
           project,
           { serverAudioId, mimeType: activeAudioBlob.type || 'audio/mp3' },
-          { serverVideoId },
+          { serverVideoIds },
         );
         shareBody = JSON.stringify(sharePayload);
         ({ response: res, parsed: data } = await postShare());

@@ -48,7 +48,7 @@ import {
 import { classifyError, logEvent, redactSecrets } from './server/logger.ts';
 import { ActivityTracker, startIdleMonitor, waitUntilQuiet } from './server/lifecycle.ts';
 import { estimateSharePayload } from './src/core/shareLimits.ts';
-import { sanitizeVideoBackgroundForShare } from './src/core/backgroundVideo.ts';
+import { MAX_VIDEO_PLAYLIST_ITEMS, sanitizeVideoBackgroundForShare } from './src/core/backgroundVideo.ts';
 import {
   buildTranscodeArgs,
   normalizeVideoMimeType,
@@ -56,6 +56,7 @@ import {
   parseFfprobeJson,
   planVideoTranscode,
   playableVideoMimeType,
+  resolveTranscodeTargetBytes,
   transcodedFileName,
   type VideoProbeInfo,
 } from './server/backgroundVideo.ts';
@@ -403,6 +404,25 @@ function removeTempVideo(id: string) {
   fs.rmSync(path.join(TEMP_AUDIO_DIR, `${id}.json`), { force: true });
 }
 
+/** 分享里第 index 条背景视频的文件名（播放列表：video-0.bin、video-1.bin…） */
+function shareVideoFileName(index: number): string {
+  return `video-${index}.bin`;
+}
+
+/**
+ * 分享里第 index 条背景视频的文件路径；不存在返回 null。
+ * 改成播放列表之前的分享只有一个 video.bin，它就是第 0 条。
+ */
+function resolveShareVideoPath(shareFolder: string, index: number): string | null {
+  const listed = path.join(shareFolder, shareVideoFileName(index));
+  if (fs.existsSync(listed)) return listed;
+  if (index === 0) {
+    const legacy = path.join(shareFolder, 'video.bin');
+    if (fs.existsSync(legacy)) return legacy;
+  }
+  return null;
+}
+
 /**
  * 接收一个视频之前先看数据盘：写完之后剩余空间必须不少于 VIDEO_DISK_RESERVE_MB，
  * 否则拒绝（507）。视频比其他数据大得多，不能让它把普通分享、临时音频和账本的空间挤掉。
@@ -496,6 +516,8 @@ interface VideoTranscodeJob {
   status: 'pending' | 'completed' | 'failed';
   progress: number;
   createdAt: number;
+  /** 输出体积上限（字节）：缺省是分享的视频总上限；播放列表里按份额压缩时更小 */
+  maxBytes: number;
   result?: { serverVideoId: string; sizeBytes: number };
   error?: string;
   errorCode?: string;
@@ -1640,12 +1662,16 @@ export async function startServer(): Promise<Server> {
       if (!probe.hasVideo) {
         throw new AppError(422, 'NOT_A_VIDEO', '服务器无法从该文件里读出视频画面，请换一个视频文件。');
       }
-      const plan = planVideoTranscode({ ...probe, maxBytes: config.limits.shareVideoMaxBytes });
+      const plan = planVideoTranscode({ ...probe, maxBytes: job.maxBytes });
       if (!plan.ok) {
         throw new AppError(
           422,
           'VIDEO_TOO_LONG',
-          `视频约 ${plan.minutes} 分钟，压到本站上限 ${formatMb(config.limits.shareVideoMaxBytes)} MB 以内画质会过低，请先截短后再上传。`,
+          job.maxBytes < config.limits.shareVideoMaxBytes
+            ? `视频约 ${plan.minutes} 分钟，在播放列表里分到的体积约 ${formatMb(job.maxBytes)} MB（全部视频合计上限 ${formatMb(
+                config.limits.shareVideoMaxBytes,
+              )} MB），压到这个体积画质会过低。请截短这条视频，或减少列表里的视频。`
+            : `视频约 ${plan.minutes} 分钟，压到本站上限 ${formatMb(config.limits.shareVideoMaxBytes)} MB 以内画质会过低，请先截短后再上传。`,
         );
       }
       const expectedSec = Math.min(probe.durationSec ?? plan.maxSeconds, plan.maxSeconds);
@@ -1732,6 +1758,7 @@ export async function startServer(): Promise<Server> {
         status: 'pending',
         progress: 0,
         createdAt: Date.now(),
+        maxBytes: resolveTranscodeTargetBytes(req.body?.targetBytes, config.limits.shareVideoMaxBytes),
       };
       videoTranscodeJobs.set(job.id, job);
 
@@ -2604,6 +2631,7 @@ export async function startServer(): Promise<Server> {
         audioBase64,
         mimeType,
         serverVideoId,
+        serverVideoIds,
       } = req.body ?? {};
 
       if (typeof rawLyrics !== 'string' || !Array.isArray(lines)) {
@@ -2634,33 +2662,61 @@ export async function startServer(): Promise<Server> {
         return res.status(400).json({ error: '缺少音频文件，无法生成分享链接。' });
       }
 
-      // 视频背景：设置走白名单；视频文件来自先前分片上传的临时文件，稍后另存为 video.bin
+      // 视频背景：设置走白名单（统一存成播放列表）；每条视频的文件来自先前分片上传的临时文件，
+      // 稍后按列表顺序另存为 video-0.bin、video-1.bin…
       let safeBackground: unknown = customBackground || { type: 'theme' };
-      let shareVideo: TempVideoFile | null = null;
+      const shareVideos: TempVideoFile[] = [];
       if (customBackground?.type === 'video') {
         const videoBackground = sanitizeVideoBackgroundForShare(customBackground);
         if (!videoBackground) {
           return res.status(400).json({ error: '视频背景设置无效，请重新选择背景视频后再试。' });
         }
-        shareVideo = readTempVideo(serverVideoId);
-        if (!shareVideo) {
+        const videoItems = videoBackground.videos ?? [];
+        // 新客户端按列表顺序给出每条视频的临时文件 id；旧客户端只有一条，用 serverVideoId
+        const videoIds: unknown[] = Array.isArray(serverVideoIds)
+          ? serverVideoIds
+          : serverVideoId !== undefined
+            ? [serverVideoId]
+            : [];
+        if (videoItems.length > config.limits.shareVideoMaxCount) {
           throw new AppError(
-            410,
-            'VIDEO_EXPIRED',
-            '背景视频在服务器上的临时文件已过期，请重新点击「生成分享链接」。',
+            413,
+            'SHARE_VIDEO_TOO_MANY',
+            `背景视频有 ${videoItems.length} 条，超过本站分享上限 ${config.limits.shareVideoMaxCount} 条。请在「更换背景 → 上传视频」中移除几条后重试。`,
           );
         }
-        if (shareVideo.sizeBytes > config.limits.shareVideoMaxBytes) {
+        if (videoIds.length !== videoItems.length) {
+          return res.status(400).json({ error: '视频背景数据不完整，请重新点击「生成分享链接」。' });
+        }
+        for (const videoId of videoIds) {
+          const file = readTempVideo(videoId);
+          if (!file) {
+            throw new AppError(
+              410,
+              'VIDEO_EXPIRED',
+              '背景视频在服务器上的临时文件已过期，请重新点击「生成分享链接」。',
+            );
+          }
+          shareVideos.push(file);
+        }
+        // 上限按一个分享里全部视频合计：多条视频分摊同一份额度，单个分享占用的磁盘与以前一样有界
+        const totalVideoBytes = shareVideos.reduce((sum, file) => sum + file.sizeBytes, 0);
+        if (totalVideoBytes > config.limits.shareVideoMaxBytes) {
           throw new AppError(
             413,
             'SHARE_VIDEO_TOO_LARGE',
-            `背景视频 ${formatMb(shareVideo.sizeBytes)} MB，超过本站分享上限 ${formatMb(
+            `${shareVideos.length > 1 ? `${shareVideos.length} 条背景视频合计` : '背景视频'} ${formatMb(
+              totalVideoBytes,
+            )} MB，超过本站分享上限 ${formatMb(
               config.limits.shareVideoMaxBytes,
-            )} MB。请在「更换背景 → 上传视频」中压缩或换用更短的视频后重试。`,
+            )} MB。请在「更换背景 → 上传视频」中压缩、移除几条或换用更短的视频后重试。`,
           );
         }
-        ensureDiskSpaceForVideo(shareVideo.sizeBytes, '保存带视频背景的分享');
-        safeBackground = { ...videoBackground, sizeBytes: shareVideo.sizeBytes };
+        ensureDiskSpaceForVideo(totalVideoBytes, '保存带视频背景的分享');
+        safeBackground = {
+          ...videoBackground,
+          videos: videoItems.map((item, i) => ({ ...item, sizeBytes: shareVideos[i].sizeBytes })),
+        };
       }
 
       const allowedPositions = new Set([
@@ -2718,8 +2774,12 @@ export async function startServer(): Promise<Server> {
         // 中央歌名卡的显隐、歌名卡纵向位置。旧分享没有这些字段，读取端按默认值显示
         ...readTitleCardControls({ moodLabel, showMoodLabel, showTitleCard, titleCardPosition }),
         audioMimeType: resolvedMime,
-        // 视频背景文件的类型（新字段，只追加）：只有 customBackground.type === 'video' 的分享才有
-        ...(shareVideo ? { videoMimeType: playableVideoMimeType(shareVideo.meta.mimeType) } : {}),
+        // 视频背景文件的类型（新字段，只追加）：只有 customBackground.type === 'video' 的分享才有，
+        // 与 customBackground.videos 按序号一一对应（video-<n>.bin）。
+        // 改成播放列表之前的分享存的是单个 videoMimeType + video.bin，读取端两种都认
+        ...(shareVideos.length > 0
+          ? { videoMimeTypes: shareVideos.map((file) => playableVideoMimeType(file.meta.mimeType)) }
+          : {}),
         createdAt: new Date().toISOString(),
       };
 
@@ -2740,15 +2800,15 @@ export async function startServer(): Promise<Server> {
       fs.mkdirSync(shareFolder, { recursive: true });
       try {
         fs.writeFileSync(path.join(shareFolder, 'audio.bin'), audioBuffer);
-        if (shareVideo) {
+        shareVideos.forEach((file, index) => {
           // 同一块盘上用硬链接（不占第二份空间，临时文件过期清理后这一份仍在）；跨盘时复制
-          const videoPath = path.join(shareFolder, 'video.bin');
+          const videoPath = path.join(shareFolder, shareVideoFileName(index));
           try {
-            fs.linkSync(shareVideo.binPath, videoPath);
+            fs.linkSync(file.binPath, videoPath);
           } catch {
-            fs.copyFileSync(shareVideo.binPath, videoPath);
+            fs.copyFileSync(file.binPath, videoPath);
           }
-        }
+        });
         // meta.json 最后写：读取端以它为准，写到一半失败不会留下打得开的半个分享
         fs.writeFileSync(path.join(shareFolder, 'meta.json'), metaJson);
       } catch (writeErr) {
@@ -2760,7 +2820,12 @@ export async function startServer(): Promise<Server> {
         imageCount: estimate.imageCount,
         metaKb: Math.round(estimate.metaBytes / 1024),
         audioKb: Math.round(audioBuffer.byteLength / 1024),
-        ...(shareVideo ? { videoKb: Math.round(shareVideo.sizeBytes / 1024) } : {}),
+        ...(shareVideos.length > 0
+          ? {
+              videoCount: shareVideos.length,
+              videoKb: Math.round(shareVideos.reduce((sum, file) => sum + file.sizeBytes, 0) / 1024),
+            }
+          : {}),
       });
 
       const baseUrl = config.appUrl ?? `${req.protocol}://${req.get('host')}`;
@@ -2788,14 +2853,37 @@ export async function startServer(): Promise<Server> {
     }
     try {
       const meta = JSON.parse(fs.readFileSync(metaPath, 'utf-8'));
-      // 视频背景的分享：视频文件在才给出地址；文件不在（被手动清理）就退回情绪动态背景，其余照常播放
-      const isVideoShare = meta?.customBackground?.type === 'video';
-      const hasVideoFile = isVideoShare && fs.existsSync(path.join(SHARES_DIR, id, 'video.bin'));
+      // 视频背景的分享：视频文件在才给出地址；文件不在（被手动清理）就跳过那一条，
+      // 一条都不剩时退回情绪动态背景，其余照常播放
+      const background = meta?.customBackground;
+      const isVideoShare = background?.type === 'video';
+      const shareFolder = path.join(SHARES_DIR, id);
+      if (isVideoShare && Array.isArray(background.videos)) {
+        // 播放列表：videoUrls 与返回的 customBackground.videos 按位置一一对应
+        const videos: unknown[] = [];
+        const videoUrls: string[] = [];
+        background.videos.forEach((item: unknown, index: number) => {
+          if (!resolveShareVideoPath(shareFolder, index)) return;
+          videos.push(item);
+          videoUrls.push(`/api/shares/${id}/video/${index}`);
+        });
+        return res.json({
+          ...meta,
+          customBackground: videos.length > 0 ? { ...background, videos } : { type: 'theme' },
+          audioUrl: `/api/shares/${id}/audio`,
+          // videoUrl：只认单个视频的旧页面仍能拿到第一条
+          ...(videoUrls.length > 0 ? { videoUrl: videoUrls[0], videoUrls } : {}),
+        });
+      }
+      // 改成播放列表之前的分享：一个 video.bin，设置直接写在 customBackground 上
+      const hasVideoFile = isVideoShare && Boolean(resolveShareVideoPath(shareFolder, 0));
       return res.json({
         ...meta,
         ...(isVideoShare && !hasVideoFile ? { customBackground: { type: 'theme' } } : {}),
         audioUrl: `/api/shares/${id}/audio`,
-        ...(hasVideoFile ? { videoUrl: `/api/shares/${id}/video` } : {}),
+        ...(hasVideoFile
+          ? { videoUrl: `/api/shares/${id}/video`, videoUrls: [`/api/shares/${id}/video`] }
+          : {}),
       });
     } catch (err) {
       logEvent('share_read_error', { errorKind: classifyError(err) }, 'ERROR');
@@ -2819,27 +2907,42 @@ export async function startServer(): Promise<Server> {
     streamAudioFileWithRange(req, res, audioPath, meta.audioMimeType || 'audio/mp3');
   });
 
-  app.get('/api/shares/:id/video', (req, res) => {
+  const sendShareVideo = (req: express.Request, res: express.Response, index: number) => {
     const id = sanitizeShareId(req.params.id);
     if (!id) {
       return res.status(400).send('Invalid share ID');
     }
     const shareFolder = path.join(SHARES_DIR, id);
     const metaPath = path.join(shareFolder, 'meta.json');
-    const videoPath = path.join(shareFolder, 'video.bin');
-    if (!fs.existsSync(metaPath) || !fs.existsSync(videoPath)) {
+    const videoPath = resolveShareVideoPath(shareFolder, index);
+    if (!fs.existsSync(metaPath) || !videoPath) {
       return res.status(404).send('Not found');
     }
     let videoMimeType: unknown;
     try {
-      videoMimeType = JSON.parse(fs.readFileSync(metaPath, 'utf-8')).videoMimeType;
+      const meta = JSON.parse(fs.readFileSync(metaPath, 'utf-8'));
+      const listed = Array.isArray(meta.videoMimeTypes) ? meta.videoMimeTypes[index] : undefined;
+      videoMimeType = listed ?? meta.videoMimeType;
     } catch {
       videoMimeType = undefined;
     }
     // 分享内容不会再变：让浏览器缓存，重复播放不再重新下载
     res.set('X-Content-Type-Options', 'nosniff');
     res.set('Cache-Control', 'private, max-age=3600');
-    streamAudioFileWithRange(req, res, videoPath, playableVideoMimeType(videoMimeType));
+    return streamAudioFileWithRange(req, res, videoPath, playableVideoMimeType(videoMimeType));
+  };
+
+  // 单个视频的旧路径：改成播放列表之前生成的分享一直用它（= 第一条）
+  app.get('/api/shares/:id/video', (req, res) => sendShareVideo(req, res, 0));
+
+  // 播放列表：按序号取第 n 条视频
+  app.get('/api/shares/:id/video/:index', (req, res) => {
+    const raw = String(req.params.index);
+    const index = /^\d{1,2}$/.test(raw) ? Number(raw) : -1;
+    if (index < 0 || index >= MAX_VIDEO_PLAYLIST_ITEMS) {
+      return res.status(404).send('Not found');
+    }
+    return sendShareVideo(req, res, index);
   });
 
   // 未知的 /api 路径返回 JSON 404，而不是落到前端 index.html

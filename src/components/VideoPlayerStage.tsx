@@ -20,13 +20,10 @@ import { getActiveLyricState } from '../core/alignment';
 import { normalizeBackgroundImages } from '../core/backgroundCarousel';
 import type { FrameAspect } from '../core/backgroundFraming';
 import {
-  describeVideoAudio,
+  describeVideoBackground,
+  getBackgroundVideos,
   getVideoAudioGain,
-  getVideoCatchUpRate,
-  isVideoBackground,
-  mapSongTimeToVideoTime,
-  readVideoCover,
-  shouldResyncVideo,
+  getVideoBackgroundCover,
 } from '../core/backgroundVideo';
 import {
   applyTranslationsToAlignedLines,
@@ -66,6 +63,7 @@ import type {
   LyricVideoProject,
 } from '../types/lyricVideo';
 import { getBackgroundVideo } from '../video/backgroundVideoStore';
+import { VideoPlaylistPlayer, type VideoPlaylistPlayerItem } from '../video/videoPlaylistPlayer';
 import { BackgroundDrawer } from './BackgroundDrawer';
 import { LyricColorDrawer } from './LyricColorDrawer';
 import { LyricPositionDrawer } from './LyricPositionDrawer';
@@ -125,7 +123,8 @@ export function VideoPlayerStage({
   const stageBoxRef = useRef<HTMLDivElement | null>(null);
   const bgImageCacheRef = useRef<Map<string, HTMLImageElement>>(new Map());
   const bgImagesRef = useRef<Array<HTMLImageElement | null>>([]);
-  const bgVideoRef = useRef<HTMLVideoElement | null>(null);
+  const videoHostRef = useRef<HTMLDivElement | null>(null);
+  const playlistPlayerRef = useRef<VideoPlaylistPlayer | null>(null);
 
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
@@ -196,101 +195,73 @@ export function VideoPlayerStage({
     };
   }, [bgImageKey]);
 
-  // ---- 视频背景：一个不可见的 <video> 跟着歌曲时间走，画面逐帧画进同一块 Canvas ----
-  const videoBg = isVideoBackground(project.customBackground) ? project.customBackground : null;
-  const videoSrc = videoBg ? getBackgroundVideo(videoBg.videoId)?.url ?? null : null;
-  const videoDuration = videoBg?.duration ?? 0;
-  const videoGain = getVideoAudioGain(videoBg);
-  // 视频帧还没解出来（刚换视频 / 分享页还在缓冲）时先画封面帧
-  const [videoPoster] = useLoadedImages(videoBg?.posterDataUrl ? [videoBg.posterDataUrl] : []);
-  const videoPosterRef = useRef<HTMLImageElement | null>(null);
-  videoPosterRef.current = videoPoster ?? null;
-  // 用户选定的封面帧：未播放（停在开头）时由渲染器画它
+  // ---- 视频背景：播放列表播放器（两个不可见的 <video>：当前这一条 + 预载的下一条）跟着歌曲时间走，
+  // 画面逐帧画进同一块 Canvas。该播第几条第几秒只由歌曲时间决定（core/backgroundVideoPlaylist.ts）----
+  const videoItems = getBackgroundVideos(project.customBackground);
+  const hasVideoBg = videoItems.length > 0;
+  // 播放器只关心：哪个文件、在时间线上占多长、原音多大声
+  const playerSignature = videoItems
+    .map((item) => `${item.videoId ?? ''}:${item.duration}:${getVideoAudioGain(item)}`)
+    .join('|');
+  const playerItems = useMemo<VideoPlaylistPlayerItem[]>(
+    () =>
+      videoItems.map((item) => {
+        const entry = getBackgroundVideo(item.videoId);
+        return {
+          key: entry ? entry.id : null,
+          url: entry?.url ?? null,
+          duration: item.duration,
+          gain: getVideoAudioGain(item),
+        };
+      }),
+    [playerSignature],
+  );
+  // 视频帧还没解出来（刚加视频 / 刚切到下一条 / 分享页还在缓冲）时先画那一条的首帧小图
+  const videoPosters = useLoadedImages(hasVideoBg ? videoItems.map((item) => item.posterDataUrl ?? '') : []);
+  const videoPostersRef = useRef<Array<HTMLImageElement | null>>([]);
+  videoPostersRef.current = videoPosters;
+  // 用户选定的封面帧（列表第一条的）：未播放（停在开头）时由渲染器画它
   const videoCoverUrl = useMemo(
-    () => (videoBg ? readVideoCover(videoBg)?.coverDataUrl : undefined),
-    [videoBg?.coverDataUrl, videoBg?.coverTimeSec, videoBg?.duration],
+    () => getVideoBackgroundCover(project.customBackground)?.coverDataUrl,
+    [videoItems[0]?.coverDataUrl, videoItems[0]?.coverTimeSec, videoItems[0]?.duration],
   );
   const [videoCover] = useLoadedImages(videoCoverUrl ? [videoCoverUrl] : []);
   const videoCoverRef = useRef<HTMLImageElement | null>(null);
   videoCoverRef.current = videoCover ?? null;
-  const videoDurationRef = useRef(0);
-  videoDurationRef.current = videoDuration;
+  const isPlayingRef = useRef(false);
+  isPlayingRef.current = isPlaying;
 
-  /** 让背景视频对上歌曲时间。force：无条件对时（seek / 暂停时）；否则偏差超过阈值才动，避免卡顿。 */
-  const syncBackgroundVideo = (songTime: number, force: boolean) => {
-    const video = bgVideoRef.current;
-    if (!video || !video.currentSrc || video.readyState < 1 || video.seeking) return;
-    // 循环点以浏览器实际读到的时长为准（<video loop> 就是在那里回到开头的），读不到时用项目里记录的时长
-    const loopLength =
-      Number.isFinite(video.duration) && video.duration > 0 ? video.duration : videoDurationRef.current;
-    if (loopLength <= 0) return;
-    const expected = mapSongTimeToVideoTime(songTime, loopLength);
-    const needsSeek = force
-      ? Math.abs(video.currentTime - expected) > 0.04
-      : shouldResyncVideo(video.currentTime, expected, loopLength);
-    if (needsSeek) {
-      try {
-        video.currentTime = expected;
-      } catch {
-        // 还不能 seek：下一帧再试
-      }
-    }
-    // 播放中的小偏差（比如每次循环回到开头时慢下来的那一点）靠微调速度追平，不打断画面与原音
-    const rate = force || needsSeek ? 1 : getVideoCatchUpRate(video.currentTime, expected, loopLength);
-    if (Math.abs(video.playbackRate - rate) > 0.004) video.playbackRate = rate;
-  };
-
-  /** 起播背景视频。有声播放被浏览器拦下时改为静音播放：画面不能停，原音在下一次点击播放时恢复。 */
-  const playBackgroundVideo = () => {
-    const video = bgVideoRef.current;
-    if (!video) return;
-    video.play().catch(() => {
-      if (video.muted) return;
-      video.muted = true;
-      video.play().catch(() => {});
+  useEffect(() => {
+    if (!hasVideoBg) return;
+    const player = new VideoPlaylistPlayer({
+      host: videoHostRef.current,
+      onFrameReady: () => {
+        // 暂停状态下画面就绪（加载完 / seek 完）：再对一次时（拖进度条会连续 seek，保证最后停在
+        // 正确的那一帧），然后重画
+        if (!isPlayingRef.current) player.sync(currentTimeRef.current, { playing: false, force: true });
+        setBgImageVersion((v) => v + 1);
+      },
     });
-  };
-
-  // 原音音量：去除原音 / 100% 降低 / 播放器静音时直接静音；否则按降低幅度设音量
-  useEffect(() => {
-    const video = bgVideoRef.current;
-    if (!video) return;
-    video.muted = isMuted || videoGain <= 0;
-    video.volume = Math.max(0, Math.min(1, videoGain));
-  }, [videoGain, isMuted, videoSrc]);
-
-  // 跟随歌曲的播放 / 暂停
-  useEffect(() => {
-    const video = bgVideoRef.current;
-    if (!video || !videoSrc) return;
-    if (isPlaying) {
-      syncBackgroundVideo(audioRef.current?.currentTime ?? currentTimeRef.current, false);
-      // 每次起播都按当前设置恢复音量（上一次可能因浏览器限制被临时静音）
-      video.muted = isMuted || videoGain <= 0;
-      playBackgroundVideo();
-    } else {
-      video.pause();
-      syncBackgroundVideo(currentTimeRef.current, true);
-    }
-  }, [isPlaying, videoSrc]);
-
-  // 暂停状态下视频帧就绪（加载完 / seek 完）后重画一次
-  useEffect(() => {
-    const video = bgVideoRef.current;
-    if (!video || !videoSrc) return;
-    const repaint = () => setBgImageVersion((v) => v + 1);
-    // 暂停时拖进度条会连续 seek：上一次 seek 完成后再对一次时，保证最后停在正确的那一帧
-    const onReady = () => {
-      if (video.paused) syncBackgroundVideo(currentTimeRef.current, true);
-      repaint();
-    };
-    video.addEventListener('loadeddata', onReady);
-    video.addEventListener('seeked', onReady);
+    playlistPlayerRef.current = player;
     return () => {
-      video.removeEventListener('loadeddata', onReady);
-      video.removeEventListener('seeked', onReady);
+      playlistPlayerRef.current = null;
+      player.dispose();
     };
-  }, [videoSrc]);
+  }, [hasVideoBg]);
+
+  // 列表 / 音量 / 静音 / 播放状态变化：交给播放器对账（没变的文件不会重新加载）
+  useEffect(() => {
+    const player = playlistPlayerRef.current;
+    if (!player) return;
+    player.setItems(playerItems);
+    player.setMuted(isMuted);
+    if (isPlaying) {
+      player.sync(audioRef.current?.currentTime ?? currentTimeRef.current, { playing: true });
+    } else {
+      player.sync(currentTimeRef.current, { playing: false, force: true });
+    }
+    setBgImageVersion((v) => v + 1);
+  }, [hasVideoBg, playerItems, isMuted, isPlaying]);
 
   // Sync audio playback events
   useEffect(() => {
@@ -339,7 +310,8 @@ export function VideoPlayerStage({
       const audio = audioRef.current;
       const t = audio && !audio.paused ? audio.currentTime : currentTimeRef.current;
       currentTimeRef.current = t;
-      if (isPlaying) syncBackgroundVideo(t, false);
+      const playlistPlayer = playlistPlayerRef.current;
+      if (isPlaying) playlistPlayer?.sync(t, { playing: true });
 
       // Throttle React UI timecode/slider updates to ~10Hz so DOM stays stable for clicks
       const now = performance.now();
@@ -370,8 +342,8 @@ export function VideoPlayerStage({
         audioEnergy: getAudioEnergyAtTime(peaks, duration, t),
         peaks,
         backgroundImages: bgImagesRef.current,
-        backgroundImage: videoPosterRef.current,
-        backgroundVideoFrame: bgVideoRef.current,
+        backgroundVideoFrames: playlistPlayer?.frames(),
+        backgroundVideoPosters: videoPostersRef.current,
         backgroundVideoCover: videoCoverRef.current,
       });
       ctx.restore();
@@ -389,18 +361,14 @@ export function VideoPlayerStage({
     return () => {
       if (rafId) cancelAnimationFrame(rafId);
     };
-  }, [project, peaks, duration, isPlaying, bgImageVersion, stageAspect, videoPoster, videoCover]);
+  }, [project, peaks, duration, isPlaying, bgImageVersion, stageAspect, videoPosters, videoCover]);
 
   const togglePlay = async () => {
     const audio = audioRef.current;
     if (!audio) return;
     if (audio.paused) {
       // 带原音的背景视频要在这次点击里一起起播，否则部分浏览器会拦掉有声播放
-      if (videoSrc && bgVideoRef.current) {
-        syncBackgroundVideo(audio.currentTime, false);
-        bgVideoRef.current.muted = isMuted || videoGain <= 0;
-        playBackgroundVideo();
-      }
+      playlistPlayerRef.current?.sync(audio.currentTime, { playing: true, userGesture: true });
       try {
         await audio.play();
       } catch {
@@ -417,7 +385,8 @@ export function VideoPlayerStage({
     if (audioRef.current) {
       audioRef.current.currentTime = clamped;
     }
-    syncBackgroundVideo(clamped, true);
+    const playlistPlayer = playlistPlayerRef.current;
+    playlistPlayer?.sync(clamped, { playing: isPlaying, force: true });
     setCurrentTime(clamped);
 
     // Immediately repaint canvas at seeked timestamp when paused
@@ -438,8 +407,8 @@ export function VideoPlayerStage({
         audioEnergy: getAudioEnergyAtTime(peaks, duration, clamped),
         peaks,
         backgroundImages: bgImagesRef.current,
-        backgroundImage: videoPosterRef.current,
-        backgroundVideoFrame: bgVideoRef.current,
+        backgroundVideoFrames: playlistPlayer?.frames(),
+        backgroundVideoPosters: videoPostersRef.current,
         backgroundVideoCover: videoCoverRef.current,
       });
       ctx.restore();
@@ -664,22 +633,8 @@ export function VideoPlayerStage({
       className="mx-auto w-full max-w-5xl px-6 py-6"
     >
       <audio ref={audioRef} src={audioUrl} preload="auto" />
-      {/* 背景视频只作为 Canvas 的画面来源，不直接显示；循环由浏览器自己接，无缝回到开头 */}
-      {videoSrc && (
-        <video
-          key={videoSrc}
-          ref={bgVideoRef}
-          src={videoSrc}
-          data-testid="background-video-source"
-          muted={isMuted || videoGain <= 0}
-          loop
-          playsInline
-          preload="auto"
-          aria-hidden="true"
-          tabIndex={-1}
-          className="pointer-events-none fixed left-0 top-0 h-px w-px opacity-0"
-        />
-      )}
+      {/* 背景视频只作为 Canvas 的画面来源，不直接显示：播放列表播放器把它的两个 <video> 挂在这里 */}
+      <div ref={videoHostRef} aria-hidden="true" data-testid="background-video-host" />
 
       {/* Title & Unboxed Aesthetic Metadata */}
       <div className="mb-4 flex flex-wrap items-end justify-between gap-4">
@@ -713,10 +668,12 @@ export function VideoPlayerStage({
                 </span>
               </>
             )}
-            {videoBg && (
+            {hasVideoBg && (
               <>
                 <span aria-hidden="true">·</span>
-                <span data-testid="page-video-background">视频背景（{describeVideoAudio(videoBg)}）</span>
+                <span data-testid="page-video-background">
+                  视频背景（{describeVideoBackground(project.customBackground)}）
+                </span>
               </>
             )}
             <span aria-hidden="true">·</span>

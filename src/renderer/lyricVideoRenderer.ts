@@ -17,7 +17,8 @@ import {
   type LyricTextMeasurer,
   type WrappedVisualLine,
 } from '../core/lyricLineLayout';
-import { isVideoCoverMoment } from '../core/backgroundVideo';
+import { getBackgroundVideos, isVideoCoverMoment } from '../core/backgroundVideo';
+import { mapSongTimeToVideoPlaylist } from '../core/backgroundVideoPlaylist';
 import { applyLyricColor } from '../core/lyricColor';
 import { resolveBilingualDisplayMode, tokenizeLine } from '../core/lyrics';
 import { getEffectiveTitleTranslation, resolveTitleDisplay } from '../core/songTitle';
@@ -51,12 +52,21 @@ export interface RenderFrameParams {
   backgroundImage?: CanvasImageSource | null;
   backgroundImages?: Array<CanvasImageSource | null>;
   /**
-   * 视频背景当前这一帧（<video> 元素、解码出的帧或画布）。尚未就绪时退回 backgroundImage
-   * （视频的封面帧）；两者都没有时只画底色与遮罩。
+   * 视频背景：播放列表里各条视频此刻的画面（<video> 元素、解码出的帧或画布），下标 = 列表里的序号。
+   * 这一刻该画第几条由渲染器自己按 currentTime 算（`mapSongTimeToVideoPlaylist`），调用方只管把手上有的
+   * 画面放进对应的位置（通常只有当前这一条和预载的下一条），其余位置留空。当前这一条的画面尚未就绪时
+   * 退回 `backgroundVideoPosters` 里同一序号的首帧小图；两者都没有时只画底色与遮罩。
+   */
+  backgroundVideoFrames?: ReadonlyArray<CanvasImageSource | null | undefined>;
+  /** 视频背景：各条视频的首帧小图（`posterDataUrl`），下标 = 列表里的序号。 */
+  backgroundVideoPosters?: ReadonlyArray<CanvasImageSource | null | undefined>;
+  /**
+   * 视频背景只有一条（或调用方已经自己按时间选好画面）时的简写：当前这一条的画面。
+   * 给了 `backgroundVideoFrames` 时不看它；同样地，没给 `backgroundVideoPosters` 时首帧小图取 `backgroundImage`。
    */
   backgroundVideoFrame?: CanvasImageSource | null;
   /**
-   * 视频背景的封面帧（用户选定的那一帧，见 `coverDataUrl`）。歌曲还没开始播放时
+   * 视频背景的封面帧（列表第一条选定的那一帧，见 `getVideoBackgroundCover`）。歌曲还没开始播放时
    * （`isVideoCoverMoment(currentTime)`）背景画它而不是视频帧；没有 / 未就绪时照常画视频帧。
    */
   backgroundVideoCover?: CanvasImageSource | null;
@@ -919,6 +929,8 @@ export function renderLyricVideoFrame({
   peaks,
   backgroundImage,
   backgroundImages,
+  backgroundVideoFrames,
+  backgroundVideoPosters,
   backgroundVideoFrame,
   backgroundVideoCover,
 }: RenderFrameParams): void {
@@ -953,9 +965,17 @@ export function renderLyricVideoFrame({
       inkFuture: 'rgba(247, 244, 236, 0.30)',
       inkSecondary: 'rgba(247, 244, 236, 0.56)',
     };
-    const liveFrame =
-      backgroundVideoFrame && isImageSourceReady(backgroundVideoFrame) ? backgroundVideoFrame : null;
-    const poster = backgroundImage && isImageSourceReady(backgroundImage) ? backgroundImage : null;
+    // 播放列表：这一刻该画第几条只由歌曲时间决定（预览、分享页、导出因此一致），条与条之间硬切
+    const videoItems = getBackgroundVideos(customBg);
+    const videoIndex =
+      mapSongTimeToVideoPlaylist(
+        currentTime,
+        videoItems.map((item) => item.duration),
+      )?.index ?? 0;
+    const liveSource = backgroundVideoFrames ? backgroundVideoFrames[videoIndex] : backgroundVideoFrame;
+    const posterSource = backgroundVideoPosters ? backgroundVideoPosters[videoIndex] : backgroundImage;
+    const liveFrame = liveSource && isImageSourceReady(liveSource) ? liveSource : null;
+    const poster = posterSource && isImageSourceReady(posterSource) ? posterSource : null;
     // 未播放（歌曲时间在开头）：画用户选定的封面帧。构图、遮罩与虚化与视频帧完全相同
     const cover =
       backgroundVideoCover && isVideoCoverMoment(currentTime) && isImageSourceReady(backgroundVideoCover)
@@ -967,7 +987,8 @@ export function renderLyricVideoFrame({
       width,
       height,
       frame ? [frame] : [],
-      [resolveImageFraming(customBg)],
+      // 每一条用自己的构图（焦点 / 填充方式）；遮罩与虚化整个背景共用
+      [resolveImageFraming(videoItems[videoIndex])],
       0,
       undefined,
       undefined,

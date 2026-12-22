@@ -267,3 +267,141 @@ test('cover: without one (or before it has loaded) the start looks exactly as be
   assert.equal(drawsOf(imageProject, [1280, 720], { images: [image], cover }, cover, 0).length, 0);
   assert.ok(drawsOf(imageProject, [1280, 720], { images: [image], cover }, image, 0).length > 0);
 });
+
+// ---------------------------------------------------------------------------
+// 播放列表：渲染器按歌曲时间自己挑该画第几条（预览、分享页、导出因此一致）
+// ---------------------------------------------------------------------------
+
+/** 三条视频：4 秒 + 6 秒 + 5 秒，一遍 15 秒；各自的构图不同 */
+function playlistBackground(): CustomBackground {
+  return {
+    type: 'video',
+    videos: [
+      { id: 'a', videoId: 'vid_a', duration: 4, width: VIDEO_W, height: VIDEO_H, focalX: 0, focalY: 0.5 },
+      { id: 'b', videoId: 'vid_b', duration: 6, width: VIDEO_W, height: VIDEO_H, fit: 'contain_solid' },
+      { id: 'c', videoId: 'vid_c', duration: 5, width: VIDEO_W, height: VIDEO_H, focalX: 1, focalY: 0.5 },
+    ],
+    scrimOpacity: 0.48,
+    blurPx: 0,
+  };
+}
+
+function playlistDraws(
+  time: number,
+  frames: ReadonlyArray<CanvasImageSource | null | undefined>,
+  posters: ReadonlyArray<CanvasImageSource | null | undefined> | undefined,
+  target: unknown,
+  frame: [number, number] = [720, 1280],
+  cover?: CanvasImageSource | null,
+) {
+  const { ctx, draws } = createDrawRecordingContext();
+  renderLyricVideoFrame({
+    ctx,
+    width: frame[0],
+    height: frame[1],
+    project: buildProject(playlistBackground()),
+    currentTime: time,
+    audioEnergy: 0.3,
+    peaks: [],
+    backgroundVideoFrames: frames,
+    backgroundVideoPosters: posters,
+    backgroundVideoCover: cover,
+  });
+  return draws.filter((d) => d.source === target).map((d) => d.args);
+}
+
+test('playlist: the item on screen follows the song time, with a hard cut between items', () => {
+  const frames = [fakeVideo(), fakeVideo(), fakeVideo()];
+  // 每个时刻只画该播的那一条，另外两条一笔都不画（硬切，没有叠化）
+  const expectIndex = (time: number, index: number) => {
+    frames.forEach((source, i) => {
+      const count = playlistDraws(time, frames, undefined, source).length;
+      if (i === index) assert.ok(count > 0, `t=${time}: item ${i} is drawn`);
+      else assert.equal(count, 0, `t=${time}: item ${i} is not drawn`);
+    });
+  };
+  expectIndex(1, 0);
+  expectIndex(3.99, 0);
+  expectIndex(4, 1);
+  expectIndex(9.99, 1);
+  expectIndex(10, 2);
+  expectIndex(14.9, 2);
+  // 列表比歌曲短：整表循环，回到第一条
+  expectIndex(15, 0);
+  expectIndex(15 + 4.5, 1);
+  expectIndex(45 + 12, 2);
+});
+
+test('playlist: each item is drawn with its own focus and fit', () => {
+  const frames = [fakeVideo(), fakeVideo(), fakeVideo()];
+  const [w, h] = [720, 1280];
+  const [first] = playlistDraws(1, frames, undefined, frames[0]);
+  const [second] = playlistDraws(5, frames, undefined, frames[1]);
+  const [third] = playlistDraws(11, frames, undefined, frames[2]);
+  // 第一条焦点在最左，第三条在最右，第二条完整显示（留边）
+  assert.equal(first[0], 0);
+  assert.equal(Math.round(third[0] + third[2]), w);
+  const contain = computeContainRect(VIDEO_W, VIDEO_H, w, h);
+  assert.deepEqual(second, [contain.x, contain.y, contain.width, contain.height].map((v) => Math.round(v * 1e4) / 1e4));
+
+  // 与单条视频、同样构图时的位置逐项相同
+  const single = fakeVideo();
+  const [singleRect] = drawsOf(buildProject(videoBackground({ focalX: 0, focalY: 0.5 })), [w, h], { video: single }, single);
+  assert.deepEqual(first, singleRect);
+});
+
+test('playlist: an item whose frame is not ready falls back to its own poster, never to a neighbour’s frame', () => {
+  const posters = [fakeImage('poster-a'), fakeImage('poster-b'), fakeImage('poster-c')];
+  const ready = fakeVideo();
+  // 只有第一条有画面（当前条）；歌曲时间走到第二条时它还没解出来
+  const frames = [ready, null, undefined];
+  assert.equal(playlistDraws(5, frames, posters, ready).length, 0);
+  assert.ok(playlistDraws(5, frames, posters, posters[1]).length > 0);
+  assert.equal(playlistDraws(5, frames, posters, posters[0]).length, 0);
+  // 还没解出画面的 <video>（readyState 0）同样用它自己的首帧图
+  const loading = [null, fakeVideo(0), null];
+  assert.ok(playlistDraws(5, loading, posters, posters[1]).length > 0);
+  // 有画面之后用画面，不再画首帧图
+  const live = [null, fakeVideo(), null];
+  assert.ok(playlistDraws(5, live, posters, live[1]).length > 0);
+  assert.equal(playlistDraws(5, live, posters, posters[1]).length, 0);
+  // 什么都没有：只画底色，不报错
+  assert.doesNotThrow(() => playlistDraws(5, [], [], null));
+});
+
+test('playlist: the cover belongs to the first item and shows only before the song starts', () => {
+  const frames = [fakeVideo(), fakeVideo(), fakeVideo()];
+  const cover = fakeImage('cover');
+  const coverDraws = playlistDraws(0, frames, undefined, cover, [720, 1280], cover);
+  assert.ok(coverDraws.length > 0);
+  assert.equal(playlistDraws(0, frames, undefined, frames[0], [720, 1280], cover).length, 0);
+  // 封面按第一条的构图画：与随后第一条的视频画面在同一个位置
+  const firstDraws = playlistDraws(1, frames, undefined, frames[0], [720, 1280], cover);
+  assert.deepEqual(coverDraws[coverDraws.length - 1], firstDraws[firstDraws.length - 1]);
+  // 整表循环回到第一条时（歌曲时间早已过了开头）不再出现封面
+  assert.equal(playlistDraws(15, frames, undefined, cover, [720, 1280], cover).length, 0);
+  assert.ok(playlistDraws(15, frames, undefined, frames[0], [720, 1280], cover).length > 0);
+});
+
+test('playlist: a one-item list draws exactly what the old single-video data drew', () => {
+  for (const frame of FRAMES) {
+    for (const framing of [{}, { fit: 'contain_solid' as const }, { focalX: 0.2, focalY: 0.8 }]) {
+      const video = fakeVideo();
+      const legacy = drawsOf(buildProject(videoBackground(framing)), frame, { video }, video, 17.3);
+      const listed = drawsOf(
+        buildProject({
+          type: 'video',
+          videos: [{ id: 'only', videoId: 'vid_test', duration: 12, width: VIDEO_W, height: VIDEO_H, ...framing }],
+          scrimOpacity: 0.48,
+          blurPx: 0,
+        }),
+        frame,
+        { video },
+        video,
+        17.3,
+      );
+      assert.ok(legacy.length > 0);
+      assert.deepEqual(listed, legacy, `${frame.join('x')} ${JSON.stringify(framing)}`);
+    }
+  }
+});

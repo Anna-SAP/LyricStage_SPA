@@ -194,3 +194,82 @@ export async function createBackgroundVideoFrameProvider(
     return createSeekProvider(blob);
   }
 }
+
+/**
+ * 导出时按“第几条、第几秒”取播放列表的帧。
+ *
+ * 多条视频不全部常驻解码：同一时刻最多只有两个解码器——当前这一条，和提前建好的下一条
+ * （硬切时不用现建，导出不卡在切换点）。离开某一条就立刻释放它；整表循环回来时重新建。
+ */
+export interface PlaylistFrameSource {
+  /**
+   * 取第 index 条在 videoTime（它自己的时间轴，秒）应显示的那一帧。nextIndex 是接着要播的那一条
+   * （用来预建解码器；没有下一条时传 null）。某一条两种取帧方式都失败时抛错。
+   */
+  getFrame(index: number, videoTime: number, nextIndex: number | null): Promise<CanvasImageSource | null>;
+  dispose(): void;
+}
+
+export function createPlaylistFrameSource(
+  blobs: readonly Blob[],
+  options: { maxLongSide: number },
+): PlaylistFrameSource {
+  let current: { index: number; provider: BackgroundVideoFrameProvider } | null = null;
+  let upcoming: { index: number; promise: Promise<BackgroundVideoFrameProvider> } | null = null;
+  let disposed = false;
+
+  const open = (index: number): Promise<BackgroundVideoFrameProvider> => {
+    const blob = blobs[index];
+    if (!blob) return Promise.reject(new Error('背景视频已失效，请在「更换背景」中重新上传视频。'));
+    return createBackgroundVideoFrameProvider(blob, options);
+  };
+  const discardUpcoming = () => {
+    const pending = upcoming;
+    upcoming = null;
+    pending?.promise.then((provider) => provider.dispose()).catch(() => {});
+  };
+  const preload = (index: number | null) => {
+    if (index === null || index === current?.index || !blobs[index]) {
+      if (upcoming && upcoming.index !== index) discardUpcoming();
+      return;
+    }
+    if (upcoming?.index === index) return;
+    discardUpcoming();
+    const promise = open(index);
+    // 预建失败先不报：真正轮到这一条时再试一次，那时失败才算导出失败
+    promise.catch(() => {});
+    upcoming = { index, promise };
+  };
+
+  return {
+    async getFrame(index, videoTime, nextIndex) {
+      if (disposed) return null;
+      if (!current || current.index !== index) {
+        const previous = current;
+        current = null;
+        previous?.provider.dispose();
+        let provider: BackgroundVideoFrameProvider;
+        if (upcoming?.index === index) {
+          const pending = upcoming;
+          upcoming = null;
+          provider = await pending.promise.catch(() => open(index));
+        } else {
+          provider = await open(index);
+        }
+        if (disposed) {
+          provider.dispose();
+          return null;
+        }
+        current = { index, provider };
+      }
+      preload(nextIndex);
+      return current.provider.getFrame(videoTime);
+    },
+    dispose() {
+      disposed = true;
+      current?.provider.dispose();
+      current = null;
+      discardUpcoming();
+    },
+  };
+}
