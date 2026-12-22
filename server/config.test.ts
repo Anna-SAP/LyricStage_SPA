@@ -109,6 +109,15 @@ test('video background limits: defaults, env overrides and what the browser is t
   assert.equal(custom.limits.maxVideoUploadBytes, 50 * 1024 * 1024);
   assert.equal(custom.limits.shareVideoMaxBytes, 12 * 1024 * 1024);
   assert.equal(publicConfig(custom, { ffmpeg: true }).videoTranscode, false);
+
+  // 播放列表条数上限：默认 8，可调但不超过 20（硬上限），也不会小于 1；浏览器读到同一个数
+  assert.equal(cfg.limits.shareVideoMaxCount, 8);
+  assert.equal(publicConfig(cfg).limits.shareVideoMaxCount, 8);
+  assert.equal(loadConfig({ SHARE_VIDEO_MAX_COUNT: '3' }).limits.shareVideoMaxCount, 3);
+  assert.equal(loadConfig({ SHARE_VIDEO_MAX_COUNT: '500' }).limits.shareVideoMaxCount, 20);
+  assert.equal(loadConfig({ SHARE_VIDEO_MAX_COUNT: '0' }).limits.shareVideoMaxCount, 1);
+  assert.equal(loadConfig({ SHARE_VIDEO_MAX_COUNT: '2.6' }).limits.shareVideoMaxCount, 3);
+  assert.equal(loadConfig({ SHARE_VIDEO_MAX_COUNT: 'many' }).limits.shareVideoMaxCount, 8);
 });
 
 test('video URL import: defaults, env overrides, and the proxy setting never leaks', () => {

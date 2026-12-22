@@ -31,6 +31,8 @@ export interface PublicServerConfig {
     maxVideoUploadBytes?: number;
     shareVideoMaxMb?: number;
     shareVideoMaxBytes?: number;
+    /** 一个分享最多带几条背景视频（合计体积上限是 shareVideoMaxBytes） */
+    shareVideoMaxCount?: number;
     videoUrlMaxMinutes?: number;
     aiPerIpPerHour: number;
     aiPerCodePerDay: number;

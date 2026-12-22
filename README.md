@@ -2,7 +2,7 @@
 
 **在线试用：** <https://lyricstage-spa.fly.dev>（Fly.io 新加坡；空闲 15 分钟后停机，停机后第一次打开约需 5 秒。默认 BYOK：AI 功能请填自己的 Gemini API Key）
 
-上传歌词 txt 与音频（或粘贴 Suno 分享链接），由 Gemini 逐字对齐并分析情绪与视觉方向，生成逐字同步的动态歌词视频；支持多图背景轮播（每张图可设焦点与填充方式，竖屏不再切掉主体）、视频背景（上传本地视频，或粘贴 YouTube / 哔哩哔哩等视频网站的链接由服务器下载；可去除或保留视频原音并调节原音音量，构图方式与背景图相同；可在视频时间线上任选一帧作为封面——未播放时显示的画面，也是导出视频的第一帧）、中英双语显示与 AI 翻译（歌词与歌名）、链接分享，以及在浏览器内导出 16:9 / 9:16 视频和 MP3（导出前可预览成片画面）。
+上传歌词 txt 与音频（或粘贴 Suno 分享链接），由 Gemini 逐字对齐并分析情绪与视觉方向，生成逐字同步的动态歌词视频；支持多图背景轮播（每张图可设焦点与填充方式，竖屏不再切掉主体）、视频背景（一个播放列表：本地视频可多选上传，也可逐条粘贴 YouTube / 哔哩哔哩等视频网站的链接由服务器下载；多条视频按顺序依次播放、直接硬切，总时长比歌曲短时整表循环、比歌曲长时在歌曲结束处截断；可拖动排序、逐条删除；每条视频可各自去除或保留原音并调节原音音量、设置构图（方式与背景图相同）、在时间线上任选一帧作为封面——列表第一条的封面是未播放时显示的画面，也是导出视频的第一帧）、中英双语显示与 AI 翻译（歌词与歌名）、链接分享，以及在浏览器内导出 16:9 / 9:16 视频和 MP3（导出前可预览成片画面）。
 
 - 本仓库是唯一事实源。迁移来源、逐项决策与实测记录见 [MIGRATION.md](MIGRATION.md)；开发约定（架构、接口、模型分工、安全红线）见 [CLAUDE.md](CLAUDE.md)。
 - 渲染、预览、分享播放、视频导出全部在浏览器内完成，不耗 AI token；只有对齐、自动听写、AI 翻译三项在服务端调用 Gemini。
@@ -71,7 +71,8 @@ bun run build && bun run start    # 默认端口 3000，可用 PORT 覆盖
 | `SHARE_RATE_LIMIT_PER_IP_PER_HOUR` | `30` | 生成分享链接每 IP 每小时次数 |
 | `UPLOAD_CHUNKS_PER_IP_PER_HOUR` | `600` | 音频分片上传每 IP 每小时片数（每片 512 KB） |
 | `MAX_VIDEO_UPLOAD_MB` | `100` | 视频背景上传到服务器的单文件上限（只在生成分享链接或需要服务器转码时才上传；本地预览与导出不上传） |
-| `SHARE_VIDEO_MAX_MB` | `30` | 随分享保存的视频背景上限（`shares/<id>/video.bin`，占持久化磁盘与出站流量）；也是服务器转码的目标体积 |
+| `SHARE_VIDEO_MAX_MB` | `30` | 一个分享里**全部背景视频合计**的上限（`shares/<id>/video-<n>.bin`，占持久化磁盘与出站流量）；也是服务器转码的目标体积。播放列表里多条视频分摊这一份额度，所以每个视频分享占用的磁盘与只有一条视频时一样有界 |
+| `SHARE_VIDEO_MAX_COUNT` | `8` | 视频背景播放列表最多几条（1–20；添加时与生成分享时都按它检查，界面上明示） |
 | `VIDEO_TRANSCODE_ENABLED` | `true` | 浏览器播不了的视频格式由服务器 ffmpeg 转成 MP4（H.264 + AAC，长边 ≤ 1280）；`false` 或没有 ffmpeg 时关闭，改为提示用户先自行转码 |
 | `VIDEO_TRANSCODE_PER_IP_PER_HOUR` | `6` | 视频转码每 IP 每小时次数（同一时间全站只转一个） |
 | `VIDEO_TRANSCODE_TIMEOUT_SECONDS` | `600` | 单次转码超时（秒） |
@@ -120,7 +121,7 @@ bun run build && bun run start    # 默认端口 3000，可用 PORT 覆盖
 - **限流**：每 IP 每小时 AI 请求数；Suno 解析、分片上传、生成分享也各自按 IP 限流。
 - **熔断**：所有者 Key 的每日调用数 / token 数到上限后，当天所有使用所有者 Key 的请求直接拒绝（账本存于 `$DATA_DIR/state/`，重启不清零）；`AI_DISABLED=true` 一键关闭全部 AI。
 - **大小与时长**：音频大小、时长上限；分享总大小上限（提示里写明当前有几张背景图、合计多大）；Suno 抓取有超时与大小上限。
-- **视频背景**：视频只在生成分享链接或需要服务器转码时才上传，有单文件上限、分享视频上限、按 IP 的上传 / 转码限流；转码全站同时只跑一个且有超时；数据盘空闲空间低于保留值时拒绝新的视频上传 / 转码 / 视频分享（其他功能不受影响）。
+- **视频背景**：视频只在生成分享链接或需要服务器转码时才上传，有单文件上限、分享视频上限（播放列表的条数上限 `SHARE_VIDEO_MAX_COUNT`，以及一个分享里全部视频**合计**的体积上限 `SHARE_VIDEO_MAX_MB`——多条视频分摊同一份额度；两项都在面板里明示，超限时拒绝并提示）、按 IP 的上传 / 转码限流；转码全站同时只跑一个且有超时；数据盘空闲空间低于保留值时拒绝新的视频上传 / 转码 / 视频分享（其他功能不受影响）。
 - **从链接导入视频**：服务器用 yt-dlp 下载链接里的视频（最高 720p），之后它就是一个普通的临时视频，与上传的视频走同一套上限与清理。保护措施：
   - 只接受 `http(s)` 链接；指向本机、内网、Fly 内部域名的链接直接拒绝。yt-dlp 的**所有**出站连接（包括跳转、播放列表里的分片）都经过一个只监听本机的出站防护代理：由它解析域名，任何一条解析结果不是公网地址就拒绝，并连接到它验证过的那个 IP（防 DNS 重绑定）。
   - 时长上限、体积上限（估算超过上限时自动降到 480p / 360p，仍超过则拒绝）、单次超时、每 IP 每小时次数、全站同时只下载一个、每日总流量上限（账本存于 `$DATA_DIR/state/video-url-import.json`，重启不清零）、磁盘余量检查。
@@ -135,7 +136,7 @@ bun run build && bun run start    # 默认端口 3000，可用 PORT 覆盖
 
 ## 分享与数据存储
 
-- 分享链接格式 `/?share=<id>`（与原版一致，旧链接继续可用）。数据存于 `$DATA_DIR/shares/<id>/meta.json` + `audio.bin`（背景是视频的分享另有 `video.bin`，meta 里追加 `videoMimeType` 与视频背景设置，选过封面时还有 `coverTimeSec` / `coverDataUrl`——封面在视频里的位置与那一帧的图片，旧分享没有这两个字段时开头显示视频的开头；视频文件丢失时该分享退回默认背景，仍可打开）；`meta.json` 字段只追加不改义，包含歌词与时间轴、译文、歌名译文（`titleTranslation`；旧分享没有该字段时标题按仅原文显示）、双语显示模式、歌词位置、歌词颜色（`lyricColor`，预设色板的 id；只在选过颜色时才写，旧分享没有该字段时按默认字色显示）、背景设置（多图、轮播、过渡，以及每张图的焦点与填充方式；旧分享没有这些字段时按居中裁切显示）、情绪标签与中央歌名卡的显示控制（`moodLabel` / `showMoodLabel` / `showTitleCard` / `titleCardPosition`；旧分享没有这些字段时显示 AI 原标签、歌名卡居中显示）。
+- 分享链接格式 `/?share=<id>`（与原版一致，旧链接继续可用）。数据存于 `$DATA_DIR/shares/<id>/meta.json` + `audio.bin`（背景是视频的分享另有 `video-0.bin`、`video-1.bin`…——播放列表里每条视频一个文件，序号就是它在列表里的位置，经 `/api/shares/<id>/video/<序号>` 读取；meta 里追加 `videoMimeTypes` 与视频背景设置 `customBackground.videos[]`，第一条选过封面时还有 `coverTimeSec` / `coverDataUrl`——封面在视频里的位置与那一帧的图片，没有这两个字段时开头显示视频的开头。改成播放列表之前生成的视频分享是单个 `video.bin` + `videoMimeType`、设置直接写在 `customBackground` 上，照常可以打开，按只有一条视频的列表显示，与以前一致。某条视频的文件丢失时跳过那一条，全部丢失时该分享退回默认背景，仍可打开）；`meta.json` 字段只追加不改义，包含歌词与时间轴、译文、歌名译文（`titleTranslation`；旧分享没有该字段时标题按仅原文显示）、双语显示模式、歌词位置、歌词颜色（`lyricColor`，预设色板的 id；只在选过颜色时才写，旧分享没有该字段时按默认字色显示）、背景设置（多图、轮播、过渡，以及每张图的焦点与填充方式；旧分享没有这些字段时按居中裁切显示）、情绪标签与中央歌名卡的显示控制（`moodLabel` / `showMoodLabel` / `showTitleCard` / `titleCardPosition`；旧分享没有这些字段时显示 AI 原标签、歌名卡居中显示）。
 - 线上 `DATA_DIR=/app/.data`，挂载 Fly Volume `lyricstage_data`；目录结构与原版 `.data` 相同：`shares/`（分享）、`temp/`（临时音频与临时视频，6 小时清理）、`state/`（用量账本、链接导入的每日流量账本）。重新部署、停机唤醒都不会清空分享——每次部署都会实测（见下文 CD 步骤）。
 - Fly 每天自动给 Volume 做快照，保留 5 天（10 GB 以内免费），误删可用 `fly volumes snapshots list` 找回。
 - 前端不使用 IndexedDB；浏览器只保存「AI 访问」里的 Key / 邀请码。
@@ -263,7 +264,7 @@ curl -L https://fly.io/install.sh | sh
 | `ACCESS_MODE` | `byok`（默认）/ `invite` / `hybrid` |
 | `OWNER_KEY_APPROVED` | 额度保护验收通过后设为 `true`，才允许部署 invite / hybrid |
 | `HEALTH_SHARE_ID` | 一个已有分享 ID，每次部署与回滚后检查它能打开 |
-| `AI_DISABLED`、`AI_RATE_LIMIT_PER_IP_PER_HOUR`、`AI_DAILY_LIMIT_PER_CODE`、`AI_DAILY_BUDGET_CALLS`、`AI_DAILY_BUDGET_TOKENS`、`MAX_AUDIO_MB`、`MAX_AUDIO_MINUTES`、`SHARE_MAX_MB`、`SUNO_RATE_LIMIT_PER_IP_PER_HOUR`、`SHARE_RATE_LIMIT_PER_IP_PER_HOUR`、`UPLOAD_CHUNKS_PER_IP_PER_HOUR`、`IDLE_SHUTDOWN_MINUTES`、`MAX_VIDEO_UPLOAD_MB`、`SHARE_VIDEO_MAX_MB`、`VIDEO_TRANSCODE_ENABLED`、`VIDEO_URL_IMPORT_ENABLED`、`VIDEO_URL_IMPORT_DAILY_MB`、`VIDEO_URL_MAX_MINUTES`、`VIDEO_URL_IMPORT_PER_IP_PER_HOUR` | 设置了才传给应用，覆盖默认值（含义见「环境变量」） |
+| `AI_DISABLED`、`AI_RATE_LIMIT_PER_IP_PER_HOUR`、`AI_DAILY_LIMIT_PER_CODE`、`AI_DAILY_BUDGET_CALLS`、`AI_DAILY_BUDGET_TOKENS`、`MAX_AUDIO_MB`、`MAX_AUDIO_MINUTES`、`SHARE_MAX_MB`、`SUNO_RATE_LIMIT_PER_IP_PER_HOUR`、`SHARE_RATE_LIMIT_PER_IP_PER_HOUR`、`UPLOAD_CHUNKS_PER_IP_PER_HOUR`、`IDLE_SHUTDOWN_MINUTES`、`MAX_VIDEO_UPLOAD_MB`、`SHARE_VIDEO_MAX_MB`、`SHARE_VIDEO_MAX_COUNT`、`VIDEO_TRANSCODE_ENABLED`、`VIDEO_URL_IMPORT_ENABLED`、`VIDEO_URL_IMPORT_DAILY_MB`、`VIDEO_URL_MAX_MINUTES`、`VIDEO_URL_IMPORT_PER_IP_PER_HOUR` | 设置了才传给应用，覆盖默认值（含义见「环境变量」） |
 
 改了 Variables 之后，在 **Actions → CI/CD → Run workflow**（选 main）重新部署一次才生效。
 

@@ -8,11 +8,17 @@ import {
   VIDEO_COVER_FRAME_STEP_SEC,
   type VideoCoverSelection,
 } from '../core/backgroundVideo';
-import type { BackgroundVideoSettings } from '../types/lyricVideo';
+import type { BackgroundVideoItem } from '../types/lyricVideo';
 import { captureVideoCoverFrame } from '../video/videoCover';
 
 interface VideoCoverPickerProps {
-  video: BackgroundVideoSettings;
+  /** 播放列表里正在编辑的那一条 */
+  video: BackgroundVideoItem;
+  /**
+   * 这一条是不是列表的第一条。整个背景的封面取第一条的（未播放时的画面、导出视频的第一帧）；
+   * 其余各条选的封面只用作列表里的缩略图。缺省 true（只有一条视频时）。
+   */
+  isFirst?: boolean;
   /** 浏览器里这份视频的地址（本地上传与从链接导入的都是同一种） */
   src: string | null;
   disabled?: boolean;
@@ -33,7 +39,14 @@ const MAX_SEEK_RETRIES = 2;
  * 视频封面选择：在整条视频的时间线上拖动，小窗实时显示那一帧；停下后把这一帧存为封面。
  * 封面是歌词 MV 未播放时的画面，也是导出视频的第一帧（见 core/backgroundVideo.ts 的 isVideoCoverMoment）。
  */
-export function VideoCoverPicker({ video, src, disabled, onCommit, onShowInPreview }: VideoCoverPickerProps) {
+export function VideoCoverPicker({
+  video,
+  isFirst = true,
+  src,
+  disabled,
+  onCommit,
+  onShowInPreview,
+}: VideoCoverPickerProps) {
   const saved = useMemo(
     () => readVideoCover(video),
     [video.coverDataUrl, video.coverTimeSec, video.duration],
@@ -183,8 +196,10 @@ export function VideoCoverPicker({ video, src, disabled, onCommit, onShowInPrevi
               {saved ? `当前封面：视频 ${formatVideoCoverTime(saved.coverTimeSec)} 处的画面` : '当前封面：默认（视频开头）'}
             </span>
           </div>
-          <p className="mt-0.5 text-[11px] leading-relaxed text-[#A1A1AA]">
-            拖动选择视频里的任意一帧：它是歌词 MV 未播放时显示的画面，也是导出视频的第一帧。
+          <p className="mt-0.5 text-[11px] leading-relaxed text-[#A1A1AA]" data-testid="bg-video-cover-hint">
+            {isFirst
+              ? '拖动选择视频里的任意一帧：它是歌词 MV 未播放时显示的画面，也是导出视频的第一帧。'
+              : '拖动选择这条视频里的任意一帧作为它在列表里的缩略图。歌词 MV 未播放时显示的画面、导出视频的第一帧取的是列表第一条的封面；把这一条排到最前面，它的封面就会生效。'}
           </p>
 
           <input
@@ -233,7 +248,7 @@ export function VideoCoverPicker({ video, src, disabled, onCommit, onShowInPrevi
               <RotateCcw className="h-3 w-3" />
               <span>恢复默认</span>
             </button>
-            {onShowInPreview && (
+            {onShowInPreview && isFirst && (
               <button
                 type="button"
                 className={buttonClass}

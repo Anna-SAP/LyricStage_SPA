@@ -14,6 +14,7 @@ import {
 import type {
   BackgroundFitMode,
   BackgroundVideoAudioMode,
+  BackgroundVideoItem,
   BackgroundVideoSettings,
   CustomBackground,
 } from '../types/lyricVideo';
@@ -37,10 +38,104 @@ export const MAX_VIDEO_COVER_CHARS = 1_400_000;
  */
 export const VIDEO_COVER_HOLD_SEC = 0.03;
 
+/**
+ * 播放列表条数的硬上限（任何配置都不能超过）：分享白名单与服务端配置 `SHARE_VIDEO_MAX_COUNT` 都以它为顶。
+ */
+export const MAX_VIDEO_PLAYLIST_ITEMS = 20;
+/** 读不到服务端配置时，面板按这个条数上限处理（与服务端 `SHARE_VIDEO_MAX_COUNT` 的默认值一致） */
+export const DEFAULT_VIDEO_PLAYLIST_MAX_ITEMS = 8;
+
 export function isVideoBackground(
   customBackground?: CustomBackground | null,
 ): customBackground is BackgroundVideoSettings {
   return Boolean(customBackground && customBackground.type === 'video');
+}
+
+function finiteOr(value: unknown, fallback: number): number {
+  return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
+}
+
+/** 旧数据（字段直接写在背景这一层的单条视频）换成列表里的一条；同一个对象只换一次。 */
+const legacyVideoItems = new WeakMap<object, BackgroundVideoItem[]>();
+/** 旧数据换成列表后那一条的 id（旧数据里没有 id） */
+export const LEGACY_VIDEO_ITEM_ID = 'video-1';
+
+function legacyVideoItem(bg: BackgroundVideoSettings): BackgroundVideoItem {
+  const item: BackgroundVideoItem = {
+    id: LEGACY_VIDEO_ITEM_ID,
+    duration: Math.max(0, finiteOr(bg.duration, 0)),
+    width: Math.max(0, finiteOr(bg.width, 0)),
+    height: Math.max(0, finiteOr(bg.height, 0)),
+  };
+  if (bg.videoId !== undefined) item.videoId = bg.videoId;
+  if (bg.fileName !== undefined) item.fileName = bg.fileName;
+  if (bg.mimeType !== undefined) item.mimeType = bg.mimeType;
+  if (bg.sizeBytes !== undefined) item.sizeBytes = bg.sizeBytes;
+  if (bg.hasAudio !== undefined) item.hasAudio = bg.hasAudio;
+  if (bg.posterDataUrl !== undefined) item.posterDataUrl = bg.posterDataUrl;
+  if (bg.coverTimeSec !== undefined) item.coverTimeSec = bg.coverTimeSec;
+  if (bg.coverDataUrl !== undefined) item.coverDataUrl = bg.coverDataUrl;
+  if (bg.audioMode !== undefined) item.audioMode = bg.audioMode;
+  if (bg.audioReductionPercent !== undefined) item.audioReductionPercent = bg.audioReductionPercent;
+  if (bg.focalX !== undefined) item.focalX = bg.focalX;
+  if (bg.focalY !== undefined) item.focalY = bg.focalY;
+  if (bg.fit !== undefined) item.fit = bg.fit;
+  return item;
+}
+
+/**
+ * 视频背景的播放列表（按播放顺序）。所有读取视频背景的地方都走它：
+ * - 新数据：`videos` 数组原样返回；
+ * - 旧项目 / 旧分享（单条视频，字段写在背景这一层）：视为只有一条的列表，显示与以前一致；
+ * - 不是视频背景：空列表。
+ */
+export function getBackgroundVideos(customBackground?: CustomBackground | null): BackgroundVideoItem[] {
+  if (!isVideoBackground(customBackground)) return [];
+  if (Array.isArray(customBackground.videos)) return customBackground.videos;
+  let items = legacyVideoItems.get(customBackground);
+  if (!items) {
+    items = [legacyVideoItem(customBackground)];
+    legacyVideoItems.set(customBackground, items);
+  }
+  return items;
+}
+
+/** 用一份新的列表组出视频背景：只带 `videos` 与共用的遮罩 / 虚化，旧的单条字段不再写出。 */
+export function buildVideoBackground(
+  videos: BackgroundVideoItem[],
+  shared: { scrimOpacity?: unknown; blurPx?: unknown } | null | undefined,
+): BackgroundVideoSettings {
+  return {
+    type: 'video',
+    videos,
+    scrimOpacity: finiteOr(shared?.scrimOpacity, DEFAULT_VIDEO_SCRIM_OPACITY),
+    blurPx: finiteOr(shared?.blurPx, 0),
+  };
+}
+
+/** 把视频背景整理成列表形式（旧的单条数据升级为只有一条的列表）；已经是列表形式的原样返回。 */
+export function normalizeVideoBackground(customBackground: BackgroundVideoSettings): BackgroundVideoSettings {
+  if (Array.isArray(customBackground.videos)) return customBackground;
+  return buildVideoBackground(getBackgroundVideos(customBackground), customBackground);
+}
+
+/** 逐条改写列表（fn 返回原对象表示不改）；其余设置原样保留。 */
+export function mapBackgroundVideos(
+  customBackground: BackgroundVideoSettings,
+  fn: (item: BackgroundVideoItem, index: number) => BackgroundVideoItem,
+): BackgroundVideoSettings {
+  return buildVideoBackground(getBackgroundVideos(customBackground).map(fn), customBackground);
+}
+
+/** 只改指定的几条（itemIds 为 'all' 时改全部）。 */
+export function patchBackgroundVideos(
+  customBackground: BackgroundVideoSettings,
+  itemIds: readonly string[] | 'all',
+  fn: (item: BackgroundVideoItem) => BackgroundVideoItem,
+): BackgroundVideoSettings {
+  return mapBackgroundVideos(customBackground, (item) =>
+    itemIds === 'all' || itemIds.includes(item.id) ? fn(item) : item,
+  );
 }
 
 export function resolveVideoAudioMode(value: unknown): BackgroundVideoAudioMode {
@@ -58,7 +153,7 @@ export function clampAudioReductionPercent(value: unknown): number {
  * 视频没有音轨（hasAudio === false）时恒为 0。
  */
 export function getVideoAudioGain(
-  settings?: Pick<BackgroundVideoSettings, 'audioMode' | 'audioReductionPercent' | 'hasAudio'> | null,
+  settings?: Pick<BackgroundVideoItem, 'audioMode' | 'audioReductionPercent' | 'hasAudio'> | null,
 ): number {
   if (!settings || settings.hasAudio === false) return 0;
   if (resolveVideoAudioMode(settings.audioMode) !== 'keep') return 0;
@@ -135,14 +230,20 @@ export function readVideoCover(
   return { coverTimeSec: clampVideoCoverTime(raw.coverTimeSec, duration), coverDataUrl: dataUrl };
 }
 
-/** 设置 / 清除封面（cover 为 null = 恢复默认）。不改其他设置。 */
-export function setVideoCover(
-  video: BackgroundVideoSettings,
-  cover: VideoCoverSelection | null,
-): BackgroundVideoSettings {
+/** 设置 / 清除列表里某一条的封面（cover 为 null = 恢复默认）。不改它的其他设置。 */
+export function setVideoCover(video: BackgroundVideoItem, cover: VideoCoverSelection | null): BackgroundVideoItem {
   const { coverTimeSec: _time, coverDataUrl: _dataUrl, ...rest } = video;
   const valid = cover ? readVideoCover({ ...cover, duration: video.duration }) : null;
   return valid ? { ...rest, ...valid } : rest;
+}
+
+/**
+ * 整个视频背景的封面：列表第一条选定的封面（规则与单条视频时相同——它是歌词 MV 未播放时的画面，
+ * 也是导出视频的第一帧）。其余各条的封面只用作列表缩略图。没有 / 无效时返回 null。
+ */
+export function getVideoBackgroundCover(customBackground?: CustomBackground | null): VideoCoverSelection | null {
+  const first = getBackgroundVideos(customBackground)[0];
+  return first ? readVideoCover(first) : null;
 }
 
 function safeDuration(value: unknown): number {
@@ -188,41 +289,59 @@ export function shouldResyncVideo(
  * 偏差超过 shouldResyncVideo 的阈值时由调用方直接 seek。
  */
 export function getVideoCatchUpRate(actual: number, expected: number, videoDuration: number): number {
-  const drift = getLoopedTimeDrift(actual, expected, videoDuration);
-  if (Math.abs(drift) <= 0.02) return 1;
+  return getCatchUpRateForDrift(getLoopedTimeDrift(actual, expected, videoDuration));
+}
+
+/** 同上，直接给偏差（秒，实际 − 应该）：播放列表里的每一条自己不循环，偏差不用绕回。 */
+export function getCatchUpRateForDrift(drift: number): number {
+  if (!Number.isFinite(drift) || Math.abs(drift) <= 0.02) return 1;
   const rate = 1 - Math.max(-0.08, Math.min(0.08, drift * 0.5));
   return Math.round(rate * 1000) / 1000;
 }
 
-/** 视频以 cover 填充时，在指定画幅下被裁掉的面积占比超过阈值则返回该占比，否则返回 null。 */
+export interface VideoCropWarning {
+  /** 被裁得最多的那一条被裁掉的面积占比 */
+  cropFraction: number;
+  /** 超过阈值的各条的 id（“一键改用模糊填充”只改这几条） */
+  itemIds: string[];
+}
+
+/**
+ * 以 cover 填充的视频里，在指定画幅下被裁掉的面积占比超过阈值的那些；一条都没有时返回 null。
+ */
 export function getVideoCropWarning(
   customBackground: CustomBackground | null | undefined,
   aspect: FrameAspect,
   threshold = CROP_WARNING_THRESHOLD,
-): number | null {
-  if (!isVideoBackground(customBackground)) return null;
-  if (resolveImageFraming(customBackground).fit !== 'cover') return null;
-  if (!(customBackground.width > 0) || !(customBackground.height > 0)) return null;
+): VideoCropWarning | null {
   const frame = getFrameSizeForAspect(aspect);
-  const crop = estimateCoverCropFraction(
-    customBackground.width,
-    customBackground.height,
-    frame.width,
-    frame.height,
-  );
-  return crop > threshold ? crop : null;
+  let worst = 0;
+  const itemIds: string[] = [];
+  for (const item of getBackgroundVideos(customBackground)) {
+    if (resolveImageFraming(item).fit !== 'cover') continue;
+    if (!(item.width > 0) || !(item.height > 0)) continue;
+    const crop = estimateCoverCropFraction(item.width, item.height, frame.width, frame.height);
+    if (crop > threshold) {
+      itemIds.push(item.id);
+      worst = Math.max(worst, crop);
+    }
+  }
+  return itemIds.length > 0 ? { cropFraction: worst, itemIds } : null;
 }
 
-/** 修改视频背景的构图设置（焦点 / 填充方式），其余字段原样保留。 */
+/** 修改列表里指定几条（或全部）的构图设置（焦点 / 填充方式），其余字段原样保留。 */
 export function updateBackgroundVideoFraming(
   customBackground: BackgroundVideoSettings,
+  itemIds: readonly string[] | 'all',
   patch: { focalX?: number; focalY?: number; fit?: BackgroundFitMode },
 ): BackgroundVideoSettings {
-  const next: BackgroundVideoSettings = { ...customBackground };
-  if (patch.focalX !== undefined) next.focalX = clampFocal(patch.focalX);
-  if (patch.focalY !== undefined) next.focalY = clampFocal(patch.focalY);
-  if (patch.fit !== undefined && isBackgroundFitMode(patch.fit)) next.fit = patch.fit;
-  return next;
+  return patchBackgroundVideos(customBackground, itemIds, (item) => {
+    const next: BackgroundVideoItem = { ...item };
+    if (patch.focalX !== undefined) next.focalX = clampFocal(patch.focalX);
+    if (patch.focalY !== undefined) next.focalY = clampFocal(patch.focalY);
+    if (patch.fit !== undefined && isBackgroundFitMode(patch.fit)) next.fit = patch.fit;
+    return next;
+  });
 }
 
 function clampNumber(value: unknown, min: number, max: number, fallback: number): number {
@@ -236,18 +355,16 @@ function shortString(value: unknown, maxLength: number): string | undefined {
   return trimmed ? trimmed.slice(0, maxLength) : undefined;
 }
 
-/**
- * 随分享保存的视频背景字段白名单（前端提交前与服务端写 meta.json 前都走它）。
- * 会话句柄 `videoId` 不进分享；视频文件由服务端另存为 `shares/<id>/video.bin`。
- * 输入不是合法的视频背景时返回 null。
- */
-export function sanitizeVideoBackgroundForShare(input: unknown): BackgroundVideoSettings | null {
-  if (!input || typeof input !== 'object') return null;
-  const raw = input as Record<string, unknown>;
-  if (raw.type !== 'video') return null;
+const SHARED_ITEM_ID_PATTERN = /^[A-Za-z0-9_-]{1,40}$/;
+
+function sanitizeVideoItemForShare(
+  raw: Record<string, unknown>,
+  id: string,
+  keepCover: boolean,
+): BackgroundVideoItem {
   const framing = resolveImageFraming(raw as { focalX?: number; focalY?: number; fit?: BackgroundFitMode });
-  const out: BackgroundVideoSettings = {
-    type: 'video',
+  const out: BackgroundVideoItem = {
+    id,
     duration: Math.round(clampNumber(raw.duration, 0, 24 * 3600, 0) * 1000) / 1000,
     width: Math.round(clampNumber(raw.width, 0, 16384, 0)),
     height: Math.round(clampNumber(raw.height, 0, 16384, 0)),
@@ -256,8 +373,6 @@ export function sanitizeVideoBackgroundForShare(input: unknown): BackgroundVideo
     focalX: framing.focalX,
     focalY: framing.focalY,
     fit: framing.fit,
-    scrimOpacity: clampNumber(raw.scrimOpacity, 0, MAX_VIDEO_SCRIM_OPACITY, DEFAULT_VIDEO_SCRIM_OPACITY),
-    blurPx: Math.round(clampNumber(raw.blurPx, 0, MAX_VIDEO_BLUR_PX, 0)),
   };
   const fileName = shortString(raw.fileName, 200);
   if (fileName) out.fileName = fileName;
@@ -274,12 +389,47 @@ export function sanitizeVideoBackgroundForShare(input: unknown): BackgroundVideo
   ) {
     out.posterDataUrl = raw.posterDataUrl;
   }
-  const cover = readVideoCover({ ...raw, duration: out.duration });
+  const cover = keepCover ? readVideoCover({ ...raw, duration: out.duration }) : null;
   if (cover) {
     out.coverTimeSec = cover.coverTimeSec;
     out.coverDataUrl = cover.coverDataUrl;
   }
   return out;
+}
+
+/**
+ * 随分享保存的视频背景字段白名单（前端提交前与服务端写 meta.json 前都走它）。
+ * - 输出一律是列表形式（`videos`）；旧的单条数据升级为只有一条的列表。
+ * - 会话句柄 `videoId` 不进分享；视频文件由服务端另存为 `shares/<id>/video-<序号>.bin`，序号 = 列表里的位置。
+ * - 封面只保留第一条的：分享页不能编辑背景，只有它会被画出来（未播放时的画面），其余各条的封面
+ *   只是编辑面板里的缩略图，存进去只会白占持久化磁盘。
+ * 输入不是合法的视频背景（不是视频、列表为空、条数超过硬上限、某一条不是对象）时返回 null。
+ */
+export function sanitizeVideoBackgroundForShare(input: unknown): BackgroundVideoSettings | null {
+  if (!input || typeof input !== 'object') return null;
+  const raw = input as Record<string, unknown>;
+  if (raw.type !== 'video') return null;
+  const rawItems: unknown[] = Array.isArray(raw.videos) ? raw.videos : [raw];
+  if (rawItems.length === 0 || rawItems.length > MAX_VIDEO_PLAYLIST_ITEMS) return null;
+  const usedIds = new Set<string>();
+  const videos: BackgroundVideoItem[] = [];
+  for (let index = 0; index < rawItems.length; index += 1) {
+    const rawItem = rawItems[index];
+    if (!rawItem || typeof rawItem !== 'object') return null;
+    const record = rawItem as Record<string, unknown>;
+    // 列表项自己的 id：合法且不重复才沿用（旧的单条数据没有，背景对象上的其他 id 也不算）
+    const given = Array.isArray(raw.videos) && typeof record.id === 'string' ? record.id : '';
+    const id =
+      SHARED_ITEM_ID_PATTERN.test(given) && !usedIds.has(given) ? given : `video-${index + 1}`;
+    usedIds.add(id);
+    videos.push(sanitizeVideoItemForShare(record, id, index === 0));
+  }
+  return {
+    type: 'video',
+    videos,
+    scrimOpacity: clampNumber(raw.scrimOpacity, 0, MAX_VIDEO_SCRIM_OPACITY, DEFAULT_VIDEO_SCRIM_OPACITY),
+    blurPx: Math.round(clampNumber(raw.blurPx, 0, MAX_VIDEO_BLUR_PX, 0)),
+  };
 }
 
 /**
@@ -323,9 +473,9 @@ export function mixLoopedOverlayAudio(
   return out;
 }
 
-/** 页面信息行 / 面板里的原音状态文字。 */
+/** 页面信息行 / 面板里的原音状态文字（针对一条视频）。 */
 export function describeVideoAudio(
-  settings: Pick<BackgroundVideoSettings, 'audioMode' | 'audioReductionPercent' | 'hasAudio'>,
+  settings: Pick<BackgroundVideoItem, 'audioMode' | 'audioReductionPercent' | 'hasAudio'>,
 ): string {
   if (settings.hasAudio === false) return '无原音';
   if (resolveVideoAudioMode(settings.audioMode) !== 'keep') return '已去除原音';
@@ -333,6 +483,21 @@ export function describeVideoAudio(
   if (reduction <= 0) return '保留原音';
   if (reduction >= 100) return '原音已消音';
   return `保留原音（降低 ${reduction}%）`;
+}
+
+/**
+ * 页面信息行里整个视频背景的说明：只有一条时与以前相同（原音状态）；多条时带上条数，
+ * 各条原音设置一致就直接写，不一致写“部分保留原音”。
+ */
+export function describeVideoBackground(customBackground?: CustomBackground | null): string {
+  const items = getBackgroundVideos(customBackground);
+  if (items.length === 0) return '';
+  if (items.length === 1) return describeVideoAudio(items[0]);
+  const texts = new Set(items.map((item) => describeVideoAudio(item)));
+  const audible = items.filter((item) => getVideoAudioGain(item) > 0).length;
+  const audio =
+    texts.size === 1 ? [...texts][0] : audible === 0 ? '已去除原音' : audible === items.length ? '保留原音' : '部分保留原音';
+  return `${items.length} 条 · ${audio}`;
 }
 
 /** “0:12” / “1:05:03” 这样的时长文字。 */

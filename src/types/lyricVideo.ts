@@ -121,17 +121,19 @@ export type LyricPosition =
 export type BackgroundVideoAudioMode = 'mute' | 'keep';
 
 /**
- * 视频背景。视频文件本身不放进项目数据：本次会话里由 `videoId` 指向浏览器内存中的文件
- * （`src/video/backgroundVideoStore.ts`），分享时另存为 `shares/<id>/video.bin`。
- * 取值、默认值与循环规则集中在 `src/core/backgroundVideo.ts`。
+ * 视频背景播放列表里的一条视频。每条独立保留自己的封面帧、原音处理与构图；
+ * 压暗遮罩与虚化是整个背景共用的（见 `BackgroundVideoSettings`）。
+ * 视频文件本身不放进项目数据：本次会话里由 `videoId` 指向浏览器内存中的文件
+ * （`src/video/backgroundVideoStore.ts`），分享时另存为 `shares/<id>/video-<序号>.bin`。
  */
-export interface BackgroundVideoSettings {
-  type: 'video';
+export interface BackgroundVideoItem {
+  /** 列表内的稳定 id（选中、排序、列表 key）；随分享保存。 */
+  id: string;
   /** 本次会话内的视频资源句柄；不写进分享数据。 */
   videoId?: string;
   fileName?: string;
   mimeType?: string;
-  /** 视频时长（秒）。短于歌曲时循环播放，长于歌曲时在歌曲结束处截断。 */
+  /** 视频时长（秒）：它在播放列表时间线上占的长度。 */
   duration: number;
   /** 显示尺寸（已应用旋转），用于构图与裁切估算。 */
   width: number;
@@ -139,12 +141,12 @@ export interface BackgroundVideoSettings {
   sizeBytes?: number;
   /** 视频是否带音轨；缺省 = 未知（按可能有处理）。 */
   hasAudio?: boolean;
-  /** 封面帧（小尺寸 JPEG dataUrl）：缩略图、构图面板，以及视频帧尚未就绪时的画面。 */
+  /** 首帧小图（小尺寸 JPEG dataUrl）：缩略图、构图面板，以及视频帧尚未就绪时的画面。 */
   posterDataUrl?: string;
   /**
    * 用户选定的封面：`coverTimeSec` 是它在视频时间线上的位置（秒），`coverDataUrl` 是那一帧的画面
-   * （JPEG dataUrl，长边 ≤ 1280）。两者成对出现；缺省 = 没选过，未播放时照常显示视频开头。
-   * 歌词 MV 未播放时（歌曲时间在开头）背景画这一帧，导出的视频文件里它是第一帧。
+   * （JPEG dataUrl，长边 ≤ 1280）。两者成对出现；缺省 = 没选过。
+   * 列表第一条的封面是歌词 MV 未播放时的画面，也是导出视频的第一帧；其余各条的封面只用作列表缩略图。
    */
   coverTimeSec?: number;
   coverDataUrl?: string;
@@ -156,8 +158,38 @@ export interface BackgroundVideoSettings {
   focalX?: number;
   focalY?: number;
   fit?: BackgroundFitMode;
+}
+
+/**
+ * 视频背景：一个播放列表（`videos`）+ 整个背景共用的压暗遮罩与虚化。
+ * 按列表顺序依次播放、条与条之间硬切；总时长短于歌曲时整表循环，长于歌曲时在歌曲结束处截断。
+ * 取值、默认值与时间映射集中在 `src/core/backgroundVideo.ts` 与 `src/core/backgroundVideoPlaylist.ts`。
+ *
+ * 旧项目 / 旧分享只有一条视频，字段直接写在这一层（没有 `videos`）：读取时一律经
+ * `getBackgroundVideos` 视为“只有一条的列表”，显示与以前一致。新数据只写 `videos`。
+ */
+export interface BackgroundVideoSettings {
+  type: 'video';
+  videos?: BackgroundVideoItem[];
   scrimOpacity: number;
   blurPx: number;
+  // ---- 以下是旧数据（单条视频）的字段，只由 getBackgroundVideos 读取 ----
+  videoId?: string;
+  fileName?: string;
+  mimeType?: string;
+  duration?: number;
+  width?: number;
+  height?: number;
+  sizeBytes?: number;
+  hasAudio?: boolean;
+  posterDataUrl?: string;
+  coverTimeSec?: number;
+  coverDataUrl?: string;
+  audioMode?: BackgroundVideoAudioMode;
+  audioReductionPercent?: number;
+  focalX?: number;
+  focalY?: number;
+  fit?: BackgroundFitMode;
 }
 
 export type CustomBackground =

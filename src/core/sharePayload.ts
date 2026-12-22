@@ -14,15 +14,23 @@ import { readTitleCardControls } from './titleCard.ts';
 export function buildSharePayload(
   project: LyricVideoProject,
   audio: { serverAudioId?: string; mimeType: string },
-  /** 视频背景已上传到服务端的临时文件 id（只有视频背景需要） */
-  video?: { serverVideoId?: string },
+  /**
+   * 视频背景各条视频已上传到服务端的临时文件 id（只有视频背景需要），顺序与播放列表一致。
+   * 只有一条时也可以用 `serverVideoId`（旧写法）。
+   */
+  video?: { serverVideoIds?: readonly string[]; serverVideoId?: string },
 ) {
   const titleTranslation = normalizeTitleTranslation(project.titleTranslation);
-  // 视频背景：只带白名单里的设置，会话句柄不进分享；视频文件由服务端按 serverVideoId 另存
+  // 视频背景：只带白名单里的设置（列表形式），会话句柄不进分享；视频文件由服务端按 serverVideoIds 逐条另存
   const sharedBackground: CustomBackground =
     project.customBackground?.type === 'video'
       ? sanitizeVideoBackgroundForShare(project.customBackground) ?? { type: 'theme' }
       : project.customBackground || { type: 'theme' };
+  const serverVideoIds = video?.serverVideoIds?.length
+    ? [...video.serverVideoIds]
+    : video?.serverVideoId
+      ? [video.serverVideoId]
+      : [];
   return {
     title: project.title,
     titleTranslation: titleTranslation ?? '',
@@ -46,8 +54,6 @@ export function buildSharePayload(
     ...readTitleCardControls(project),
     serverAudioId: audio.serverAudioId,
     mimeType: audio.mimeType,
-    ...(sharedBackground.type === 'video' && video?.serverVideoId
-      ? { serverVideoId: video.serverVideoId }
-      : {}),
+    ...(sharedBackground.type === 'video' && serverVideoIds.length > 0 ? { serverVideoIds } : {}),
   };
 }

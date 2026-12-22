@@ -26,7 +26,6 @@ import {
   targetOwnsArrowKeys,
 } from '../core/backgroundImageNav';
 import type { BackgroundImageItem, CustomBackground } from '../types/lyricVideo';
-import { releaseBackgroundVideo } from '../video/backgroundVideoStore';
 import { BackgroundFramingEditor, FIT_MODE_OPTIONS } from './BackgroundFramingEditor';
 import { BackgroundVideoPanel } from './BackgroundVideoPanel';
 
@@ -212,14 +211,6 @@ export function BackgroundDrawer({
       ? customBackground.transitionSeed
       : undefined;
 
-  // 从视频背景切到别的背景类型：视频文件不再使用，释放掉（与切走图片背景后图片不保留一致）
-  const releaseCurrentVideo = () => {
-    if (customBackground.type === 'video' && customBackground.videoId) {
-      const previousId = customBackground.videoId;
-      window.setTimeout(() => releaseBackgroundVideo(previousId), 2000);
-    }
-  };
-
   const commitImageList = (nextImages: BackgroundImageItem[]) => {
     if (nextImages.length === 0) {
       keepTabOnEmptyRef.current = true;
@@ -228,7 +219,6 @@ export function BackgroundDrawer({
       return;
     }
     setActiveTab('image');
-    releaseCurrentVideo();
     onChange({
       type: 'image',
       imageDataUrl: nextImages[0].dataUrl,
@@ -250,11 +240,9 @@ export function BackgroundDrawer({
       return;
     }
     if (tab === 'theme') {
-      releaseCurrentVideo();
-      onChange({ type: 'theme' });
+        onChange({ type: 'theme' });
     } else if (tab === 'solid') {
-      releaseCurrentVideo();
-      onChange({ type: 'solid', color: lastSolidColor });
+        onChange({ type: 'solid', color: lastSolidColor });
     } else if (tab === 'image') {
       if (customBackground.type === 'image') {
         onChange(customBackground);

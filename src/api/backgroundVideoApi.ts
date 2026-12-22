@@ -92,6 +92,11 @@ export async function transcodeBackgroundVideo(
     mimeType?: string;
     /** 服务器上已经有这个文件（从链接导入 / 之前上传过）：直接用它转码，过期了再上传 */
     serverVideoId?: string;
+    /**
+     * 压到多大以内（字节）。缺省 = 分享的视频总上限；播放列表里多条视频分摊总上限时，
+     * 每条按自己的份额压。服务器不会让它超过分享总上限。
+     */
+    targetBytes?: number;
     onProgress?: (ratio: number, label: string) => void;
     signal?: AbortSignal;
   } = {},
@@ -111,7 +116,12 @@ export async function transcodeBackgroundVideo(
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       signal,
-      body: JSON.stringify({ serverVideoId }),
+      body: JSON.stringify({
+        serverVideoId,
+        ...(typeof options.targetBytes === 'number' && options.targetBytes > 0
+          ? { targetBytes: Math.floor(options.targetBytes) }
+          : {}),
+      }),
     });
     const data = await parseJson<{ jobId?: string; error?: string; code?: string }>(res, '发起视频转码失败');
     return { res, data };

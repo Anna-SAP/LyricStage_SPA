@@ -1,19 +1,24 @@
 import { ArrayBufferTarget, Muxer } from 'mp4-muxer';
 import { getAudioEnergyAtTime } from '../audio/audioUtils';
 import { normalizeBackgroundImages } from '../core/backgroundCarousel';
+import { getBackgroundVideos, getVideoAudioGain, getVideoBackgroundCover } from '../core/backgroundVideo';
 import {
-  getVideoAudioGain,
-  getVideoCatchUpRate,
-  isVideoBackground,
-  mapSongTimeToVideoTime,
-  readVideoCover,
-  shouldResyncVideo,
-} from '../core/backgroundVideo';
+  getNextVideoPlaylistIndex,
+  getVideoPlaylistOffsets,
+  getVideoPlaylistSamplePlan,
+  mapSongTimeToVideoPlaylist,
+} from '../core/backgroundVideoPlaylist';
 import { renderLyricVideoFrame } from '../renderer/lyricVideoRenderer';
 import type { LyricVideoProject } from '../types/lyricVideo';
 import { loadBackgroundVideoBlob } from '../video/backgroundVideoStore';
-import { decodeVideoAudioTrack, mixVideoAudioIntoSong } from '../video/videoAudio';
-import { createBackgroundVideoFrameProvider, type BackgroundVideoFrameProvider } from '../video/videoFrameProvider';
+import {
+  buildMixedAudioBuffer,
+  copySongChannels,
+  decodeVideoAudioTrack,
+  mixVideoItemAudioIntoSong,
+} from '../video/videoAudio';
+import { createPlaylistFrameSource, type PlaylistFrameSource } from '../video/videoFrameProvider';
+import { VideoPlaylistPlayer } from '../video/videoPlaylistPlayer';
 
 export interface VideoExportOptions {
   project: LyricVideoProject;
@@ -37,12 +42,15 @@ function sanitizeFileName(name: string): string {
   return name.replace(/[\\/:*?"<>|]+/g, '_').trim() || 'lyric-video';
 }
 
-/** 导出用的视频背景素材：文件本体、时长（循环长度）与首帧封面（解码出第一帧前的兜底画面）。 */
+/** 导出用的视频背景素材：播放列表里各条的文件本体、时长与首帧小图，以及整个背景的封面。 */
 interface ExportVideoBackground {
-  blob: Blob;
-  duration: number;
-  poster: HTMLImageElement | null;
-  /** 用户选定的封面帧：导出文件的第一帧画它 */
+  /** 各条视频的文件本体，顺序与播放列表一致 */
+  blobs: Blob[];
+  /** 各条在时间线上占的长度（秒）：与预览、分享页用的是同一组数 */
+  durations: number[];
+  /** 各条的首帧小图：解码出那一条的第一帧之前的兜底画面 */
+  posters: Array<HTMLImageElement | null>;
+  /** 用户选定的封面帧（列表第一条的）：导出文件的第一帧画它 */
   cover: HTMLImageElement | null;
 }
 
@@ -55,51 +63,42 @@ function abortError(): DOMException {
   return new DOMException('Export cancelled', 'AbortError');
 }
 
-/** 实时录制路径用：一个静音循环播放的 <video>，由调用方按歌曲时间校正。 */
+/**
+ * 实时录制路径用：与预览同一个播放列表播放器（当前这一条 + 预载的下一条，全部静音——原音已经
+ * 提前混进音轨），由调用方按歌曲时间逐帧对时。先等第一条解出画面，解不了就让导出失败。
+ */
 async function createRealtimeBackgroundVideo(
-  blob: Blob,
-): Promise<{ video: HTMLVideoElement; dispose: () => void }> {
-  const url = URL.createObjectURL(blob);
-  const video = document.createElement('video');
-  video.muted = true;
-  video.loop = true;
-  video.playsInline = true;
-  video.preload = 'auto';
-  video.src = url;
+  videoBackground: ExportVideoBackground,
+): Promise<{ player: VideoPlaylistPlayer; dispose: () => void }> {
+  const urls = videoBackground.blobs.map((blob) => URL.createObjectURL(blob));
+  const host = document.createElement('div');
+  host.setAttribute('aria-hidden', 'true');
+  document.body.appendChild(host);
+  const player = new VideoPlaylistPlayer({ host });
   const dispose = () => {
-    try {
-      video.pause();
-    } catch {
-      // ignore
-    }
-    video.removeAttribute('src');
-    video.load();
-    URL.revokeObjectURL(url);
+    player.dispose();
+    host.remove();
+    urls.forEach((url) => URL.revokeObjectURL(url));
   };
   try {
-    await new Promise<void>((resolve, reject) => {
-      const cleanup = () => {
-        window.clearTimeout(timer);
-        video.removeEventListener('loadeddata', ok);
-        video.removeEventListener('error', fail);
-      };
-      const ok = () => {
-        cleanup();
-        resolve();
-      };
-      const fail = () => {
-        cleanup();
-        reject(new Error('浏览器无法播放背景视频，导出失败。请在「更换背景」中重新上传视频后重试。'));
-      };
-      const timer = window.setTimeout(fail, 20_000);
-      video.addEventListener('loadeddata', ok);
-      video.addEventListener('error', fail);
+    player.setMuted(true);
+    player.setItems(
+      videoBackground.durations.map((duration, index) => ({
+        key: `export-${index}`,
+        url: urls[index],
+        duration,
+        gain: 0,
+      })),
+    );
+    player.sync(0, { playing: false, force: true });
+    await player.whenActiveReady(20_000).catch(() => {
+      throw new Error('浏览器无法播放背景视频，导出失败。请在「更换背景」中重新上传视频后重试。');
     });
   } catch (err) {
     dispose();
     throw err;
   }
-  return { video, dispose };
+  return { player, dispose };
 }
 
 function loadImageForCanvas(dataUrl: string): Promise<HTMLImageElement | null> {
@@ -143,14 +142,26 @@ async function canUseWebCodecsMp4(
 
 async function exportWithWebCodecsMp4(options: InternalExportOptions): Promise<VideoExportResult> {
   const { videoBackground, width = 1280, height = 720 } = options;
-  // 视频背景：逐帧从解码器取画面（不依赖实时播放，导出结果与预览同一套时间映射）
-  const frameProvider = videoBackground
-    ? await createBackgroundVideoFrameProvider(videoBackground.blob, { maxLongSide: Math.max(width, height) })
+  // 视频背景：逐帧从解码器取画面（不依赖实时播放，导出结果与预览同一套时间映射）。
+  // 播放列表按需解码：只有当前这一条和下一条的解码器开着
+  const frameSource = videoBackground
+    ? createPlaylistFrameSource(videoBackground.blobs, { maxLongSide: Math.max(width, height) })
     : null;
   try {
-    return await encodeWebCodecsMp4(options, frameProvider);
+    // 先真的取出开头那一帧：解不了的视频在这里就失败，不会编到一半才发现
+    if (frameSource && videoBackground) {
+      const first = mapSongTimeToVideoPlaylist(0, videoBackground.durations);
+      if (first) {
+        await frameSource.getFrame(
+          first.index,
+          first.videoTime,
+          getNextVideoPlaylistIndex(first.index, videoBackground.durations),
+        );
+      }
+    }
+    return await encodeWebCodecsMp4(options, frameSource);
   } finally {
-    frameProvider?.dispose();
+    frameSource?.dispose();
   }
 }
 
@@ -167,7 +178,7 @@ async function encodeWebCodecsMp4(
     backgroundImages,
     videoBackground,
   }: InternalExportOptions,
-  frameProvider: BackgroundVideoFrameProvider | null,
+  frameSource: PlaylistFrameSource | null,
 ): Promise<VideoExportResult> {
   const duration = Math.max(0.5, project.duration || audioBuffer.duration);
   const channels = Math.min(2, audioBuffer.numberOfChannels || 1);
@@ -249,14 +260,23 @@ async function encodeWebCodecsMp4(
   const ctx = canvas.getContext('2d')!;
 
   const totalFrames = Math.ceil(duration * fps);
+  // 各条此刻的画面（下标 = 列表序号）：只有当前这一条有值，渲染器按同一套时间映射去取
+  const videoFrames: Array<CanvasImageSource | null> = videoBackground ? videoBackground.durations.map(() => null) : [];
   for (let frameIdx = 0; frameIdx < totalFrames; frameIdx += 1) {
     if (signal?.aborted) throw new DOMException('Export cancelled', 'AbortError');
     const currentTime = frameIdx / fps;
     const energy = getAudioEnergyAtTime(peaks, duration, currentTime);
-    const backgroundVideoFrame =
-      frameProvider && videoBackground
-        ? await frameProvider.getFrame(mapSongTimeToVideoTime(currentTime, videoBackground.duration))
-        : null;
+    if (frameSource && videoBackground) {
+      const pos = mapSongTimeToVideoPlaylist(currentTime, videoBackground.durations);
+      videoFrames.fill(null);
+      if (pos) {
+        videoFrames[pos.index] = await frameSource.getFrame(
+          pos.index,
+          pos.videoTime,
+          getNextVideoPlaylistIndex(pos.index, videoBackground.durations),
+        );
+      }
+    }
 
     renderLyricVideoFrame({
       ctx,
@@ -267,8 +287,8 @@ async function encodeWebCodecsMp4(
       audioEnergy: energy,
       peaks,
       backgroundImages,
-      backgroundImage: videoBackground?.poster ?? undefined,
-      backgroundVideoFrame,
+      backgroundVideoFrames: videoBackground ? videoFrames : undefined,
+      backgroundVideoPosters: videoBackground?.posters,
       // 第 0 帧（currentTime = 0）由渲染器画成封面，之后照常是视频画面
       backgroundVideoCover: videoBackground?.cover ?? undefined,
     });
@@ -313,8 +333,8 @@ async function exportWithMediaRecorder({
   videoBackground,
 }: InternalExportOptions): Promise<VideoExportResult> {
   const duration = Math.max(0.5, project.duration || audioBuffer.duration);
-  // 实时录制：背景视频也实时播放（静音、循环），原音已经提前混进 audioBuffer
-  const realtimeVideo = videoBackground ? await createRealtimeBackgroundVideo(videoBackground.blob) : null;
+  // 实时录制：背景视频也实时播放（静音，按播放列表依次播、整表循环），原音已经提前混进 audioBuffer
+  const realtimeVideo = videoBackground ? await createRealtimeBackgroundVideo(videoBackground) : null;
   if (signal?.aborted) {
     realtimeVideo?.dispose();
     throw abortError();
@@ -420,18 +440,15 @@ async function exportWithMediaRecorder({
       audioEnergy: getAudioEnergyAtTime(peaks, duration, 0),
       peaks,
       backgroundImages,
-      backgroundImage: videoBackground?.poster ?? undefined,
-      backgroundVideoFrame: realtimeVideo?.video ?? null,
+      backgroundVideoFrames: realtimeVideo?.player.frames(),
+      backgroundVideoPosters: videoBackground?.posters,
       backgroundVideoCover: videoBackground?.cover ?? undefined,
     });
 
     recorder.start(250);
     const startAudioTime = audioCtx.currentTime;
     source.start(0);
-    if (realtimeVideo) {
-      realtimeVideo.video.currentTime = 0;
-      void realtimeVideo.video.play().catch(() => {});
-    }
+    realtimeVideo?.player.sync(0, { playing: true, force: true });
 
     const drawLoop = () => {
       if (finished) return;
@@ -439,22 +456,8 @@ async function exportWithMediaRecorder({
       const clampedTime = Math.min(duration, elapsed);
       const energy = getAudioEnergyAtTime(peaks, duration, clampedTime);
 
-      if (realtimeVideo && videoBackground) {
-        const video = realtimeVideo.video;
-        const loopLength =
-          Number.isFinite(video.duration) && video.duration > 0 ? video.duration : videoBackground.duration;
-        const expected = mapSongTimeToVideoTime(clampedTime, loopLength);
-        if (!video.seeking) {
-          if (shouldResyncVideo(video.currentTime, expected, loopLength)) {
-            video.currentTime = expected;
-            video.playbackRate = 1;
-          } else {
-            const rate = getVideoCatchUpRate(video.currentTime, expected, loopLength);
-            if (Math.abs(video.playbackRate - rate) > 0.004) video.playbackRate = rate;
-          }
-        }
-        if (video.paused) void video.play().catch(() => {});
-      }
+      // 与预览同一套对时：该播第几条第几秒只由歌曲时间决定，到了切换点直接硬切到预载好的下一条
+      realtimeVideo?.player.sync(clampedTime, { playing: true });
 
       renderLyricVideoFrame({
         ctx,
@@ -465,8 +468,8 @@ async function exportWithMediaRecorder({
         audioEnergy: energy,
         peaks,
         backgroundImages,
-        backgroundImage: videoBackground?.poster ?? undefined,
-        backgroundVideoFrame: realtimeVideo?.video ?? null,
+        backgroundVideoFrames: realtimeVideo?.player.frames(),
+        backgroundVideoPosters: videoBackground?.posters,
         backgroundVideoCover: videoBackground?.cover ?? undefined,
       });
 
@@ -496,28 +499,48 @@ export async function exportLyricVideo(options: VideoExportOptions): Promise<Vid
       ? await Promise.all(bgItems.map((item) => loadImageForCanvas(item.dataUrl)))
       : [];
 
-  // 视频背景：取文件本体（分享页此时才下载），需要保留原音时先把原音混进歌曲音轨
+  // 视频背景：取播放列表里各条的文件本体（分享页此时才下载），需要保留原音的条目先把原音混进歌曲音轨
   let audioBuffer = options.audioBuffer;
   let videoBackground: ExportVideoBackground | null = null;
-  const customBg = options.project.customBackground;
-  if (isVideoBackground(customBg)) {
+  const videoItems = getBackgroundVideos(options.project.customBackground);
+  if (videoItems.length > 0) {
     options.onProgress?.(0.01, '正在准备背景视频...');
-    const blob = await loadBackgroundVideoBlob(customBg.videoId);
-    if (options.signal?.aborted) throw abortError();
-    const poster = customBg.posterDataUrl ? await loadImageForCanvas(customBg.posterDataUrl) : null;
-    const coverUrl = readVideoCover(customBg)?.coverDataUrl;
-    const cover = coverUrl ? await loadImageForCanvas(coverUrl) : null;
-    videoBackground = { blob, duration: customBg.duration, poster, cover };
-
-    const gain = getVideoAudioGain(customBg);
-    if (gain > 0) {
-      options.onProgress?.(0.03, '正在混入视频原音...');
-      const videoAudio = await decodeVideoAudioTrack(blob, audioBuffer.sampleRate, customBg.duration);
+    const blobs: Blob[] = [];
+    for (const item of videoItems) {
+      blobs.push(await loadBackgroundVideoBlob(item.videoId));
       if (options.signal?.aborted) throw abortError();
-      if (videoAudio) {
-        audioBuffer = mixVideoAudioIntoSong(audioBuffer, videoAudio, customBg.duration, gain);
-      }
     }
+    const posters = await Promise.all(
+      videoItems.map((item) => (item.posterDataUrl ? loadImageForCanvas(item.posterDataUrl) : null)),
+    );
+    const coverUrl = getVideoBackgroundCover(options.project.customBackground)?.coverDataUrl;
+    const cover = coverUrl ? await loadImageForCanvas(coverUrl) : null;
+    const durations = videoItems.map((item) => item.duration);
+    videoBackground = { blobs, durations, posters, cover };
+
+    // 原音：每一条只在轮到它的那一段出声，整个列表循环到歌曲结束。逐条解码、混完就放掉，
+    // 同一时刻内存里只有一条视频的音轨
+    const songSeconds = audioBuffer.duration;
+    const offsets = getVideoPlaylistOffsets(durations);
+    const plan = getVideoPlaylistSamplePlan(durations, audioBuffer.sampleRate);
+    let mixed: Float32Array[] | null = null;
+    for (let index = 0; index < videoItems.length; index += 1) {
+      const gain = getVideoAudioGain(videoItems[index]);
+      // 没有原音要混、时长无效，或歌曲结束前轮不到它的条目跳过
+      if (gain <= 0 || !(durations[index] > 0) || offsets[index] >= songSeconds) continue;
+      options.onProgress?.(0.03, '正在混入视频原音...');
+      const videoAudio = await decodeVideoAudioTrack(blobs[index], audioBuffer.sampleRate, durations[index]);
+      if (options.signal?.aborted) throw abortError();
+      if (!videoAudio) continue;
+      mixed ??= copySongChannels(audioBuffer);
+      mixVideoItemAudioIntoSong(
+        mixed,
+        videoAudio,
+        { ...plan.items[index], cycleSamples: plan.cycleSamples },
+        gain,
+      );
+    }
+    if (mixed) audioBuffer = buildMixedAudioBuffer(audioBuffer, mixed);
   }
 
   const channels = Math.min(2, audioBuffer.numberOfChannels || 1);
