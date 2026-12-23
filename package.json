@@ -20,6 +20,7 @@
     "clean": "rm -rf dist dist-server"
   },
   "dependencies": {
+    "@anthropic-ai/sdk": "^1.25.0",
     "@breezystack/lamejs": "^1.2.7",
     "@google/genai": "^3.8.0",
     "@tailwindcss/vite": "^4.3.3",
@@ -30,6 +31,7 @@
     "mediabunny": "1.66.8",
     "motion": "^12.23.24",
     "mp4-muxer": "^5.2.2",
+    "openai": "^7.82.1",
     "react": "^19.0.1",
     "react-dom": "^19.0.1",
     "vite": "^8.3.0"

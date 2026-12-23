@@ -1,14 +1,14 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
-import { Loader2, AlertCircle } from 'lucide-react';
+import { Loader2, AlertCircle, Info } from 'lucide-react';
 import {
   ACCESS_CHANGED_EVENT,
-  aiFetch,
   fetchServerConfig,
   getCachedServerConfig,
   hasUsableAiAccess,
   requestAiAccess,
   type PublicServerConfig,
 } from './api/aiAccess';
+import { requestAlignment, safeParseApiJson } from './api/alignApi';
 import { uploadBackgroundVideo, VideoApiError } from './api/backgroundVideoApi';
 import { blobToBase64, decodeAudioSummary } from './audio/audioUtils';
 import { AiAccessDialog } from './components/AiAccessDialog';
@@ -36,7 +36,7 @@ import {
 } from './core/lyrics';
 import type { AudioExportResult } from './export/audioMp3Exporter';
 import type { VideoExportResult } from './export/videoExporter';
-import type { AlignmentApiResponse, LyricVideoProject } from './types/lyricVideo';
+import type { LyricVideoProject } from './types/lyricVideo';
 import {
   getBackgroundVideo,
   loadBackgroundVideoBlob,
@@ -64,13 +64,15 @@ function PlayerStageFallback() {
   );
 }
 
-async function safeParseApiJson<T>(res: Response, fallbackMsg: string): Promise<T> {
-  const raw = await res.text();
-  try {
-    return JSON.parse(raw) as T;
-  } catch {
-    throw new Error(`${fallbackMsg}（HTTP ${res.status}，服务返回了非 JSON 响应，请稍后重试）`);
-  }
+interface AudioFileState {
+  name: string;
+  blob: Blob;
+  previewUrl: string;
+  mimeType: string;
+  duration: number;
+  peaks: number[];
+  audioBuffer: AudioBuffer;
+  serverAudioId?: string;
 }
 
 export default function App() {
@@ -81,16 +83,7 @@ export default function App() {
   // 歌名译文：初始为空，不自动翻译；只在用户手动填写或点 AI 翻译时写入
   const [songTitleTranslation, setSongTitleTranslation] = useState('');
   const [lyricFile, setLyricFile] = useState<{ name: string; rawText: string } | null>(null);
-  const [audioFileState, setAudioFileState] = useState<{
-    name: string;
-    blob: Blob;
-    previewUrl: string;
-    mimeType: string;
-    duration: number;
-    peaks: number[];
-    audioBuffer: AudioBuffer;
-    serverAudioId?: string;
-  } | null>(null);
+  const [audioFileState, setAudioFileState] = useState<AudioFileState | null>(null);
 
   const [isImportingSuno, setIsImportingSuno] = useState(false);
   const [sunoCoverDataUrl, setSunoCoverDataUrl] = useState<string | null>(null);
@@ -98,6 +91,10 @@ export default function App() {
   const [isExportingMp3, setIsExportingMp3] = useState(false);
   const [generationStage, setGenerationStage] = useState('');
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  /** 对齐 / 听写时发生过模型降级：进入播放页后提示一次 */
+  const [aiSwitchNotice, setAiSwitchNotice] = useState<string | null>(null);
+  /** 正在生成：按钮禁用要等下一次渲染，用 ref 挡住同一瞬间的连点 */
+  const generatingRef = useRef(false);
 
   // Active loaded project
   const [project, setProject] = useState<LyricVideoProject | null>(null);
@@ -136,7 +133,10 @@ export default function App() {
   useEffect(() => {
     const refresh = () => {
       const cfg = getCachedServerConfig();
-      setAiAccessReady(Boolean(cfg && !cfg.aiDisabled) && hasUsableAiAccess(cfg));
+      // 只填了 Claude / OpenAI 时翻译可用，也算已设置
+      setAiAccessReady(
+        Boolean(cfg && !cfg.aiDisabled) && (hasUsableAiAccess(cfg) || hasUsableAiAccess(cfg, 'translate')),
+      );
     };
     void fetchServerConfig().then((cfg) => {
       setServerConfig(cfg);
@@ -198,6 +198,7 @@ export default function App() {
 
   const handleLoadSample = useCallback(async () => {
     setErrorMessage(null);
+    setAiSwitchNotice(null);
     setShareUrl(null);
     setShareError(null);
     setSunoCoverDataUrl(null);
@@ -374,7 +375,7 @@ export default function App() {
 
   const ensureServerAudioId = useCallback(
     async (
-      state: NonNullable<typeof audioFileState>,
+      state: AudioFileState,
       onProgress?: (msg: string) => void,
     ): Promise<string> => {
       if (state.serverAudioId) return state.serverAudioId;
@@ -494,8 +495,18 @@ export default function App() {
   };
 
   const handleGenerate = async () => {
-    if (!audioFileState) return;
+    if (!audioFileState || generatingRef.current) return;
+    generatingRef.current = true;
+    try {
+      await generateLyricVideo(audioFileState);
+    } finally {
+      generatingRef.current = false;
+    }
+  };
+
+  const generateLyricVideo = async (audioFileState: AudioFileState) => {
     setErrorMessage(null);
+    setAiSwitchNotice(null);
     setShareUrl(null);
     setShareError(null);
 
@@ -533,98 +544,21 @@ export default function App() {
         hasUserLyrics ? '正在解析原稿歌词结构...' : '正在准备音频以识别歌词...',
       );
 
-      let serverAudioId = await ensureServerAudioId(audioFileState, setGenerationStage);
-
-      setGenerationStage(
-        hasUserLyrics ? '正在提交逐字人声对齐任务...' : '正在识别音频歌词并提交对齐任务...',
-      );
-      let startResp = await aiFetch('/api/align/start', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          serverAudioId,
+      const { result: apiResult, switchNotice } = await requestAlignment({
+        request: {
           mimeType: audioFileState.mimeType,
           duration: audioFileState.duration,
           indexedLyrics,
           fileName: audioFileState.name,
-        }),
+        },
+        getServerAudioId: (forceUpload) =>
+          ensureServerAudioId(
+            forceUpload ? { ...audioFileState, serverAudioId: undefined } : audioFileState,
+            setGenerationStage,
+          ),
+        onStage: setGenerationStage,
+        submitStage: hasUserLyrics ? '正在提交逐字人声对齐任务...' : '正在识别音频歌词并提交对齐任务...',
       });
-
-      if (startResp.status === 410) {
-        serverAudioId = await ensureServerAudioId(
-          { ...audioFileState, serverAudioId: undefined },
-          setGenerationStage,
-        );
-        startResp = await aiFetch('/api/align/start', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            serverAudioId,
-            mimeType: audioFileState.mimeType,
-            duration: audioFileState.duration,
-            indexedLyrics,
-            fileName: audioFileState.name,
-          }),
-        });
-      }
-
-      const startData = await safeParseApiJson<{
-        jobId?: string;
-        stage?: string;
-        error?: string;
-      }>(startResp, '发起音频对齐请求失败');
-      if (!startResp.ok || !startData.jobId) {
-        throw new Error(startData?.error || '发起音频对齐请求失败，请稍后重试。');
-      }
-
-      if (startData.stage) {
-        setGenerationStage(startData.stage);
-      }
-
-      let apiResult: AlignmentApiResponse | null = null;
-      const deadline = Date.now() + 180_000;
-      let consecutivePollErrors = 0;
-      while (Date.now() < deadline) {
-        await new Promise((r) => setTimeout(r, 1000));
-        try {
-          const statusResp = await fetch(`/api/align/status/${encodeURIComponent(startData.jobId)}`);
-          const statusData = await safeParseApiJson<{
-            status: 'pending' | 'completed' | 'failed';
-            stage?: string;
-            result?: AlignmentApiResponse;
-            error?: string;
-          }>(statusResp, '查询音频对齐进度失败');
-
-          if (!statusResp.ok) {
-            if (statusResp.status >= 500 && consecutivePollErrors < 3) {
-              consecutivePollErrors += 1;
-              continue;
-            }
-            throw new Error(statusData?.error || '查询对齐状态失败，请重试。');
-          }
-          consecutivePollErrors = 0;
-          if (statusData.stage) {
-            setGenerationStage(statusData.stage);
-          }
-          if (statusData.status === 'completed' && statusData.result) {
-            apiResult = statusData.result;
-            break;
-          }
-          if (statusData.status === 'failed') {
-            throw new Error(statusData.error || '音频对齐失败，请重试。');
-          }
-        } catch (pollErr: unknown) {
-          if (consecutivePollErrors < 3 && (pollErr as Error)?.message?.includes('非 JSON 响应')) {
-            consecutivePollErrors += 1;
-            continue;
-          }
-          throw pollErr;
-        }
-      }
-
-      if (!apiResult) {
-        throw new Error('音频对齐处理超时，请稍后重试。');
-      }
 
       const effectiveRawLyrics = hasUserLyrics
         ? lyricFile!.rawText
@@ -677,6 +611,7 @@ export default function App() {
       setActiveAudioBuffer(audioFileState.audioBuffer);
       setActivePeaks(audioFileState.peaks);
       setProject(builtProject);
+      setAiSwitchNotice(switchNotice);
       setMode('player');
     } catch (err: unknown) {
       setErrorMessage((err as Error)?.message || '生成歌词视频时发生错误，请重试。');
@@ -960,6 +895,7 @@ export default function App() {
       window.history.replaceState({}, '', '/');
     }
     setErrorMessage(null);
+    setAiSwitchNotice(null);
     setShareUrl(null);
     setShareError(null);
     setMode('create');
@@ -986,6 +922,27 @@ export default function App() {
         onOpenAiAccess={openAiAccess}
         aiAccessReady={aiAccessReady}
       />
+
+      {mode === 'player' && aiSwitchNotice && (
+        <div className="mx-auto max-w-7xl px-6 pt-4">
+          <div
+            role="status"
+            className="flex items-center justify-between gap-3 rounded-lg border border-amber-400/30 bg-amber-950/30 px-3 py-2 text-xs text-amber-100"
+          >
+            <span className="flex min-w-0 items-center gap-2">
+              <Info className="h-3.5 w-3.5 shrink-0 text-amber-300" />
+              <span>{aiSwitchNotice}</span>
+            </span>
+            <button
+              type="button"
+              onClick={() => setAiSwitchNotice(null)}
+              className="shrink-0 text-amber-200 underline hover:text-white cursor-pointer"
+            >
+              关闭
+            </button>
+          </div>
+        </div>
+      )}
 
       {mode === 'create' && (
         <UploadStage

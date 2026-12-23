@@ -13,7 +13,7 @@
   ├─ 上传/预览/微调/轮播/视频背景（播放列表）/双语显示/渲染/视频导出 —— 全部在浏览器内完成（Canvas + WebCodecs + mp4-muxer + mediabunny + lamejs），不耗 AI token
   └─ fetch /api/*
 Express 服务端 (server.ts，Node 22)
-  ├─ AI：@google/genai，只在服务端调用 Gemini（对齐 / 自动听写 / 翻译）
+  ├─ AI：只在服务端调用。@google/genai（对齐 / 自动听写 / 翻译，Gemini 模型池）；翻译另可用访客自带 Key 的 @anthropic-ai/sdk、openai
   ├─ Suno 分享链接解析与音频下载（含解密、可选 ffmpeg 转码）
   ├─ 分享数据持久化（DATA_DIR/shares/<id>/{meta.json,audio.bin}，视频背景的分享另有 video-<n>.bin，每条视频一个；播放列表之前的旧分享是单个 video.bin）
   ├─ 视频背景：分片上传（仅分享 / 转码时）、浏览器播不了的格式用 ffmpeg 转成 MP4
@@ -26,13 +26,13 @@ Express 服务端 (server.ts，Node 22)
 | 路径 | 内容 |
 | --- | --- |
 | `server.ts` | 服务端入口：路由、Gemini 调用与兜底链、Suno 解析、分享存储 |
-| `server/` | 服务端模块：配置、访问控制与限流、熔断账本、安全日志（迁移后新增）；`backgroundVideo.ts` 是视频转码的纯计算（码率预算、ffmpeg 参数）；`videoUrlImport.ts` 是视频背景从链接导入（yt-dlp 的参数、输出解析、失败归类、每日流量账本、整个导入流程）；`egressGuard.ts` 是它的出站防护代理（只放行公网地址） |
-| `src/core/` | 纯逻辑（歌词解析、对齐、均衡换行、双语翻译分批、轮播、背景构图、画面裁切（`sourceCrop.ts`）、歌词颜色色板、视频背景的时间映射 / 音量 / 分享白名单、视频播放列表（`backgroundVideoPlaylist.ts`：歌曲时间 → 第几条第几秒、两个播放槽的分配、列表增删排序、总时长与循环说明、分享额度、按条混音）、视频链接校验、Suno 解析），**前后端共用**，不得引用浏览器全局对象 |
+| `server/` | 服务端模块：配置、访问控制与限流、熔断账本、安全日志（迁移后新增）；`modelPool.ts` 是 429 容错（按 Key + 模型冷却、降级 / 换引擎顺序、退避、全部被限时的文案）；`upstreamErrors.ts` 把三家的错误归类（哪一项限额、多久恢复）；`translateEngines.ts` 是翻译用的 Claude / OpenAI；`backgroundVideo.ts` 是视频转码的纯计算（码率预算、ffmpeg 参数）；`videoUrlImport.ts` 是视频背景从链接导入（yt-dlp 的参数、输出解析、失败归类、每日流量账本、整个导入流程）；`egressGuard.ts` 是它的出站防护代理（只放行公网地址） |
+| `src/core/` | 纯逻辑（歌词解析、对齐、均衡换行、双语翻译分批、轮播、背景构图、画面裁切（`sourceCrop.ts`）、歌词颜色色板、视频背景的时间映射 / 音量 / 分享白名单、视频播放列表（`backgroundVideoPlaylist.ts`：歌曲时间 → 第几条第几秒、两个播放槽的分配、列表增删排序、总时长与循环说明、分享额度、按条混音）、视频链接校验、Suno 解析、本次 AI 调用实际用了哪个模型（`aiRun.ts`：类型与提示文案）），**前后端共用**，不得引用浏览器全局对象 |
 | `src/renderer/` | Canvas 歌词视频渲染器：预览、分享页与导出共用同一渲染器 |
 | `src/export/` | 浏览器端视频/MP3 导出 |
 | `src/video/` | 视频背景的浏览器端工具：会话内文件登记表（`videoId` → Blob / 分享地址）、探测（时长 / 尺寸 / 首帧 / 是否有音轨）、播放列表播放器（`videoPlaylistPlayer.ts`：两个 `<video>`，当前条 + 预载下一条）、导出取帧、原音解码与混音 |
 | `src/components/` | React 组件 |
-| `src/api/` | 前端调用服务端的封装（`aiAccess.ts`：AI 访问凭证、`aiFetch`） |
+| `src/api/` | 前端调用服务端的封装（`aiAccess.ts`：AI 访问凭证、翻译引擎选择、`aiFetch`；`aiQueue.ts`：AI 串行队列与限流倒计时重试；`alignApi.ts`：提交对齐任务并轮询；`aiRunLog.ts`：最近的 AI 调用） |
 | `src/hooks/` · `src/audio/` · `src/types/` | React hooks、音频工具与示例歌曲、类型 |
 | `test/fixtures/` | 测试夹具（歌词样例；`fake-yt-dlp.mjs` 是不联网的假 yt-dlp，链接导入的测试用它） |
 | `Dockerfile` · `fly.toml` · `deploy/` | 生产镜像（含 ffmpeg 与固定版本的 yt-dlp）；Fly.io 部署配置；容器入口（Volume 权限）、部署与自动回滚（`fly-deploy.sh`）、部署后健康检查、测试分享脚本 |
@@ -55,10 +55,10 @@ Express 服务端 (server.ts，Node 22)
 | GET | `/api/video/import-url/:jobId` | 轮询导入任务（阶段、进度、结果的 `serverVideoId` / `serverVideoUrl` / `fileName`） | 否 |
 | DELETE | `/api/video/import-url/:jobId` | 取消进行中的导入 | 否 |
 | POST | `/api/import-suno` | 解析 Suno 分享链接并下载音频/封面 | 否 |
-| POST | `/api/align/start` | 发起异步对齐任务（有歌词：对齐；无歌词：先听写再对齐） | 是 |
-| GET | `/api/align/status/:jobId` | 轮询对齐任务 | 否 |
+| POST | `/api/align/start` | 发起异步对齐任务（有歌词：对齐；无歌词：先听写再对齐）。幂等：同一凭证 + 同一音频内容 + 同一歌词的任务进行中、或已完成但结果没被取走时，返回同一个 `jobId`（`reused: true`），不再调用模型、不再扣额度 | 是 |
+| GET | `/api/align/status/:jobId` | 轮询对齐任务；`waitedMs` 是等限流恢复累计花的时间（前端据此顺延超时），`result.aiRuns` 是听写 / 对齐实际用的模型与降级经过 | 否 |
 | POST | `/api/align` | 同步对齐兜底接口 | 是 |
-| POST | `/api/translate-lyrics` | AI 翻译一批歌词（按 lineIndex 对位）；可选 `songTitle` + `translateTitle` 一并翻译歌名，响应带 `titleTranslation`（旧客户端不带这两个字段时行为不变） | 是 |
+| POST | `/api/translate-lyrics` | AI 翻译一批歌词（按 lineIndex 对位）；可选 `songTitle` + `translateTitle` 一并翻译歌名，响应带 `titleTranslation`（旧客户端不带这两个字段时行为不变）。引擎由请求头决定（`X-Translate-Engine` + 各家 Key），实际用的引擎 / 模型在响应头 `X-AI-Run` 里；全部被限时返回 429 + `retryAfterSec` | 是 |
 | POST | `/api/shares` | 生成分享（视频背景时带 `serverVideoIds`——与 `customBackground.videos` 按位置一一对应的临时视频 id，服务端逐条另存为 `video-<n>.bin`；旧客户端的单个 `serverVideoId` 仍然接受） | 否 |
 | GET | `/api/shares/:id` | 读取分享数据（视频背景的分享多出 `videoUrls`——与返回的 `customBackground.videos` 按位置一一对应，以及 `videoUrl` = 第一条） | 否 |
 | GET | `/api/shares/:id/audio` | 读取分享音频（支持 Range） | 否 |
@@ -71,12 +71,18 @@ Express 服务端 (server.ts，Node 22)
 
 | 功能 | 主模型 | 兜底 | 备注 |
 | --- | --- | --- | --- |
-| 有歌词对齐 + 情绪/视觉方向分析（同一次调用） | `gemini-4-hydrogen`（thinking low） | `gemini-3.5-flash-lite`（minimal） | 尝试序列：hydrogen(0ms) → flash-lite(1200ms) → flash-lite(3000ms) → hydrogen(4500ms)；hydrogen 冷却时 flash-lite ×3（0/2000/4000ms） |
-| 无歌词自动听写 | `gemini-3.5-transcribe` | `gemini-4-hydrogen`（medium）→ `gemini-3.5-flash-lite`（minimal） | 听写后再走上面的对齐 |
-| AI 翻译 | `gemini-4-hydrogen`（low） | `gemini-3.5-flash-lite`（minimal） | 尝试序列：hydrogen(0) → flash-lite(900) → hydrogen(2500)；冷却时 flash-lite ×2（0/1500）；结构化 JSON 按 lineIndex 对位 |
+| 有歌词对齐 + 情绪/视觉方向分析（同一次调用） | `gemini-4-hydrogen`（thinking low） | `gemini-helium`（low）→ `gemini-3.5-flash-lite`（minimal） | 503 时的重试序列：hydrogen(0ms) → flash-lite(1200ms) → flash-lite(3000ms) → hydrogen(4500ms) → helium |
+| 无歌词自动听写 | `gemini-3.5-transcribe` | `gemini-4-hydrogen`（medium）→ `gemini-helium`（medium）→ `gemini-3.5-flash-lite`（minimal） | 任何错误都换下一个；模型明确说没有人声则立即结束。听写后再走上面的对齐；对齐失败时识别出的歌词在内存里留 30 分钟，重试不再重复听写 |
+| AI 翻译 | `gemini-4-hydrogen`（low） | `gemini-helium`（low）→ `gemini-3.5-flash-lite`（minimal）→ 其他已填 Key 的引擎 | 503 时的重试序列：hydrogen(0) → flash-lite(900) → hydrogen(2500) → helium；结构化 JSON 按 lineIndex 对位 |
+| AI 翻译（访客自带 Key，可选） | Claude：`claude-opus-5-6`（effort low）；OpenAI：`gpt-6.2-sol`（effort low） | — | 首选引擎在「AI 访问」里选，默认 Gemini；首选被限时按 Gemini → Claude → OpenAI 的顺序换到已填 Key 的引擎 |
 
-- Hydrogen 每日配额冷却：hydrogen 返回 429 且消息含 `PerDay`/`per day` 时，该 Key 冷却 10 分钟，期间跳过 hydrogen。
-- 模型名可由环境变量覆盖（`GEMINI_MODEL_PRIMARY` / `GEMINI_MODEL_FALLBACK` / `GEMINI_MODEL_TRANSCRIBE`），默认值必须保持上表。
+- **429 容错**（`server/modelPool.ts`，三条链路共用）：被限流（429）或模型不存在（404）→ 立刻换池内下一个，不等待；全部被限 → 指数退避（`AI_RETRY_BASE_MS` 起，逐次翻倍，供应商给了更长的恢复时间时以它为准），最多再试 3 轮；对齐 / 听写累计最多等 `AI_RETRY_MAX_WAIT_SECONDS`，翻译在服务器里最多等 30 秒、更久的由浏览器倒计时后重试（最多 2 次）。每日配额、余额这类等不回来的限流不等，直接报错并写明恢复时间。
+- 冷却按「Key 指纹 + 引擎 + 模型」分别计：每日配额 / 余额 / 404 冷却 10 分钟，每分钟限流按供应商给的时间（没给则 8 秒起翻倍、最多 60 秒），冷却期内不向该模型发请求。
+- **SDK 自带的重试必须关掉**（Gemini Interactions 与 Claude / OpenAI 都传 `maxRetries: 0`）：否则一批翻译会在背后放大成最多 15 次请求，自己把每分钟配额打爆。新增 AI 调用时同样处理，重试只由模型池决定。
+- 对齐 / 听写要听音频，**只能留在 Gemini 家族内**，不得切到 Claude / OpenAI。
+- 浏览器端所有 AI 请求都经 `aiQueue`（同一时间只有一个；对齐占住整个任务期间）；新增的 AI 调用也要走它。
+- 实际用的模型与降级经过用 `AiRunInfo` 带回前端（界面提示、控制台 `[LyricStage AI]`、「AI 访问」里的「最近的 AI 调用」），不进项目与分享数据。
+- 模型名可由环境变量覆盖（`GEMINI_MODEL_PRIMARY` / `GEMINI_MODEL_SECONDARY` / `GEMINI_MODEL_FALLBACK` / `GEMINI_MODEL_TRANSCRIBE` / `CLAUDE_MODEL_TRANSLATE` / `OPENAI_MODEL_TRANSLATE`），默认值必须保持上表。
 - **如认为必须换模型，停下来向仓库所有者汇报理由，不得自行更换。**
 - Suno 解析、轮播、双语显示、渲染与视频导出不耗 AI token。
 
@@ -86,14 +92,14 @@ Express 服务端 (server.ts，Node 22)
 - 临时音频与临时视频：`$TEMP_DIR`（默认 `$DATA_DIR/temp`），6 小时清理；分片残留 1 小时清理。视频只在生成分享链接或需要服务器转码时才上传，预览与导出用浏览器里的本地文件。从链接导入的视频也先落在这里（下载用的工作目录 `ds_url_<jobId>/` 用完即删），浏览器取回后同样只用本地那一份。
 - 视频背景文件本身不进项目数据：项目里每条视频只有一个 `videoId`，文件登记在 `src/video/backgroundVideoStore.ts`（内存，刷新即失效，与项目本身一致）。
 - 用量账本（熔断计数）：`$DATA_DIR/state/`；链接导入的每日流量账本也在这里（`video-url-import.json`）。
-- 前端不使用 IndexedDB；访客自带的 Gemini Key / 邀请码只存在浏览器 sessionStorage（勾选“记住”时 localStorage）。
+- 前端不使用 IndexedDB；访客自带的 Key（Gemini / Claude / OpenAI）与邀请码只存在浏览器 sessionStorage（勾选“记住”时 localStorage）。
 
 ## 安全红线
 
 - 真实 API Key **绝不**进入仓库、前端产物、日志、截图或 CI 日志。密钥只放部署平台 Secrets。
-- 访客自带 Key（BYOK）只随单次请求经服务端转发：不落盘、不写日志、不放进对齐任务状态。
+- 访客自带 Key（BYOK，三家同等对待）只随单次请求经服务端转发：不落盘、不写日志、不放进对齐任务状态。Claude / OpenAI 的 Key 只随翻译请求发送。
 - 默认配置不得允许匿名访客无限制消耗所有者的 Key（默认 `ACCESS_MODE=byok`）。
-- 日志只记录：功能、模型、成功/兜底/失败类别、用量类别（owner/byok）、耗时、token 数。**不记录** Key、邀请码、歌词全文、音频内容、模型原始输出。
+- 日志只记录：功能、引擎、模型、成功/兜底/失败类别、限额类别（哪一项配额、供应商给的恢复秒数）、用量类别（owner/byok）、耗时、token 数。**不记录** Key、邀请码、歌词全文、音频内容、模型原始输出。
 
 ## 常用命令（bun 为准，npm 亦可）
 

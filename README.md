@@ -88,8 +88,13 @@ bun run build && bun run start    # 默认端口 3000，可用 PORT 覆盖
 | `VIDEO_URL_IMPORT_DEBUG` | 空 | 排查用：设为 `1` 时把 yt-dlp 的原始报错打到 stderr（**可能含链接与视频标题**，查完即关） |
 | `JSON_BODY_LIMIT_MB` | `30` | 请求体上限（MB，最大 50） |
 | `GEMINI_MODEL_PRIMARY` | `gemini-4-hydrogen` | 主模型（默认值即原版分工，一般不要改） |
+| `GEMINI_MODEL_SECONDARY` | `gemini-helium` | 主模型被限流（429）后、兜底模型之前依次尝试的模型，可逗号分隔多个；`none` = 不要中间档 |
 | `GEMINI_MODEL_FALLBACK` | `gemini-3.5-flash-lite` | 兜底模型 |
-| `GEMINI_MODEL_TRANSCRIBE` | `gemini-3.5-transcribe` | 听写模型 |
+| `GEMINI_MODEL_TRANSCRIBE` | `gemini-3.5-transcribe` | 听写模型（不可用时用上面三个依次听写） |
+| `CLAUDE_MODEL_TRANSLATE` | `claude-opus-5-6` | 访客自带 Claude Key 时的翻译模型（价格与更便宜的选项见下节） |
+| `OPENAI_MODEL_TRANSLATE` | `gpt-6.2-sol` | 访客自带 OpenAI Key 时的翻译模型 |
+| `AI_RETRY_BASE_MS` | `8000` | 池内模型全部被限流后第一次重试的等待（毫秒），之后逐次翻倍；供应商给了更长的恢复时间时以它为准 |
+| `AI_RETRY_MAX_WAIT_SECONDS` | `150` | 一个对齐任务里等限流恢复累计最多多久；超过就报错并写明预计恢复时间 |
 | `PORT` | `3000` | 监听端口（镜像内为 8080） |
 | `APP_URL` | 空 | 对外地址，用于生成分享链接；空则取请求的 Host |
 | `DATA_DIR` | `.data` | 分享与用量账本目录；生产指向持久化存储 |
@@ -110,13 +115,13 @@ bun run build && bun run start    # 默认端口 3000，可用 PORT 覆盖
 
 | 模式 | 谁付 Gemini 费用 | 访客需要什么 | 适合 |
 | --- | --- | --- | --- |
-| `byok`（默认） | 访客自己 | 在「AI 访问」填自己的 Gemini API Key | 公开 live demo |
+| `byok`（默认） | 访客自己 | 在「AI 访问」填自己的 Gemini API Key（只用翻译的话，Claude 或 OpenAI 的 Key 也行） | 公开 live demo |
 | `invite` | 所有者 | 邀请码 | 只给熟人用、所有者付费 |
 | `hybrid` | 有访客 Key 用访客的，否则用所有者的 | Key 或邀请码 | 两者兼顾 |
 
 保护措施（服务端强制，前端提示只是辅助）：
 
-- **访客 Key（BYOK）**：只存在访客浏览器的 sessionStorage（勾选“记住”时 localStorage），每次 AI 请求通过 `X-Gemini-Api-Key` 头发给服务端，服务端仅在该次请求内用它调用 Gemini：不落盘、不写日志、不进入对齐任务状态、不出现在前端构建产物中。
+- **访客 Key（BYOK）**：只存在访客浏览器的 sessionStorage（勾选“记住”时 localStorage），每次 AI 请求通过 `X-Gemini-Api-Key` 头发给服务端（Claude / OpenAI 的 Key 用 `X-Anthropic-Api-Key` / `X-OpenAI-Api-Key`，只随翻译请求发送，`invite` 模式下不接受），服务端仅在该次请求内用它调用对应的供应商：不落盘、不写日志、不进入对齐任务状态、不出现在前端构建产物中。
 - **邀请码**：常量时间比对；每个邀请码每天限额（按标签计数，账本里只有标签）；日志不记录邀请码。
 - **限流**：每 IP 每小时 AI 请求数；Suno 解析、分片上传、生成分享也各自按 IP 限流。
 - **熔断**：所有者 Key 的每日调用数 / token 数到上限后，当天所有使用所有者 Key 的请求直接拒绝（账本存于 `$DATA_DIR/state/`，重启不清零）；`AI_DISABLED=true` 一键关闭全部 AI。
@@ -133,6 +138,27 @@ bun run build && bun run start    # 默认端口 3000，可用 PORT 覆盖
 - **日志**：单行 JSON，只含功能、模型、成功 / 兜底 / 失败类别、用量类别（owner / byok）、耗时、token 数。不记录 Key、邀请码、歌词全文、音频内容或模型原始输出；万一错误信息里夹带 Key，也会被打码。
 
 取舍：`byok` 要求每位访客自备 Gemini Key，门槛最高但所有者零成本；`invite` 方便但所有者承担费用，靠每日熔断兜底。
+
+### 遇到 429（限流）时会发生什么
+
+Gemini 的配额**按 Google Cloud 项目**计（同一项目下换一把 Key 没有用），分每分钟请求数、每分钟 token 数、每日请求数三项，每日配额在太平洋时间 0 点重置。
+
+1. **先换模型**：主模型被限 → 立刻改用 `gemini-helium` → `gemini-3.5-flash-lite`。被限的模型在冷却期内直接跳过。
+2. **翻译再换引擎**：Gemini 的模型都被限、而访客还填了 Claude 或 OpenAI 的 Key 时，自动切过去。首选哪家在「AI 访问」里选，默认 Gemini。对齐与听写要听音频，只能用 Gemini。
+3. **都被限才等**：按指数退避（或供应商给出的恢复时间）等待后自动重试，界面上有倒计时。每日配额用尽这类等不回来的限流不等，直接报错：哪家哪个模型、哪一项配额、多久恢复、可以怎么办。
+4. **发生过降级或切换会提示**，也能在浏览器控制台（`[LyricStage AI]` 开头）和「AI 访问 → 最近的 AI 调用」里看到；服务端日志的 `ai_call` 记下 `limit`（哪一项限额）、`quotaId` 与 `retryAfterSec`。
+
+重复点击、断网或超时后重试不会重复计费：同一把 Key 对同一段音频、同一份歌词的对齐任务，服务器只跑一次。浏览器同一时间只发一个 AI 请求。
+
+翻译模型的官方价格（2026-12 查阅，每百万 token 输入 / 输出）：
+
+| 引擎 | 默认模型 | 价格 | 更便宜的选项 |
+| --- | --- | --- | --- |
+| Gemini | `gemini-4-hydrogen` | $1.50 / $7.50 | `gemini-3.5-flash-lite` $0.30 / $2.50 |
+| Claude | `claude-opus-5-6` | $4 / $20 | `claude-sonnet-5-6` $2 / $10；`claude-haiku-5-5` $0.10 / $0.50 |
+| OpenAI | `gpt-6.2-sol` | $2 / $10 | `gpt-6.1-terra` $1 / $5；`gpt-6-luna` $0.10 / $0.50 |
+
+`claude-opus-5-6` 要求该 Anthropic 组织允许 30 天数据留存；设了零留存的组织会报错，改用别的模型即可。Claude 因安全策略拒绝翻译时，会在同一次请求里由 Anthropic 换用它的替补模型（已启用服务端 `fallbacks`）。
 
 ## 分享与数据存储
 
@@ -264,7 +290,7 @@ curl -L https://fly.io/install.sh | sh
 | `ACCESS_MODE` | `byok`（默认）/ `invite` / `hybrid` |
 | `OWNER_KEY_APPROVED` | 额度保护验收通过后设为 `true`，才允许部署 invite / hybrid |
 | `HEALTH_SHARE_ID` | 一个已有分享 ID，每次部署与回滚后检查它能打开 |
-| `AI_DISABLED`、`AI_RATE_LIMIT_PER_IP_PER_HOUR`、`AI_DAILY_LIMIT_PER_CODE`、`AI_DAILY_BUDGET_CALLS`、`AI_DAILY_BUDGET_TOKENS`、`MAX_AUDIO_MB`、`MAX_AUDIO_MINUTES`、`SHARE_MAX_MB`、`SUNO_RATE_LIMIT_PER_IP_PER_HOUR`、`SHARE_RATE_LIMIT_PER_IP_PER_HOUR`、`UPLOAD_CHUNKS_PER_IP_PER_HOUR`、`IDLE_SHUTDOWN_MINUTES`、`MAX_VIDEO_UPLOAD_MB`、`SHARE_VIDEO_MAX_MB`、`SHARE_VIDEO_MAX_COUNT`、`VIDEO_TRANSCODE_ENABLED`、`VIDEO_URL_IMPORT_ENABLED`、`VIDEO_URL_IMPORT_DAILY_MB`、`VIDEO_URL_MAX_MINUTES`、`VIDEO_URL_IMPORT_PER_IP_PER_HOUR` | 设置了才传给应用，覆盖默认值（含义见「环境变量」） |
+| `AI_DISABLED`、`AI_RATE_LIMIT_PER_IP_PER_HOUR`、`AI_DAILY_LIMIT_PER_CODE`、`AI_DAILY_BUDGET_CALLS`、`AI_DAILY_BUDGET_TOKENS`、`MAX_AUDIO_MB`、`MAX_AUDIO_MINUTES`、`SHARE_MAX_MB`、`SUNO_RATE_LIMIT_PER_IP_PER_HOUR`、`SHARE_RATE_LIMIT_PER_IP_PER_HOUR`、`UPLOAD_CHUNKS_PER_IP_PER_HOUR`、`IDLE_SHUTDOWN_MINUTES`、`MAX_VIDEO_UPLOAD_MB`、`SHARE_VIDEO_MAX_MB`、`SHARE_VIDEO_MAX_COUNT`、`VIDEO_TRANSCODE_ENABLED`、`VIDEO_URL_IMPORT_ENABLED`、`VIDEO_URL_IMPORT_DAILY_MB`、`VIDEO_URL_MAX_MINUTES`、`VIDEO_URL_IMPORT_PER_IP_PER_HOUR`、`GEMINI_MODEL_PRIMARY`、`GEMINI_MODEL_SECONDARY`、`GEMINI_MODEL_FALLBACK`、`GEMINI_MODEL_TRANSCRIBE`、`CLAUDE_MODEL_TRANSLATE`、`OPENAI_MODEL_TRANSLATE` | 设置了才传给应用，覆盖默认值（含义见「环境变量」） |
 
 改了 Variables 之后，在 **Actions → CI/CD → Run workflow**（选 main）重新部署一次才生效。
 

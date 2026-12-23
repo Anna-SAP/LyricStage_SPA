@@ -24,6 +24,22 @@ export interface ModelConfig {
   transcribe: string;
 }
 
+/** 翻译的可选引擎（访客自带 Key），每家一个模型 */
+export interface TranslateEngineConfig {
+  claudeModel: string;
+  openaiModel: string;
+  /** 仅测试用：把请求指向本地 mock 服务；生产环境不要设置 */
+  claudeBaseUrl: string;
+  openaiBaseUrl: string;
+}
+
+export interface AiRetryConfig {
+  /** 全部模型被限流后第一次重试的等待；之后逐次翻倍（供应商给了更长的等待时间时以它为准） */
+  backoffBaseMs: number;
+  /** 一个对齐任务里，等待限流恢复累计最多多久；超过就报错并写明预计恢复时间 */
+  maxWaitMs: number;
+}
+
 export interface LimitConfig {
   aiDisabled: boolean;
   aiPerIpPerHour: number;
@@ -93,6 +109,13 @@ export interface ServerConfig {
   /** 仅用于测试：把 Gemini 请求指向本地 mock 服务。生产环境不要设置。 */
   geminiBaseUrl: string | null;
   models: ModelConfig;
+  /**
+   * Gemini 模型池的中间档：主模型被限流（429）后、兜底模型之前依次尝试（thinking low）。
+   * 对齐、听写兜底、翻译共用。
+   */
+  geminiSecondaryModels: string[];
+  translateEngines: TranslateEngineConfig;
+  aiRetry: AiRetryConfig;
   accessMode: AccessMode;
   accessCodes: AccessCodeEntry[];
   limits: LimitConfig;
@@ -113,6 +136,10 @@ export const DEFAULT_MODELS: Readonly<ModelConfig> = Object.freeze({
   fallback: 'gemini-3.5-flash-lite',
   transcribe: 'gemini-3.5-transcribe',
 });
+
+export const DEFAULT_GEMINI_SECONDARY_MODELS: readonly string[] = Object.freeze(['gemini-helium']);
+export const DEFAULT_CLAUDE_TRANSLATE_MODEL = 'claude-opus-5-6';
+export const DEFAULT_OPENAI_TRANSLATE_MODEL = 'gpt-6.2-sol';
 
 type Env = Record<string, string | undefined>;
 
@@ -177,6 +204,14 @@ export function parseAccessMode(raw: string | undefined, warnings: string[] = []
   return 'byok';
 }
 
+/** 逗号分隔的模型列表；不设置 = 默认值，`none` = 不要中间档。与主 / 兜底模型重复的去掉。 */
+export function parseSecondaryModels(raw: string | undefined, models: ModelConfig): string[] {
+  const value = (raw || '').trim();
+  if (value.toLowerCase() === 'none') return [];
+  const list = value ? value.split(',').map((m) => m.trim()).filter(Boolean) : [...DEFAULT_GEMINI_SECONDARY_MODELS];
+  return [...new Set(list)].filter((m) => m !== models.primary && m !== models.fallback);
+}
+
 function parseTrustProxy(raw: string): boolean | number | string {
   if (!raw) return false;
   if (raw === 'true') return true;
@@ -214,6 +249,12 @@ export function loadConfig(env: Env = process.env, cwd: string = process.cwd()):
     warnings.push('VIDEO_URL_ALLOW_PRIVATE_HOSTS=true：链接导入可以访问本机与内网地址，只应在测试环境使用');
   }
 
+  const models: ModelConfig = {
+    primary: readString(env, 'GEMINI_MODEL_PRIMARY', DEFAULT_MODELS.primary),
+    fallback: readString(env, 'GEMINI_MODEL_FALLBACK', DEFAULT_MODELS.fallback),
+    transcribe: readString(env, 'GEMINI_MODEL_TRANSCRIBE', DEFAULT_MODELS.transcribe),
+  };
+
   const shareMaxMb = readNumber(env, 'SHARE_MAX_MB', 24, warnings, { min: 1, max: 30 });
   const jsonBodyLimitMb = readNumber(env, 'JSON_BODY_LIMIT_MB', 30, warnings, { min: 2, max: 50 });
 
@@ -238,10 +279,19 @@ export function loadConfig(env: Env = process.env, cwd: string = process.cwd()):
     videoUrlProxy: parseUpstreamProxy(videoUrlProxy) ? videoUrlProxy : null,
     geminiApiKey: ownerKeyUsable ? geminiApiKey : '',
     geminiBaseUrl: readString(env, 'GEMINI_BASE_URL') || null,
-    models: {
-      primary: readString(env, 'GEMINI_MODEL_PRIMARY', DEFAULT_MODELS.primary),
-      fallback: readString(env, 'GEMINI_MODEL_FALLBACK', DEFAULT_MODELS.fallback),
-      transcribe: readString(env, 'GEMINI_MODEL_TRANSCRIBE', DEFAULT_MODELS.transcribe),
+    models,
+    geminiSecondaryModels: parseSecondaryModels(env.GEMINI_MODEL_SECONDARY, models),
+    translateEngines: {
+      claudeModel: readString(env, 'CLAUDE_MODEL_TRANSLATE', DEFAULT_CLAUDE_TRANSLATE_MODEL),
+      openaiModel: readString(env, 'OPENAI_MODEL_TRANSLATE', DEFAULT_OPENAI_TRANSLATE_MODEL),
+      claudeBaseUrl: readString(env, 'CLAUDE_BASE_URL', 'https://api.anthropic.com'),
+      openaiBaseUrl: readString(env, 'OPENAI_BASE_URL', 'https://api.openai.com/v1'),
+    },
+    aiRetry: {
+      backoffBaseMs: readNumber(env, 'AI_RETRY_BASE_MS', 8000, warnings, { min: 1, max: 60_000 }),
+      maxWaitMs: Math.round(
+        readNumber(env, 'AI_RETRY_MAX_WAIT_SECONDS', 150, warnings, { min: 0, max: 600 }) * 1000,
+      ),
     },
     accessMode,
     accessCodes,
@@ -320,6 +370,12 @@ export function publicConfig(config: ServerConfig, runtime: { ffmpeg?: boolean; 
     byokEnabled: config.accessMode === 'byok' || config.accessMode === 'hybrid',
     inviteEnabled,
     aiDisabled: config.limits.aiDisabled,
+    /** 各引擎实际会用的模型（按尝试顺序），「AI 访问」窗口里展示 */
+    aiModels: {
+      gemini: [config.models.primary, ...config.geminiSecondaryModels, config.models.fallback],
+      claude: [config.translateEngines.claudeModel],
+      openai: [config.translateEngines.openaiModel],
+    },
     /** 浏览器解不了 / 超过分享上限的背景视频能否交给服务器转码 */
     videoTranscode: config.limits.videoTranscodeEnabled && Boolean(runtime.ffmpeg),
     /** 背景视频能否从链接导入（视频网站页面或视频文件直链，由服务器下载） */
