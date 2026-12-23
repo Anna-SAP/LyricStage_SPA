@@ -821,6 +821,8 @@ interface AlignJobState {
 
 /** 已完成但结果没被取走的任务（浏览器超时、断网），多久之内再次提交可以直接取走结果 */
 const UNDELIVERED_REUSE_MS = 30 * 60_000;
+/** 进行中的任务超过这么久（不含等限流恢复的时间）还没结果，多半是上游卡住了：再次提交就新开一个，不陪它一起等 */
+const PENDING_REUSE_MS = 5 * 60_000;
 
 const alignJobs = new Map<string, AlignJobState>();
 
@@ -835,7 +837,7 @@ function findReusableAlignJob(signature: string): AlignJobState | null {
   const now = Date.now();
   for (const job of alignJobs.values()) {
     if (job.signature !== signature) continue;
-    if (job.status === 'pending') return job;
+    if (job.status === 'pending' && now - job.createdAt < PENDING_REUSE_MS + job.waitedMs) return job;
     if (job.status === 'completed' && !job.delivered && now - (job.finishedAt ?? 0) < UNDELIVERED_REUSE_MS) return job;
   }
   return null;
