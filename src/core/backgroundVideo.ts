@@ -10,7 +10,9 @@ import {
   isBackgroundFitMode,
   resolveImageFraming,
   type FrameAspect,
+  type FramingFields,
 } from './backgroundFraming.ts';
+import { getCroppedSize } from './sourceCrop.ts';
 import type {
   BackgroundFitMode,
   BackgroundVideoAudioMode,
@@ -318,9 +320,12 @@ export function getVideoCropWarning(
   let worst = 0;
   const itemIds: string[] = [];
   for (const item of getBackgroundVideos(customBackground)) {
-    if (resolveImageFraming(item).fit !== 'cover') continue;
+    const framing = resolveImageFraming(item);
+    if (framing.fit !== 'cover') continue;
     if (!(item.width > 0) || !(item.height > 0)) continue;
-    const crop = estimateCoverCropFraction(item.width, item.height, frame.width, frame.height);
+    // 用户自己框掉的部分不算：只看保留下来的画面还会被画幅裁掉多少
+    const kept = getCroppedSize(item.width, item.height, framing.crop);
+    const crop = estimateCoverCropFraction(kept.width, kept.height, frame.width, frame.height);
     if (crop > threshold) {
       itemIds.push(item.id);
       worst = Math.max(worst, crop);
@@ -362,7 +367,7 @@ function sanitizeVideoItemForShare(
   id: string,
   keepCover: boolean,
 ): BackgroundVideoItem {
-  const framing = resolveImageFraming(raw as { focalX?: number; focalY?: number; fit?: BackgroundFitMode });
+  const framing = resolveImageFraming(raw as FramingFields);
   const out: BackgroundVideoItem = {
     id,
     duration: Math.round(clampNumber(raw.duration, 0, 24 * 3600, 0) * 1000) / 1000,
@@ -374,6 +379,7 @@ function sanitizeVideoItemForShare(
     focalY: framing.focalY,
     fit: framing.fit,
   };
+  if (framing.crop) out.crop = framing.crop;
   const fileName = shortString(raw.fileName, 200);
   if (fileName) out.fileName = fileName;
   const mimeType = shortString(raw.mimeType, 80);

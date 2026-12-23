@@ -86,6 +86,17 @@ export interface AlignmentApiResponse {
  */
 export type BackgroundFitMode = 'cover' | 'contain_blur' | 'contain_solid';
 
+/**
+ * 从原画面里框选保留的矩形区域，以原画面宽高为 1 归一化（x / y 是左上角）。
+ * 框外的内容不参与任何绘制；取值与换算集中在 `src/core/sourceCrop.ts`。
+ */
+export interface SourceCropRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
 export interface BackgroundImageItem {
   id: string;
   dataUrl: string;
@@ -154,6 +165,11 @@ export interface BackgroundVideoItem {
   audioMode?: BackgroundVideoAudioMode;
   /** 保留原音时的音量降低幅度（0–100）：0 = 不降低，100 = 完全消音。缺省 0。 */
   audioReductionPercent?: number;
+  /**
+   * 画面裁切：只保留框选的这一块，再按下面的构图铺进画幅。缺省 = 保留完整画面。
+   * 有裁切时焦点（`focalX` / `focalY`）是在这一块里的位置。
+   */
+  crop?: SourceCropRect;
   /** 构图：与背景图同一套字段与算法。 */
   focalX?: number;
   focalY?: number;

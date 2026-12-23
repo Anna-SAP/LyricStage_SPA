@@ -5,7 +5,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { computeContainRect } from '../core/backgroundFraming';
-import type { BackgroundFitMode, CustomBackground, LyricVideoProject } from '../types/lyricVideo';
+import type { BackgroundFitMode, CustomBackground, LyricVideoProject, SourceCropRect } from '../types/lyricVideo';
 import { renderLyricVideoFrame } from './lyricVideoRenderer';
 
 interface DrawCall {
@@ -404,4 +404,144 @@ test('playlist: a one-item list draws exactly what the old single-video data dre
       assert.deepEqual(listed, legacy, `${frame.join('x')} ${JSON.stringify(framing)}`);
     }
   }
+});
+
+// ---------------------------------------------------------------------------
+// 画面裁切：先从原画面取出框选的那一块，再按构图铺进画幅
+// ---------------------------------------------------------------------------
+
+function croppedBackground(
+  crop: SourceCropRect | undefined,
+  patch: { fit?: BackgroundFitMode; focalX?: number; focalY?: number } = {},
+  size: [number, number] = [VIDEO_W, VIDEO_H],
+  blurPx = 0,
+): CustomBackground {
+  return {
+    type: 'video',
+    videos: [{ id: 'only', videoId: 'vid_test', duration: 12, width: size[0], height: size[1], crop, ...patch }],
+    scrimOpacity: 0.48,
+    blurPx,
+  };
+}
+
+const CROP: SourceCropRect = { x: 0.1, y: 0.25, width: 0.6, height: 0.5 };
+const CROP_PX = [CROP.x * VIDEO_W, CROP.y * VIDEO_H, CROP.width * VIDEO_W, CROP.height * VIDEO_H];
+
+test('crop: only the kept region is sampled, and it is framed exactly like a video of that size', () => {
+  // 对照：一条尺寸恰好等于保留区域、没有裁切的视频
+  const region = { name: 'region', videoWidth: CROP_PX[2], videoHeight: CROP_PX[3], readyState: 4 } as unknown as CanvasImageSource;
+  for (const frame of FRAMES) {
+    for (const framing of [
+      {},
+      { focalX: 0, focalY: 1 },
+      { focalX: 0.85, focalY: 0.3 },
+      { fit: 'contain_solid' as const },
+      { fit: 'contain_blur' as const, focalX: 0.2 },
+    ]) {
+      for (const blurPx of [0, 6]) {
+        const note = `${frame.join('x')} ${JSON.stringify(framing)} blur=${blurPx}`;
+        const video = fakeVideo();
+        const cropped = drawsOf(buildProject(croppedBackground(CROP, framing, undefined, blurPx)), frame, { video }, video);
+        const expected = drawsOf(
+          buildProject(croppedBackground(undefined, framing, [CROP_PX[2], CROP_PX[3]], blurPx)),
+          frame,
+          { video: region },
+          region,
+        );
+        assert.ok(cropped.length > 0, note);
+        for (const args of cropped) {
+          assert.equal(args.length, 8, `${note}: must name the source region`);
+          assert.deepEqual(args.slice(0, 4), CROP_PX, note);
+        }
+        assert.deepEqual(cropped.map((args) => args.slice(4)), expected, note);
+      }
+    }
+  }
+});
+
+test('crop: cover mode fills both aspects with the kept region, leaving no gap', () => {
+  for (const [w, h] of FRAMES) {
+    const video = fakeVideo();
+    const [[, , , , x, y, dw, dh]] = drawsOf(buildProject(croppedBackground(CROP)), [w, h], { video }, video);
+    assert.ok(x <= 1e-6 && y <= 1e-6 && x + dw >= w - 1e-6 && y + dh >= h - 1e-6);
+  }
+});
+
+test('crop: the cover frame and the poster are cropped the same way, whatever their pixel size', () => {
+  const project = buildProject(croppedBackground(CROP));
+  const small = { name: 'small', naturalWidth: 640, naturalHeight: 360, complete: true } as unknown as CanvasImageSource;
+  const video = fakeVideo();
+  const [live] = drawsOf(project, [720, 1280], { video }, video);
+  for (const [sources, time] of [[{ video, cover: small }, 0], [{ video: null, poster: small }, 5]] as const) {
+    const [draw] = drawsOf(project, [720, 1280], sources, small, time);
+    assert.deepEqual(draw.slice(0, 4), [64, 90, 384, 180]);
+    assert.deepEqual(draw.slice(4), live.slice(4), 'no jump between cover / poster and the live frame');
+  }
+});
+
+test('crop: the blurred margins are made from the kept region only, and follow a changed crop', () => {
+  const backdropDraws: DrawCall[] = [];
+  const scope = globalThis as { OffscreenCanvas?: unknown };
+  const original = scope.OffscreenCanvas;
+  scope.OffscreenCanvas = class {
+    constructor(public width: number, public height: number) {}
+    getContext() {
+      return { filter: 'none', drawImage: (source: unknown, ...args: number[]) => backdropDraws.push({ source, args }) };
+    }
+  };
+  try {
+    // 首帧小图（静态画面）的底图按图缓存：换了裁切必须重新生成，没换就不重做
+    const poster = fakeImage('poster');
+    const sample = (crop: SourceCropRect | undefined) => {
+      backdropDraws.length = 0;
+      drawsOf(buildProject(croppedBackground(crop, { fit: 'contain_blur' })), [720, 1280], { poster }, poster);
+      return backdropDraws.map((d) => d.args.map((v) => Math.round(v * 1e4) / 1e4));
+    };
+    const first = sample(CROP);
+    assert.equal(first.length, 1);
+    assert.deepEqual(first[0].slice(0, 4), CROP_PX);
+    assert.equal(sample(CROP).length, 0, 'cached');
+    const moved = sample({ ...CROP, x: 0.4 });
+    assert.equal(moved[0][0], 0.4 * VIDEO_W);
+    assert.equal(sample(undefined)[0].length, 4, 'no crop: the whole picture, as before');
+    // 视频帧（逐帧变化）同样只取保留区域
+    const video = fakeVideo();
+    backdropDraws.length = 0;
+    drawsOf(buildProject(croppedBackground(CROP, { fit: 'contain_blur' })), [720, 1280], { video }, video);
+    assert.deepEqual(backdropDraws[0].args.slice(0, 4), CROP_PX);
+  } finally {
+    scope.OffscreenCanvas = original;
+  }
+});
+
+test('crop: missing, invalid or whole-picture crops draw exactly what was drawn before', () => {
+  for (const frame of FRAMES) {
+    const video = fakeVideo();
+    const baseline = drawsOf(buildProject(videoBackground()), frame, { video }, video);
+    for (const crop of [undefined, { x: 0, y: 0, width: 1, height: 1 }, { x: 'a' } as unknown as SourceCropRect]) {
+      assert.deepEqual(drawsOf(buildProject(croppedBackground(crop)), frame, { video }, video), baseline);
+    }
+  }
+});
+
+test('crop: in a playlist each video keeps its own region', () => {
+  const frames = [fakeVideo(), fakeVideo()];
+  const background: CustomBackground = {
+    type: 'video',
+    videos: [
+      { id: 'a', duration: 4, width: VIDEO_W, height: VIDEO_H, crop: CROP },
+      { id: 'b', duration: 6, width: VIDEO_W, height: VIDEO_H },
+    ],
+    scrimOpacity: 0.48,
+    blurPx: 0,
+  };
+  const argsAt = (time: number, index: number) => {
+    const { ctx, draws } = createDrawRecordingContext();
+    renderLyricVideoFrame({
+      ctx, width: 1280, height: 720, project: buildProject(background), currentTime: time, audioEnergy: 0, peaks: [], backgroundVideoFrames: frames,
+    });
+    return draws.filter((d) => d.source === frames[index])[0].args;
+  };
+  assert.deepEqual(argsAt(1, 0).slice(0, 4), CROP_PX);
+  assert.equal(argsAt(5, 1).length, 4);
 });

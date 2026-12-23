@@ -45,6 +45,7 @@ import {
   removeVideoItem,
   replaceVideoItem,
 } from '../core/backgroundVideoPlaylist';
+import { applySourceCrop } from '../core/sourceCrop';
 import { describeVideoUrlRejection, parseVideoImportUrl } from '../core/videoUrl';
 import { useArrowKeyItemNav } from '../hooks/useArrowKeyItemNav';
 import type {
@@ -54,8 +55,9 @@ import type {
 } from '../types/lyricVideo';
 import { getBackgroundVideo, registerBackgroundVideoBlob } from '../video/backgroundVideoStore';
 import { probeVideoBlob, UnsupportedVideoError, type VideoProbeResult } from '../video/probeVideo';
-import { BackgroundFramingEditor, FIT_MODE_OPTIONS } from './BackgroundFramingEditor';
+import { BackgroundFramingEditor, FIT_MODE_OPTIONS, getFramedImageStyle } from './BackgroundFramingEditor';
 import { VideoCoverPicker } from './VideoCoverPicker';
+import { VideoCropEditor } from './VideoCropEditor';
 
 /** 选文件时不按格式拦：浏览器能解的直接用，解不了的交给服务器转码 */
 const VIDEO_ACCEPT =
@@ -754,9 +756,11 @@ export function BackgroundVideoPanel({
                         neverShown ? 'opacity-45' : ''
                       }`}
                       style={
-                        framing.fit === 'cover'
-                          ? { objectPosition: `${framing.focalX * 100}% ${framing.focalY * 100}%` }
-                          : undefined
+                        framing.crop && item.width > 0 && item.height > 0
+                          ? getFramedImageStyle(framing, item, { width: 16, height: 9 })
+                          : framing.fit === 'cover'
+                            ? { objectPosition: `${framing.focalX * 100}% ${framing.focalY * 100}%` }
+                            : undefined
                       }
                     />
                   ) : (
@@ -766,7 +770,7 @@ export function BackgroundVideoPanel({
                   )}
                   <button
                     type="button"
-                    aria-label={`编辑视频 ${labelName} 的封面、原音与构图`}
+                    aria-label={`编辑视频 ${labelName} 的封面、原音、画面裁切与构图`}
                     aria-pressed={isSelected}
                     onClick={() => setSelectedId(item.id)}
                     className="absolute inset-0 cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[#E04F33]"
@@ -783,6 +787,9 @@ export function BackgroundVideoPanel({
                     >
                       {audible ? <Volume2 className="h-3 w-3" /> : <VolumeX className="h-3 w-3 text-[#A1A1AA]" />}
                     </span>
+                    {framing.crop && (
+                      <span className="rounded bg-black/70 px-1.5 py-0.5 text-[10px] text-[#F4F2ED]">已裁切</span>
+                    )}
                     {framing.fit !== 'cover' && (
                       <span className="rounded bg-black/70 px-1.5 py-0.5 text-[10px] text-[#F4F2ED]">
                         {FIT_MODE_OPTIONS.find((o) => o.id === framing.fit)?.label}
@@ -1002,6 +1009,18 @@ export function BackgroundVideoPanel({
         </section>
       )}
 
+      {selected && (
+        <VideoCropEditor
+          key={`crop-${selected.id}`}
+          video={selected}
+          index={selectedIndex}
+          count={items.length}
+          src={getBackgroundVideo(selected.videoId)?.url ?? null}
+          onCommit={(patch) => commitItems([selected.id], (item) => ({ ...item, ...patch }))}
+          onApplyToAll={(crop) => commitItems('all', (item) => applySourceCrop(item, crop))}
+        />
+      )}
+
       {videoBg && selected && selected.posterDataUrl && (
         <BackgroundFramingEditor
           kind="video"
@@ -1012,6 +1031,7 @@ export function BackgroundVideoPanel({
             focalX: selected.focalX,
             focalY: selected.focalY,
             fit: selected.fit,
+            crop: selected.crop,
           }}
           index={selectedIndex}
           imageCount={items.length}
