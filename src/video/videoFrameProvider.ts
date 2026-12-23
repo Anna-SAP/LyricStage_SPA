@@ -5,6 +5,8 @@
  * 速度远快于 <video>。容器或编码不支持时退回 <video> 逐帧 seek（慢，但浏览器能播的都能导出）。
  */
 import { ALL_FORMATS, BlobSource, CanvasSink, Input, type InputVideoTrack, type WrappedCanvas } from 'mediabunny';
+import { getDecodeLongSide } from '../core/sourceCrop';
+import type { SourceCropRect } from '../types/lyricVideo';
 
 export interface BackgroundVideoFrameProvider {
   readonly kind: 'decoder' | 'seek';
@@ -124,7 +126,13 @@ async function matchVideoElementColorSpace(track: InputVideoTrack): Promise<void
   };
 }
 
-async function createDecoderProvider(blob: Blob, maxLongSide: number): Promise<DecoderFrameProvider> {
+/** 导出画面的长边，以及这一条视频的画面裁切（只影响解码尺寸，取景仍由渲染器做） */
+interface FrameProviderOptions {
+  maxLongSide: number;
+  crop?: SourceCropRect | null;
+}
+
+async function createDecoderProvider(blob: Blob, options: FrameProviderOptions): Promise<DecoderFrameProvider> {
   const input = new Input({ source: new BlobSource(blob), formats: ALL_FORMATS });
   try {
     const track = await input.getPrimaryVideoTrack();
@@ -133,8 +141,10 @@ async function createDecoderProvider(blob: Blob, maxLongSide: number): Promise<D
     await matchVideoElementColorSpace(track);
     const displayWidth = await track.getDisplayWidth();
     const displayHeight = await track.getDisplayHeight();
-    // 解码出来的帧不需要比导出画面更大：缩到长边不超过 maxLongSide，省内存也更快
-    const scale = Math.min(1, maxLongSide / Math.max(displayWidth, displayHeight));
+    // 解码出来的帧不需要比导出画面更大：缩到（保留区域的）长边不超过 maxLongSide，省内存也更快
+    const maxLongSide = Math.max(64, Math.round(options.maxLongSide));
+    const decodeLongSide = getDecodeLongSide(displayWidth, displayHeight, options.crop, maxLongSide);
+    const scale = Math.min(1, decodeLongSide / Math.max(displayWidth, displayHeight));
     const sink = new CanvasSink(track, {
       width: Math.max(2, Math.round(displayWidth * scale)),
       height: Math.max(2, Math.round(displayHeight * scale)),
@@ -186,10 +196,10 @@ async function createSeekProvider(blob: Blob): Promise<SeekFrameProvider> {
 
 export async function createBackgroundVideoFrameProvider(
   blob: Blob,
-  options: { maxLongSide: number },
+  options: FrameProviderOptions,
 ): Promise<BackgroundVideoFrameProvider> {
   try {
-    return await createDecoderProvider(blob, Math.max(64, Math.round(options.maxLongSide)));
+    return await createDecoderProvider(blob, options);
   } catch {
     return createSeekProvider(blob);
   }
@@ -212,7 +222,8 @@ export interface PlaylistFrameSource {
 
 export function createPlaylistFrameSource(
   blobs: readonly Blob[],
-  options: { maxLongSide: number },
+  /** crops：各条视频的画面裁切，下标 = 列表里的序号 */
+  options: { maxLongSide: number; crops?: ReadonlyArray<SourceCropRect | null> },
 ): PlaylistFrameSource {
   let current: { index: number; provider: BackgroundVideoFrameProvider } | null = null;
   let upcoming: { index: number; promise: Promise<BackgroundVideoFrameProvider> } | null = null;
@@ -221,7 +232,10 @@ export function createPlaylistFrameSource(
   const open = (index: number): Promise<BackgroundVideoFrameProvider> => {
     const blob = blobs[index];
     if (!blob) return Promise.reject(new Error('背景视频已失效，请在「更换背景」中重新上传视频。'));
-    return createBackgroundVideoFrameProvider(blob, options);
+    return createBackgroundVideoFrameProvider(blob, {
+      maxLongSide: options.maxLongSide,
+      crop: options.crops?.[index],
+    });
   };
   const discardUpcoming = () => {
     const pending = upcoming;

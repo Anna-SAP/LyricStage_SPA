@@ -8,6 +8,7 @@ import {
   getVideoPlaylistSamplePlan,
   mapSongTimeToVideoPlaylist,
 } from '../core/backgroundVideoPlaylist';
+import { getEffectiveSourceCrop } from '../core/sourceCrop';
 import { renderLyricVideoFrame } from '../renderer/lyricVideoRenderer';
 import type { LyricVideoProject } from '../types/lyricVideo';
 import { loadBackgroundVideoBlob } from '../video/backgroundVideoStore';
@@ -145,7 +146,10 @@ async function exportWithWebCodecsMp4(options: InternalExportOptions): Promise<V
   // 视频背景：逐帧从解码器取画面（不依赖实时播放，导出结果与预览同一套时间映射）。
   // 播放列表按需解码：只有当前这一条和下一条的解码器开着
   const frameSource = videoBackground
-    ? createPlaylistFrameSource(videoBackground.blobs, { maxLongSide: Math.max(width, height) })
+    ? createPlaylistFrameSource(videoBackground.blobs, {
+        maxLongSide: Math.max(width, height),
+        crops: getBackgroundVideos(options.project.customBackground).map((item) => getEffectiveSourceCrop(item.crop)),
+      })
     : null;
   try {
     // 先真的取出开头那一帧：解不了的视频在这里就失败，不会编到一半才发现

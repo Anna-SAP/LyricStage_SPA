@@ -3,10 +3,12 @@
  * 不引用任何浏览器全局对象，可在服务端与测试中直接使用。
  */
 import { normalizeBackgroundImages } from './backgroundCarousel.ts';
+import { FULL_SOURCE_CROP, getCroppedSize, getEffectiveSourceCrop } from './sourceCrop.ts';
 import type {
   BackgroundFitMode,
   BackgroundImageItem,
   CustomBackground,
+  SourceCropRect,
 } from '../types/lyricVideo';
 
 export type FrameAspect = '16:9' | '9:16';
@@ -30,6 +32,8 @@ export interface ResolvedImageFraming {
   focalX: number;
   focalY: number;
   fit: BackgroundFitMode;
+  /** 先从原画面取出的保留区域；没有裁切时不带这个字段。焦点是在它里面的位置 */
+  crop?: SourceCropRect;
 }
 
 /** 导出分辨率，与视频导出一致 */
@@ -46,12 +50,19 @@ export function isBackgroundFitMode(value: unknown): value is BackgroundFitMode 
   return typeof value === 'string' && (BACKGROUND_FIT_MODES as readonly string[]).includes(value);
 }
 
-/** 读取单张图的构图设置；旧数据或非法值一律回退为居中 + cover。 */
-export function resolveImageFraming(item?: Partial<BackgroundImageItem> | null): ResolvedImageFraming {
+/** 构图相关的字段：背景图只有前三项，视频还可以带画面裁切 */
+export type FramingFields = Partial<Pick<BackgroundImageItem, 'focalX' | 'focalY' | 'fit'>> & {
+  crop?: SourceCropRect;
+};
+
+/** 读取单张图 / 单条视频的构图设置；旧数据或非法值一律回退为不裁切、居中 + cover。 */
+export function resolveImageFraming(item?: FramingFields | null): ResolvedImageFraming {
+  const crop = getEffectiveSourceCrop(item?.crop);
   return {
     focalX: clampFocal(item?.focalX),
     focalY: clampFocal(item?.focalY),
     fit: isBackgroundFitMode(item?.fit) ? item.fit : DEFAULT_FIT_MODE,
+    ...(crop ? { crop } : {}),
   };
 }
 
@@ -129,6 +140,33 @@ export function getVisibleImageRegion(
     y: -rect.y / rect.height,
     width: frameWidth / rect.width,
     height: frameHeight / rect.height,
+  };
+}
+
+/**
+ * 用 CSS 把一整张图按画面裁切与构图摆进一个画框（面板里的缩略图与焦点面板用）：
+ * 返回整张图相对画框的位置与尺寸（画框宽高 = 1）。框外的部分由调用方按 framing.crop 用 clip-path 去掉。
+ */
+export function getFramedImagePlacement(
+  imageWidth: number,
+  imageHeight: number,
+  frameWidth: number,
+  frameHeight: number,
+  framing: ResolvedImageFraming,
+): FrameRect {
+  const crop = framing.crop ?? FULL_SOURCE_CROP;
+  const kept = getCroppedSize(safeDim(imageWidth), safeDim(imageHeight), crop);
+  const rect =
+    framing.fit === 'cover'
+      ? computeCoverRect(kept.width, kept.height, frameWidth, frameHeight, framing.focalX, framing.focalY)
+      : computeContainRect(kept.width, kept.height, frameWidth, frameHeight);
+  const width = rect.width / crop.width;
+  const height = rect.height / crop.height;
+  return {
+    x: (rect.x - crop.x * width) / frameWidth,
+    y: (rect.y - crop.y * height) / frameHeight,
+    width: width / frameWidth,
+    height: height / frameHeight,
   };
 }
 

@@ -5,6 +5,7 @@ import {
   computeCoverRect,
   CONTAIN_SOLID_COLOR,
   resolveImageFraming,
+  type FramingFields,
   type ResolvedImageFraming,
 } from '../core/backgroundFraming';
 import {
@@ -36,9 +37,9 @@ import {
 import type {
   AlignedLine,
   AlignedToken,
-  BackgroundImageItem,
   BilingualDisplayMode,
   LyricVideoProject,
+  SourceCropRect,
 } from '../types/lyricVideo';
 
 export interface RenderFrameParams {
@@ -193,6 +194,36 @@ function getSourceImageDimensions(img: CanvasImageSource): { w: number; h: numbe
   return { w: Math.max(1, w), h: Math.max(1, h) };
 }
 
+/** 背景图层的取景：完整画面，或画面裁切后保留的那一块（像素坐标） */
+interface SourceRegion {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  /** 没有裁切：整张画上去，与没有裁切功能时的调用逐项相同 */
+  full: boolean;
+}
+
+function getSourceRegion(img: CanvasImageSource, crop: SourceCropRect | undefined): SourceRegion {
+  const { w, h } = getSourceImageDimensions(img);
+  if (!crop) return { x: 0, y: 0, w, h, full: true };
+  return { x: crop.x * w, y: crop.y * h, w: crop.width * w, h: crop.height * h, full: false };
+}
+
+/** 把取景区域画到目标矩形；区域之外的像素不会被采样到。 */
+function drawSourceRegion(
+  ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D,
+  img: CanvasImageSource,
+  region: SourceRegion,
+  dx: number,
+  dy: number,
+  dw: number,
+  dh: number,
+) {
+  if (region.full) ctx.drawImage(img, dx, dy, dw, dh);
+  else ctx.drawImage(img, region.x, region.y, region.w, region.h, dx, dy, dw, dh);
+}
+
 interface BackgroundLayerOptions {
   offsetX?: number;
   scale?: number;
@@ -227,19 +258,26 @@ function isImageSourceReady(img: CanvasImageSource): boolean {
 }
 
 // 模糊填充的底图：每张图只生成一次的小尺寸预模糊副本，逐帧放大绘制，避免每帧大半径滤镜的开销。
+// 底图只取保留区域的画面，换了裁切就重新生成（regionKey）。
 const BLURRED_BACKDROP_LONG_SIDE = 96;
-const blurredBackdropCache = new WeakMap<object, HTMLCanvasElement | OffscreenCanvas | null>();
+const blurredBackdropCache = new WeakMap<
+  object,
+  { regionKey: string; canvas: HTMLCanvasElement | OffscreenCanvas | null }
+>();
 // 视频帧每一帧内容都在变，不能按对象缓存：共用一张小画布，每次重画（96px 长边，开销很小）
 let dynamicBackdropCanvas: HTMLCanvasElement | OffscreenCanvas | null = null;
 
 function getBlurredBackdrop(
   img: CanvasImageSource,
+  region: SourceRegion,
   dynamic = false,
 ): HTMLCanvasElement | OffscreenCanvas | null {
   const key = img as unknown as object;
-  if (!dynamic && blurredBackdropCache.has(key)) return blurredBackdropCache.get(key) ?? null;
+  const regionKey = region.full ? '' : `${region.x},${region.y},${region.w},${region.h}`;
+  const cached = dynamic ? undefined : blurredBackdropCache.get(key);
+  if (cached && cached.regionKey === regionKey) return cached.canvas;
   if (!isImageSourceReady(img)) return null;
-  const { w, h } = getSourceImageDimensions(img);
+  const { w, h } = region;
   const s = BLURRED_BACKDROP_LONG_SIDE / Math.max(w, h);
   const bw = Math.max(8, Math.round(w * s));
   const bh = Math.max(8, Math.round(h * s));
@@ -260,15 +298,15 @@ function getBlurredBackdrop(
     | null
     | undefined;
   if (!canvas || !bctx) {
-    if (!dynamic) blurredBackdropCache.set(key, null);
+    if (!dynamic) blurredBackdropCache.set(key, { regionKey, canvas: null });
     return null;
   }
   const blur = 4;
   const pad = blur * 3;
   if ('filter' in bctx) bctx.filter = `blur(${blur}px)`;
   // 向外多画一圈，避免模糊把透明边缘吸进来形成暗角
-  bctx.drawImage(img, -pad, -pad, bw + pad * 2, bh + pad * 2);
-  if (!dynamic) blurredBackdropCache.set(key, canvas);
+  drawSourceRegion(bctx, img, region, -pad, -pad, bw + pad * 2, bh + pad * 2);
+  if (!dynamic) blurredBackdropCache.set(key, { regionKey, canvas });
   return canvas;
 }
 
@@ -277,6 +315,7 @@ function getBlurredBackdrop(
  * - cover：按焦点裁切铺满（焦点居中时与原版一致）
  * - contain_blur：完整显示，留边用同一张图放大模糊压暗填充
  * - contain_solid：完整显示，留边用纯色
+ * 带画面裁切时先取出保留的那一块，上面三种方式（以及留边的模糊底图）都只看得到它。
  */
 function drawBackgroundImageLayer(
   ctx: CanvasRenderingContext2D,
@@ -289,7 +328,8 @@ function drawBackgroundImageLayer(
   /** 画面内容逐帧变化（视频帧）：模糊填充的底图不走缓存 */
   dynamicSource = false,
 ) {
-  const { w: imgW, h: imgH } = getSourceImageDimensions(img);
+  const region = getSourceRegion(img, framing.crop);
+  const { w: imgW, h: imgH } = region;
   const extraScale = opts?.scale ?? 1;
   const offsetX = opts?.offsetX ?? 0;
 
@@ -304,14 +344,14 @@ function drawBackgroundImageLayer(
     if (blurPx > 0 && 'filter' in ctx) {
       ctx.filter = `blur(${blurPx}px)`;
     }
-    ctx.drawImage(img, rect.x - pad + offsetX, rect.y - pad, rect.width + pad * 2, rect.height + pad * 2);
+    drawSourceRegion(ctx, img, region, rect.x - pad + offsetX, rect.y - pad, rect.width + pad * 2, rect.height + pad * 2);
     ctx.restore();
     return;
   }
 
   // 留边区域：先铺满整个图层
   if (framing.fit === 'contain_blur') {
-    const backdrop = getBlurredBackdrop(img, dynamicSource);
+    const backdrop = getBlurredBackdrop(img, region, dynamicSource);
     const cover = computeCoverRect(imgW, imgH, width, height, framing.focalX, framing.focalY, extraScale * 1.08);
     if (backdrop) {
       ctx.drawImage(backdrop, cover.x + offsetX, cover.y, cover.width, cover.height);
@@ -330,7 +370,7 @@ function drawBackgroundImageLayer(
   if (blurPx > 0 && 'filter' in ctx) {
     ctx.filter = `blur(${blurPx}px)`;
   }
-  ctx.drawImage(img, rect.x + offsetX, rect.y, rect.width, rect.height);
+  drawSourceRegion(ctx, img, region, rect.x + offsetX, rect.y, rect.width, rect.height);
   ctx.restore();
 }
 
@@ -450,7 +490,7 @@ export function renderBackgroundImagePreview({
   width: number;
   height: number;
   image: CanvasImageSource | null;
-  item?: Partial<BackgroundImageItem> | null;
+  item?: FramingFields | null;
   scrimOpacity: number;
   blurPx: number;
 }): void {
@@ -987,7 +1027,7 @@ export function renderLyricVideoFrame({
       width,
       height,
       frame ? [frame] : [],
-      // 每一条用自己的构图（焦点 / 填充方式）；遮罩与虚化整个背景共用
+      // 每一条用自己的画面裁切与构图（焦点 / 填充方式）；遮罩与虚化整个背景共用
       [resolveImageFraming(videoItems[videoIndex])],
       0,
       undefined,

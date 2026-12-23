@@ -379,7 +379,7 @@ export function ExportModal({
                         : `${aspectName}下背景视频会被裁掉 ${Math.round(videoCropWarning.cropFraction * 100)}%，画面主体可能出框。`}
                     </div>
                     <div className="text-amber-200/70">
-                      可在“更换背景”里拖动焦点，或改用模糊填充完整保留整个视频画面。
+                      可在“更换背景”里拖动焦点，或改用模糊填充完整显示画面。
                     </div>
                   </div>
                 </div>

@@ -1,18 +1,50 @@
-import { useEffect, useRef, useState, type KeyboardEvent, type PointerEvent } from 'react';
+import { useEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent } from 'react';
 import { ArrowLeft, ArrowRight, Crosshair, RotateCcw } from 'lucide-react';
 import {
   CROP_WARNING_THRESHOLD,
   estimateCoverCropFraction,
+  getFramedImagePlacement,
   getFrameSizeForAspect,
   getVisibleImageRegion,
   resolveImageFraming,
   type FrameAspect,
+  type ResolvedImageFraming,
 } from '../core/backgroundFraming';
 import { getImageNavState, stepImageIndex, type ImageNavDirection } from '../core/backgroundImageNav';
+import { getCroppedSize } from '../core/sourceCrop';
 import { renderBackgroundImagePreview } from '../renderer/lyricVideoRenderer';
-import type { BackgroundFitMode, BackgroundImageItem } from '../types/lyricVideo';
+import type { BackgroundFitMode, BackgroundImageItem, SourceCropRect } from '../types/lyricVideo';
 
 export type FramingPatch = Partial<Pick<BackgroundImageItem, 'focalX' | 'focalY' | 'fit'>>;
+
+/** 构图面板里的一项：视频可以带画面裁切，焦点与填充方式都作用在保留的那一块上 */
+type FramingEditorItem = BackgroundImageItem & { crop?: SourceCropRect };
+
+/**
+ * 带画面裁切的缩略图 / 焦点面板用：把整张图摆到画框里该在的位置，并剪掉保留区域以外的部分。
+ * 画框需要 relative + overflow-hidden。
+ */
+export function getFramedImageStyle(
+  framing: ResolvedImageFraming,
+  source: { width: number; height: number },
+  frame: { width: number; height: number },
+): CSSProperties {
+  const place = getFramedImagePlacement(source.width, source.height, frame.width, frame.height, framing);
+  const pct = (v: number) => `${v * 100}%`;
+  const { crop } = framing;
+  return {
+    position: 'absolute',
+    left: pct(place.x),
+    top: pct(place.y),
+    width: pct(place.width),
+    height: pct(place.height),
+    maxWidth: 'none',
+    maxHeight: 'none',
+    clipPath: crop
+      ? `inset(${pct(crop.y)} ${pct(1 - crop.x - crop.width)} ${pct(1 - crop.y - crop.height)} ${pct(crop.x)})`
+      : undefined,
+  };
+}
 
 export const FIT_MODE_OPTIONS: ReadonlyArray<{ id: BackgroundFitMode; label: string; hint: string }> = [
   { id: 'cover', label: '裁切铺满', hint: '按焦点裁切并铺满画面' },
@@ -74,7 +106,7 @@ function FramePreview({
   label: string;
   cssWidth: number;
   image: HTMLImageElement | null;
-  item: BackgroundImageItem;
+  item: FramingEditorItem;
   scrimOpacity: number;
   blurPx: number;
 }) {
@@ -101,11 +133,26 @@ function FramePreview({
       // 虚化半径按导出分辨率换算，小预览里看到的程度与成片一致
       blurPx: (blurPx * cssWidth) / frame.width,
     });
-  }, [image, framing.focalX, framing.focalY, framing.fit, scrimOpacity, blurPx, cssWidth, cssHeight, frame.width]);
+  }, [
+    image,
+    framing.focalX,
+    framing.focalY,
+    framing.fit,
+    framing.crop?.x,
+    framing.crop?.y,
+    framing.crop?.width,
+    framing.crop?.height,
+    scrimOpacity,
+    blurPx,
+    cssWidth,
+    cssHeight,
+    frame.width,
+  ]);
 
+  const kept = image ? getCroppedSize(image.naturalWidth, image.naturalHeight, framing.crop) : null;
   const crop =
-    image && framing.fit === 'cover'
-      ? estimateCoverCropFraction(image.naturalWidth, image.naturalHeight, frame.width, frame.height)
+    kept && framing.fit === 'cover'
+      ? estimateCoverCropFraction(kept.width, kept.height, frame.width, frame.height)
       : 0;
   const heavy = crop > CROP_WARNING_THRESHOLD;
 
@@ -121,7 +168,13 @@ function FramePreview({
       <figcaption className={`text-[11px] tabular-nums ${heavy ? 'text-amber-300' : 'text-[#A1A1AA]'}`}>
         {label}
         {' · '}
-        {framing.fit !== 'cover' ? '完整显示' : crop < 0.005 ? '无裁切' : `裁掉 ${Math.round(crop * 100)}%`}
+        {framing.fit !== 'cover'
+          ? '完整显示'
+          : crop < 0.005
+            ? framing.crop
+              ? '正好铺满'
+              : '无裁切'
+            : `${framing.crop ? '再裁掉' : '裁掉'} ${Math.round(crop * 100)}%`}
       </figcaption>
     </figure>
   );
@@ -140,7 +193,7 @@ export function BackgroundFramingEditor({
 }: {
   /** image：背景图（缺省）；video：视频背景播放列表里的一条，item.dataUrl 是它的首帧小图 */
   kind?: 'image' | 'video';
-  item: BackgroundImageItem;
+  item: FramingEditorItem;
   index: number;
   imageCount: number;
   scrimOpacity: number;
@@ -196,8 +249,12 @@ export function BackgroundFramingEditor({
 
   const isCover = framing.fit === 'cover';
   const focalText = `水平 ${Math.round(framing.focalX * 100)}%，垂直 ${Math.round(framing.focalY * 100)}%`;
-  const imgW = image?.naturalWidth ?? 0;
-  const imgH = image?.naturalHeight ?? 0;
+  // 有画面裁切时，下面的焦点面板只显示保留的那一块：焦点与两个画幅的取景框都以它为准
+  const { width: imgW, height: imgH } = getCroppedSize(
+    image?.naturalWidth ?? 0,
+    image?.naturalHeight ?? 0,
+    framing.crop,
+  );
 
   return (
     <section
@@ -216,9 +273,11 @@ export function BackgroundFramingEditor({
           <p className="mt-0.5 text-[11px] text-[#A1A1AA]">
             {isCover
               ? '拖动圆点标记画面主体，竖屏与横屏都会尽量让它留在画面中央'
-              : isVideo
-                ? '完整显示整个视频画面，不做裁切'
-                : '完整显示整张图片，不做裁切'}
+              : framing.crop
+                ? '完整显示框选保留的画面，不再裁切'
+                : isVideo
+                  ? '完整显示整个视频画面，不做裁切'
+                  : '完整显示整张图片，不做裁切'}
           </p>
         </div>
 
@@ -254,6 +313,12 @@ export function BackgroundFramingEditor({
               className={`relative inline-block max-w-full overflow-hidden rounded-md border border-white/10 select-none ${
                 isCover ? 'cursor-crosshair touch-none' : ''
               }`}
+              // 不裁切时由图片撑开；有画面裁切时画框就是保留的那一块，图片在里面绝对定位
+              style={
+                framing.crop && imgW > 0 && imgH > 0
+                  ? { width: `min(100%, ${(14 * imgW) / imgH}rem)`, aspectRatio: `${imgW} / ${imgH}` }
+                  : undefined
+              }
               onPointerDown={(e) => {
                 if (!isCover || e.button !== 0) return;
                 e.currentTarget.setPointerCapture(e.pointerId);
@@ -264,12 +329,27 @@ export function BackgroundFramingEditor({
                 setFocalFromPointer(e);
               }}
             >
-              <img
-                src={item.dataUrl}
-                alt={labelName}
-                draggable={false}
-                className="block h-auto max-h-56 w-auto max-w-full"
-              />
+              {!framing.crop ? (
+                <img
+                  src={item.dataUrl}
+                  alt={labelName}
+                  draggable={false}
+                  className="block h-auto max-h-56 w-auto max-w-full"
+                />
+              ) : (
+                image && (
+                  <img
+                    src={item.dataUrl}
+                    alt={labelName}
+                    draggable={false}
+                    style={getFramedImageStyle(
+                      { ...framing, fit: 'contain_solid' },
+                      { width: image.naturalWidth, height: image.naturalHeight },
+                      { width: imgW, height: imgH },
+                    )}
+                  />
+                )
+              )}
               {isCover && imgW > 0 && imgH > 0 &&
                 ASPECTS.map(({ aspect, label }) => {
                   const frame = getFrameSizeForAspect(aspect);

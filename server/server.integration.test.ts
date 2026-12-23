@@ -1342,7 +1342,13 @@ test('server integration with mock Gemini', async (t) => {
           coverDataUrl,
         }),
         item('v_b', { fileName: 'b.webm', fit: 'contain_blur', duration: 3.5, coverTimeSec: 1, coverDataUrl }),
-        item('v_c', { fileName: 'c.mp4', focalX: 0.1, focalY: 0.9, secret: 'nope' }),
+        item('v_c', {
+          fileName: 'c.mp4',
+          focalX: 0.1,
+          focalY: 0.9,
+          crop: { x: 0.08, y: 0.12, width: 0.8, height: 0.7, injected: '<script>' },
+          secret: 'nope',
+        }),
       ];
       const audio = { serverAudioId: audioId, mimeType: 'audio/wav' };
       const payload = buildSharePayload(projectWith(videos), audio, { serverVideoIds: ids });
@@ -1418,6 +1424,8 @@ test('server integration with mock Gemini', async (t) => {
           focalX: 0.1,
           focalY: 0.9,
           fit: 'cover',
+          // 画面裁切随分享保存，只留四个数字
+          crop: { x: 0.08, y: 0.12, width: 0.8, height: 0.7 },
         },
       ]);
 

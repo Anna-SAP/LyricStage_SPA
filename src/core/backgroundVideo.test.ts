@@ -643,3 +643,30 @@ test('cover time label shows hundredths so neighbouring frames can be told apart
   assert.equal(formatVideoCoverTime(599.999), '10:00.00');
   assert.equal(formatVideoCoverTime(Number.NaN), '0:00.00');
 });
+
+test('crop: saved with the share per video; invalid or whole-picture regions are left out', () => {
+  const crop = { x: 0.08, y: 0.12, width: 0.8, height: 0.7 };
+  const shared = sanitizeVideoBackgroundForShare({
+    ...PLAYLIST,
+    videos: [
+      { ...ITEM, crop: { ...crop, injected: '<script>' } },
+      { ...ITEM_B, crop: { x: 0, y: 0, width: 1, height: 1 } },
+      { id: 'v_c', crop: 'nope' },
+      { id: 'v_d', crop: { x: 0.9, y: -1, width: 0.5, height: 7 } },
+    ],
+  });
+  assert.deepEqual(shared?.videos?.[0].crop, crop);
+  assert.equal('crop' in shared!.videos![1], false);
+  assert.equal('crop' in shared!.videos![2], false);
+  assert.deepEqual(shared?.videos?.[3].crop, { x: 0.5, y: 0, width: 0.5, height: 1 });
+  // 分享两端用同一个函数：服务端再过一遍不变
+  assert.deepEqual(sanitizeVideoBackgroundForShare(shared), shared);
+});
+
+test('crop warning looks at what is left after the user’s own crop', () => {
+  // 16:9 视频里框出 9:16 的一条：竖屏正好铺满，横屏才会被裁掉很多
+  const portraitStrip = { x: 0.3, y: 0, width: (9 / 16) / (16 / 9), height: 1 };
+  const cropped = patchBackgroundVideos(PLAYLIST, [ITEM.id], (item) => ({ ...item, crop: portraitStrip }));
+  assert.equal(getVideoCropWarning(cropped, '9:16'), null);
+  assert.deepEqual(getVideoCropWarning(cropped, '16:9')?.itemIds, [ITEM.id]);
+});
