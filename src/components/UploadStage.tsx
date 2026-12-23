@@ -446,6 +446,7 @@ export function UploadStage({
                     progress={translationCtrl.progress}
                     error={translationCtrl.error}
                     notice={translationCtrl.notice}
+                    waitingText={translationCtrl.waitingText}
                     titlePending={hasSongTitle && !titleTranslationInput.existingTranslation}
                     hasTitleTranslation={Boolean(titleTranslationInput.existingTranslation)}
                     canUndo={translationCtrl.canUndo}

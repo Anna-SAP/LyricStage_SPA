@@ -35,6 +35,31 @@ test('model names can be overridden by env without changing defaults elsewhere',
   assert.equal(cfg.models.transcribe, 'gemini-3.5-transcribe');
 });
 
+test('model pool, translation engines and retry limits: defaults and overrides', () => {
+  const cfg = loadConfig({});
+  assert.deepEqual(cfg.geminiSecondaryModels, ['gemini-helium']);
+  assert.equal(cfg.translateEngines.claudeModel, 'claude-opus-5-6');
+  assert.equal(cfg.translateEngines.openaiModel, 'gpt-6.2-sol');
+  assert.deepEqual(cfg.aiRetry, { backoffBaseMs: 8000, maxWaitMs: 150_000 });
+  assert.deepEqual((publicConfig(cfg) as { aiModels: unknown }).aiModels, {
+    gemini: ['gemini-4-hydrogen', 'gemini-helium', 'gemini-3.5-flash-lite'],
+    claude: ['claude-opus-5-6'],
+    openai: ['gpt-6.2-sol'],
+  });
+
+  const custom = loadConfig({
+    GEMINI_MODEL_SECONDARY: ' model-a, model-b ,model-a, gemini-4-hydrogen,gemini-3.5-flash-lite',
+    CLAUDE_MODEL_TRANSLATE: 'claude-x',
+    OPENAI_MODEL_TRANSLATE: 'gpt-x',
+    AI_RETRY_MAX_WAIT_SECONDS: '0',
+  });
+  assert.deepEqual(custom.geminiSecondaryModels, ['model-a', 'model-b'], 'duplicates of the pool are dropped');
+  assert.equal(custom.translateEngines.claudeModel, 'claude-x');
+  assert.equal(custom.translateEngines.openaiModel, 'gpt-x');
+  assert.equal(custom.aiRetry.maxWaitMs, 0);
+  assert.deepEqual(loadConfig({ GEMINI_MODEL_SECONDARY: 'none' }).geminiSecondaryModels, []);
+});
+
 test('placeholder values from the AI Studio .env.example are treated as unset', () => {
   const cfg = loadConfig({ GEMINI_API_KEY: 'MY_GEMINI_API_KEY', APP_URL: 'MY_APP_URL' });
   assert.equal(cfg.geminiApiKey, '');

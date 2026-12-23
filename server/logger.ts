@@ -4,11 +4,15 @@
  * 输出为单行 JSON（含 severity 字段），fly logs 与大多数日志平台可直接按字段过滤。
  */
 
+import { describeUpstreamFailure, isLongLimit } from './upstreamErrors.ts';
+
 export type LogSeverity = 'INFO' | 'WARNING' | 'ERROR';
 
 export type LogValue = string | number | boolean | null | undefined;
 
 const GOOGLE_API_KEY_PATTERN = /AIza[0-9A-Za-z_-]{20,}/g;
+/** Claude（sk-ant-…）与 OpenAI（sk-…、sk-proj-…）的 Key */
+const SK_API_KEY_PATTERN = /\bsk-[0-9A-Za-z_-]{16,}/g;
 const BEARER_PATTERN = /(bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi;
 const KEY_PARAM_PATTERN = /([?&](?:key|api_key|apikey)=)[^&\s"']+/gi;
 
@@ -22,6 +26,7 @@ export function redactSecrets(text: string, extraSecrets: Array<string | undefin
   }
   return out
     .replace(GOOGLE_API_KEY_PATTERN, '[REDACTED_KEY]')
+    .replace(SK_API_KEY_PATTERN, '[REDACTED_KEY]')
     .replace(BEARER_PATTERN, '$1[REDACTED]')
     .replace(KEY_PARAM_PATTERN, '$1[REDACTED]');
 }
@@ -38,7 +43,7 @@ export function classifyError(err: unknown): string {
   const status = typeof e?.status === 'number' ? e.status : undefined;
   const msg = String(e?.message || '');
   if (status === 429 || msg.includes('RESOURCE_EXHAUSTED')) {
-    return msg.includes('PerDay') || msg.includes('per day') ? 'http_429_daily' : 'http_429';
+    return isLongLimit(describeUpstreamFailure(err).dimension) ? 'http_429_daily' : 'http_429';
   }
   if (status === 503 || msg.includes('UNAVAILABLE')) return 'http_503';
   if (msg.includes('API_KEY_INVALID') || msg.includes('PERMISSION_DENIED')) return 'auth';

@@ -28,6 +28,8 @@ interface LyricTranslationToolbarProps {
   error: string | null;
   /** 非阻断提示（例如歌词已译完但歌名没译出来） */
   notice?: string | null;
+  /** 排队中 / 被限流倒计时：代替进度文字显示 */
+  waitingText?: string | null;
   /** 有歌名且歌名还没有译文：「AI 翻译」会一并翻译歌名 */
   titlePending?: boolean;
   /** 歌名已有译文：批量翻译不会覆盖它 */
@@ -54,6 +56,7 @@ export function LyricTranslationToolbar({
   progress,
   error,
   notice = null,
+  waitingText = null,
   titlePending = false,
   hasTitleTranslation = false,
   canUndo,
@@ -103,11 +106,12 @@ export function LyricTranslationToolbar({
             >
               <Loader2 className="h-3.5 w-3.5 animate-spin text-[#E04F33]" />
               <span>
-                {translatingScope === 'title'
-                  ? '正在翻译歌名…'
-                  : progress
-                    ? `翻译中…第 ${progress.currentBatch}/${progress.totalBatches} 批`
-                    : '翻译中…'}
+                {waitingText ??
+                  (translatingScope === 'title'
+                    ? '正在翻译歌名…'
+                    : progress
+                      ? `翻译中…第 ${progress.currentBatch}/${progress.totalBatches} 批`
+                      : '翻译中…')}
               </span>
             </span>
             <button

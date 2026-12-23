@@ -1,5 +1,7 @@
 import { useCallback, useRef, useState } from 'react';
 import { aiFetch } from '../api/aiAccess';
+import { aiQueue, retryWhenLimited } from '../api/aiQueue';
+import { AI_RUN_HEADER, decodeAiRunHeader, describeAiSwitch } from '../core/aiRun';
 import {
   createFetchTranslateBatch,
   planTitleTranslation,
@@ -12,9 +14,6 @@ import {
 import type { AlignedLine, ParsedLine } from '../types/lyricVideo';
 
 type LineLike = ParsedLine | AlignedLine;
-
-// 翻译请求附带「AI 访问」凭证（BYOK Key / 邀请码），并在需要凭证时自动打开「AI 访问」窗口
-const fetchTranslateBatchWithAccess = createFetchTranslateBatch(aiFetch);
 
 /** 一次翻译运行除歌词行以外的结果 */
 export interface TranslationApplyExtras {
@@ -48,8 +47,10 @@ export interface LyricTranslationController<TSnapshot> {
   lastRunScope: TranslationScope;
   progress: BatchTranslateProgress | null;
   error: string | null;
-  /** 非阻断提示（例如歌词已译完但歌名没译出来） */
+  /** 非阻断提示（例如歌词已译完但歌名没译出来、被限流后已自动换模型或换引擎） */
   notice: string | null;
+  /** 翻译暂时停在哪儿：排队中，或被限流正在倒计时；正常进行时为 null */
+  waitingText: string | null;
   canUndo: boolean;
   startTranslation: (params: RunParams<TSnapshot> & { overwriteExisting: boolean }) => Promise<void>;
   /** 单独重译歌名：用户主动触发，替换现有歌名译文；不动歌词行 */
@@ -72,6 +73,7 @@ export function useLyricTranslation<TSnapshot>(): LyricTranslationController<TSn
   const [progress, setProgress] = useState<BatchTranslateProgress | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [waitingText, setWaitingText] = useState<string | null>(null);
   const [undoSnapshot, setUndoSnapshot] = useState<TSnapshot | null>(null);
 
   const abortRef = useRef<AbortController | null>(null);
@@ -138,6 +140,25 @@ export function useLyricTranslation<TSnapshot>(): LyricTranslationController<TSn
             },
       );
 
+      let switchNotice: string | null = null;
+      // 附带「AI 访问」凭证；与对齐共用一个串行队列，同一时间只发一个 AI 请求
+      const fetchBatch = createFetchTranslateBatch(async (input, init) => {
+        const res = await aiQueue.run(
+          () => {
+            setWaitingText(null);
+            return aiFetch(input, init);
+          },
+          { signal: controller.signal, onQueued: () => setWaitingText('排队中：等前一个 AI 请求完成…') },
+        );
+        const run = decodeAiRunHeader(res.headers.get(AI_RUN_HEADER));
+        const switched = run && describeAiSwitch(run);
+        if (switched) {
+          switchNotice = switched;
+          setNotice(switched);
+        }
+        return res;
+      });
+
       try {
         const result = await runBatchedLyricTranslation({
           lines,
@@ -149,7 +170,12 @@ export function useLyricTranslation<TSnapshot>(): LyricTranslationController<TSn
           initialCachedTranslations: partialCacheRef.current,
           initialCachedTitleTranslation: partialTitleRef.current,
           signal: controller.signal,
-          fetchBatch: fetchTranslateBatchWithAccess,
+          fetchBatch: (payload, signal) =>
+            retryWhenLimited(() => fetchBatch(payload, signal), {
+              signal,
+              onWait: (left, retry, max) =>
+                setWaitingText(left > 0 ? `模型都被限流，${left} 秒后自动重试（第 ${retry}/${max} 次）` : null),
+            }),
           onProgress: (nextProgress) => {
             if (!titleOnly) setProgress(nextProgress);
           },
@@ -179,7 +205,7 @@ export function useLyricTranslation<TSnapshot>(): LyricTranslationController<TSn
           titleTranslation: result.titleTranslation,
         });
         if (result.titleFailed) {
-          setNotice(TITLE_FAILED_NOTICE);
+          setNotice(switchNotice ? `${switchNotice}${TITLE_FAILED_NOTICE}` : TITLE_FAILED_NOTICE);
         }
       } catch (err: unknown) {
         if ((err as { name?: string })?.name === 'AbortError') {
@@ -193,6 +219,7 @@ export function useLyricTranslation<TSnapshot>(): LyricTranslationController<TSn
         setIsTranslating(false);
         setTranslatingScope(null);
         setProgress(null);
+        setWaitingText(null);
         abortRef.current = null;
       }
     },
@@ -263,6 +290,7 @@ export function useLyricTranslation<TSnapshot>(): LyricTranslationController<TSn
     progress,
     error,
     notice,
+    waitingText,
     canUndo: undoSnapshot !== null,
     startTranslation,
     retranslateTitle,

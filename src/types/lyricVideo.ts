@@ -76,6 +76,8 @@ export interface AlignmentApiResponse {
   lines: AlignmentApiLine[];
   recognizedRawLyrics?: string;
   lyricsSource?: LyricsSource;
+  /** 听写 / 对齐各自实际用的模型与降级经过；只用于提示与排查，不进项目与分享数据 */
+  aiRuns?: unknown[];
 }
 
 /**

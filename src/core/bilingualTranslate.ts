@@ -615,6 +615,20 @@ export async function runBatchedLyricTranslation(params: {
   };
 }
 
+/** 翻译接口返回的错误：带上错误码与「多久后恢复」，调用方据此决定要不要等一会儿自动重试 */
+export class TranslateRequestError extends Error {
+  readonly status: number;
+  readonly code?: string;
+  readonly retryAfterSec?: number;
+  constructor(message: string, info: { status: number; code?: string; retryAfterSec?: number }) {
+    super(message);
+    this.name = 'TranslateRequestError';
+    this.status = info.status;
+    this.code = info.code;
+    this.retryAfterSec = info.retryAfterSec;
+  }
+}
+
 type TranslateBatchFetchImpl = (input: string, init: RequestInit) => Promise<Response>;
 
 /**
@@ -646,6 +660,8 @@ async function fetchTranslateBatchWith(
     translations?: Array<{ lineIndex: number; translation: string }>;
     titleTranslation?: string;
     error?: string;
+    code?: string;
+    retryAfterSec?: number;
   } = {};
   try {
     parsed = JSON.parse(raw);
@@ -653,7 +669,11 @@ async function fetchTranslateBatchWith(
     throw new Error(`翻译服务返回了非 JSON 响应（HTTP ${res.status}），请稍后重试。`);
   }
   if (!res.ok) {
-    throw new Error(parsed?.error || `翻译请求失败（HTTP ${res.status}），请重试。`);
+    throw new TranslateRequestError(parsed?.error || `翻译请求失败（HTTP ${res.status}），请重试。`, {
+      status: res.status,
+      code: parsed?.code,
+      retryAfterSec: parsed?.retryAfterSec,
+    });
   }
   return {
     detectedSourceLanguage: parsed.detectedSourceLanguage,

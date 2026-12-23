@@ -9,7 +9,9 @@ import {
   UsageLedger,
   WindowRateLimiter,
   matchAccessCode,
+  peekAiCredential,
   resolveAiAccess,
+  resolveTranslateAccess,
   type AccessGuards,
 } from './accessControl.ts';
 
@@ -211,4 +213,64 @@ test('WindowRateLimiter resets after the window', () => {
   assert.equal(limiter.hit('k', 1, 0).allowed, true);
   assert.equal(limiter.hit('k', 1, 500).allowed, false);
   assert.equal(limiter.hit('k', 1, 1000).allowed, true);
+});
+
+const CLAUDE_KEY = 'sk-ant-FAKE-claude-key-0000000000';
+const OPENAI_KEY = 'sk-proj-FAKE-openai-key-0000000000';
+
+test('translate access: the chosen engine goes first, other engines with a key follow', () => {
+  const cfg = loadConfig({});
+  const resolve = (headers: Record<string, string>) =>
+    resolveTranslateAccess({ config: cfg, guards: guardsFor(cfg), headers, ip: '1.1.1.1' });
+  const all = {
+    'x-gemini-api-key': VISITOR_KEY,
+    'x-anthropic-api-key': CLAUDE_KEY,
+    'x-openai-api-key': OPENAI_KEY,
+  };
+  assert.deepEqual(resolve(all).engines, ['gemini', 'claude', 'openai'], 'Gemini by default');
+  assert.deepEqual(resolve({ ...all, 'x-translate-engine': 'openai' }).engines, ['openai', 'gemini', 'claude']);
+  assert.deepEqual(resolve({ ...all, 'x-translate-engine': 'nonsense' }).engines, ['gemini', 'claude', 'openai']);
+  assert.deepEqual(resolve({ 'x-openai-api-key': OPENAI_KEY, 'x-translate-engine': 'claude' }).engines, ['openai']);
+  expectAppError(() => resolve({}), 401, 'AI_ACCESS_REQUIRED');
+  expectAppError(() => resolve({ 'x-openai-api-key': CLAUDE_KEY }), 400, 'BYOK_KEY_MALFORMED');
+  expectAppError(() => resolve({ 'x-anthropic-api-key': OPENAI_KEY }), 400, 'BYOK_KEY_MALFORMED');
+});
+
+test('translate access: an invite code is only charged when Gemini is really used, and only once per request', () => {
+  const cfg = loadConfig({
+    ACCESS_MODE: 'hybrid',
+    ACCESS_CODES: 'alice:alice-code',
+    GEMINI_API_KEY: OWNER_KEY,
+    AI_DAILY_LIMIT_PER_CODE: '1',
+  });
+  const guards = guardsFor(cfg);
+  const headers = { 'x-access-code': 'alice-code', 'x-anthropic-api-key': CLAUDE_KEY };
+  const resolve = () => resolveTranslateAccess({ config: cfg, guards, headers, ip: '1.1.1.1' });
+  const access = resolve();
+  assert.deepEqual(access.engines, ['gemini', 'claude']);
+  assert.equal(guards.ledger.codeCount('alice'), 0);
+  access.consumeGemini();
+  access.consumeGemini();
+  assert.equal(guards.ledger.codeCount('alice'), 1);
+  expectAppError(() => resolve().consumeGemini(), 429, 'CODE_DAILY_LIMIT');
+});
+
+test('translate access: visitor engine keys are ignored in invite mode, blocked by the kill switch and rate limited', () => {
+  const invite = loadConfig({ ACCESS_MODE: 'invite', ACCESS_CODES: 'alice:alice-code', GEMINI_API_KEY: OWNER_KEY });
+  const headers = { 'x-anthropic-api-key': CLAUDE_KEY };
+  const call = (config: ReturnType<typeof loadConfig>, guards = guardsFor(config)) =>
+    resolveTranslateAccess({ config, guards, headers, ip: '1.1.1.1' });
+  expectAppError(() => call(invite), 401, 'AI_ACCESS_REQUIRED');
+  expectAppError(() => call(loadConfig({ AI_DISABLED: 'true' })), 503, 'AI_DISABLED');
+  const limitedCfg = loadConfig({ AI_RATE_LIMIT_PER_IP_PER_HOUR: '1' });
+  const guards = guardsFor(limitedCfg);
+  call(limitedCfg, guards);
+  expectAppError(() => call(limitedCfg, guards), 429, 'RATE_LIMITED');
+});
+
+test('peekAiCredential identifies the caller without counting usage', () => {
+  const cfg = loadConfig({ AI_RATE_LIMIT_PER_IP_PER_HOUR: '1' });
+  assert.deepEqual(peekAiCredential(cfg, { 'x-gemini-api-key': VISITOR_KEY }), { kind: 'byok', apiKey: VISITOR_KEY });
+  assert.equal(peekAiCredential(cfg, {}), null);
+  assert.equal(peekAiCredential(cfg, { 'x-gemini-api-key': 'bad key' }), null);
 });

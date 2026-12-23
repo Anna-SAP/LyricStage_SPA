@@ -1054,6 +1054,7 @@ export function VideoPlayerStage({
               progress={translationCtrl.progress}
               error={translationCtrl.error}
               notice={translationCtrl.notice}
+              waitingText={translationCtrl.waitingText}
               titlePending={
                 project.title.trim().length > 0 && !titleTranslationInput.existingTranslation
               }

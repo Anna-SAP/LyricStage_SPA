@@ -11,6 +11,13 @@ test('redactSecrets removes Google API keys, explicit secrets, bearer tokens and
   assert.ok(!out.includes('my-invite-code'));
 });
 
+test('redactSecrets removes Claude and OpenAI keys', () => {
+  for (const key of ['sk-ant-api03-FAKEfakeFAKEfake_0000-AA', 'sk-proj-FAKEfakeFAKEfake0000']) {
+    assert.ok(!redactSecrets(`401 invalid x-api-key: ${key}.`).includes(key.slice(0, 14)));
+  }
+  assert.equal(redactSecrets('task-list and risk-free'), 'task-list and risk-free');
+});
+
 test('classifyError reports categories only, never message content', () => {
   let parseErr: unknown;
   try {

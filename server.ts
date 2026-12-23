@@ -42,10 +42,33 @@ import {
   formatRetryAfter,
   isAppError,
   keyFingerprint,
+  peekAiCredential,
   resolveAiAccess,
+  resolveTranslateAccess,
   type AiCredential,
 } from './server/accessControl.ts';
 import { classifyError, logEvent, redactSecrets } from './server/logger.ts';
+import {
+  CooldownRegistry,
+  PoolExhaustedError,
+  buildLimitedError,
+  runModelPool,
+  type LimitedMessageContext,
+  type PoolCandidate,
+  type PoolEvent,
+} from './server/modelPool.ts';
+import { describeUpstreamFailure } from './server/upstreamErrors.ts';
+import { EngineOutputError, translateWithClaude, translateWithOpenAi } from './server/translateEngines.ts';
+import {
+  AI_ENGINE_IDS,
+  AI_ENGINE_LABELS,
+  AI_RUN_HEADER,
+  describeLimitDimension,
+  encodeAiRunHeader,
+  type AiEngineId,
+  type AiFeature,
+  type AiRunInfo,
+} from './src/core/aiRun.ts';
 import { ActivityTracker, startIdleMonitor, waitUntilQuiet } from './server/lifecycle.ts';
 import { estimateSharePayload } from './src/core/shareLimits.ts';
 import { MAX_VIDEO_PLAYLIST_ITEMS, sanitizeVideoBackgroundForShare } from './src/core/backgroundVideo.ts';
@@ -152,25 +175,60 @@ function createGeminiSession(credential: AiCredential): GeminiSession {
   };
 }
 
-/** Hydrogen（主模型）每日配额冷却：按 Key 指纹分桶，语义与 baseline 一致（10 分钟内跳过主模型）。 */
-const primaryDailyCooldownUntil = new Map<string, number>();
-const PRIMARY_DAILY_COOLDOWN_MS = 10 * 60 * 1000;
+/** 模型冷却：被限流的模型在冷却期内直接跳过（按 Key 指纹 + 引擎 + 模型分桶，只在内存里）。 */
+const cooldowns = new CooldownRegistry(config.aiRetry.backoffBaseMs);
 
-function isPrimaryOnCooldown(session: GeminiSession): boolean {
-  return Date.now() < (primaryDailyCooldownUntil.get(session.fingerprint) ?? 0);
+/** 翻译是同步 HTTP 请求：在服务器里最多等这么久，再长就交给浏览器等（反向代理 60 秒没有数据会断开） */
+const TRANSLATE_MAX_WAIT_MS = 30_000;
+
+type GeminiThinking = 'low' | 'medium' | 'minimal';
+
+interface AiCandidate extends PoolCandidate {
+  thinking?: GeminiThinking;
 }
 
-function startPrimaryCooldown(session: GeminiSession) {
-  primaryDailyCooldownUntil.set(session.fingerprint, Date.now() + PRIMARY_DAILY_COOLDOWN_MS);
+const THINKING_LEVELS: Readonly<Record<GeminiThinking, ThinkingLevel>> = {
+  low: ThinkingLevel.LOW,
+  medium: ThinkingLevel.MEDIUM,
+  minimal: ThinkingLevel.MINIMAL,
+};
+
+/** Gemini 模型池，按 429 时的降级顺序排列：主模型 → 中间档（默认 gemini-helium）→ 兜底模型（thinking minimal） */
+function geminiPool(session: GeminiSession, thinking: 'low' | 'medium' = 'low'): AiCandidate[] {
+  const base = { engine: 'gemini' as const, fingerprint: session.fingerprint };
+  const pool: AiCandidate[] = [
+    { ...base, model: models.primary, thinking },
+    ...config.geminiSecondaryModels.map((model) => ({ ...base, model, thinking })),
+  ];
+  if (models.fallback !== models.primary) pool.push({ ...base, model: models.fallback, thinking: 'minimal' });
+  return pool;
 }
 
-function isDailyQuota429(err: unknown): boolean {
-  const status = (err as { status?: number })?.status;
-  const msg = String((err as Error)?.message || '');
-  return (
-    (status === 429 || msg.includes('RESOURCE_EXHAUSTED')) &&
-    (msg.includes('PerDay') || msg.includes('per day'))
-  );
+/** 降级、切换与等待也写安全日志，下次遇到 429 可以直接从日志里看出是哪一项限额 */
+function logPoolEvent(feature: AiFeature, event: PoolEvent<AiCandidate>) {
+  if (event.type === 'switch') {
+    logEvent(
+      'ai_switch',
+      {
+        feature,
+        fromEngine: event.from.engine,
+        fromModel: event.from.model,
+        toEngine: event.to.engine,
+        toModel: event.to.model,
+        reason: event.kind,
+        limit: event.dimension,
+      },
+      'WARNING',
+    );
+  } else if (event.type === 'wait') {
+    logEvent('ai_wait', { feature, round: event.round, waitMs: event.waitMs }, 'WARNING');
+  }
+}
+
+/** 池内模型都没能给出结果时要抛出的错误：有限流的写明哪家哪模型、多久恢复；单纯服务繁忙沿用原文案 */
+function poolFailure(err: unknown, ctx: LimitedMessageContext): unknown {
+  if (!(err instanceof PoolExhaustedError)) return err;
+  return err.isPlainOverload ? err.lastError : buildLimitedError(err, ctx);
 }
 
 function extractTokenCount(resp: unknown): number {
@@ -186,45 +244,47 @@ function extractTokenCount(resp: unknown): number {
  * 每一次模型调用都经过这里：所有者 Key 先检查每日熔断，调用后记账并写安全日志
  * （功能、模型、成功/失败类别、用量类别、耗时、token 数）。
  */
-async function callGemini<T>(
-  session: GeminiSession,
-  feature: string,
-  model: string,
+async function trackAiCall<T>(
+  meta: { engine: AiEngineId; kind: 'owner' | 'byok'; feature: string; model: string },
   fn: () => Promise<T>,
 ): Promise<T> {
-  if (session.kind === 'owner' && guards.ledger.ownerBudgetExhausted(config.limits)) {
+  const { engine, kind, feature, model } = meta;
+  if (kind === 'owner' && guards.ledger.ownerBudgetExhausted(config.limits)) {
     throw budgetExhaustedError(BYOK_ALLOWED);
   }
   const started = Date.now();
   try {
     const result = await fn();
     const tokens = extractTokenCount(result);
-    guards.ledger.recordModelCall(session.kind, tokens);
-    logEvent('ai_call', {
-      feature,
-      model,
-      outcome: 'ok',
-      usage: session.kind,
-      ms: Date.now() - started,
-      tokens,
-    });
+    guards.ledger.recordModelCall(kind, tokens);
+    logEvent('ai_call', { feature, engine, model, outcome: 'ok', usage: kind, ms: Date.now() - started, tokens });
     return result;
   } catch (err) {
-    guards.ledger.recordModelCall(session.kind, 0);
+    guards.ledger.recordModelCall(kind, 0);
+    const failure = describeUpstreamFailure(err, engine);
     logEvent(
       'ai_call',
       {
         feature,
+        engine,
         model,
         outcome: 'error',
         errorKind: classifyError(err),
-        usage: session.kind,
+        // 429 时记下是哪一项限额（Google 的 quotaId 是固定的枚举名，不含用户内容）
+        limit: failure.dimension,
+        quotaId: failure.quotaId,
+        retryAfterSec: failure.retryAfterMs ? Math.ceil(failure.retryAfterMs / 1000) : undefined,
+        usage: kind,
         ms: Date.now() - started,
       },
       'WARNING',
     );
     throw err;
   }
+}
+
+function callGemini<T>(session: GeminiSession, feature: string, model: string, fn: () => Promise<T>): Promise<T> {
+  return trackAiCall({ engine: 'gemini', kind: session.kind, feature, model }, fn);
 }
 
 const VALID_DIRECTIONS = new Set([
@@ -749,25 +809,83 @@ interface AlignJobState {
   finishedAt?: number;
   /** 任务结束后结果是否已被客户端取走（停机前会等它被取走） */
   delivered?: boolean;
+  /** 同一凭证 + 同一音频 + 同一歌词的不可逆指纹：重复提交时返回同一个任务，不再调用一次模型 */
+  signature: string;
+  /** 正在等限流恢复：到这个时刻自动重试（状态接口据此给出倒计时） */
+  waitUntil?: number;
+  waitLabel?: string;
+  /** 累计花在等待限流恢复上的时间；浏览器据此顺延自己的超时 */
+  waitedMs: number;
+  retryAfterSec?: number;
 }
+
+/** 已完成但结果没被取走的任务（浏览器超时、断网），多久之内再次提交可以直接取走结果 */
+const UNDELIVERED_REUSE_MS = 30 * 60_000;
+/** 进行中的任务超过这么久（不含等限流恢复的时间）还没结果，多半是上游卡住了：再次提交就新开一个，不陪它一起等 */
+const PENDING_REUSE_MS = 5 * 60_000;
 
 const alignJobs = new Map<string, AlignJobState>();
 
+function sha256(...parts: Array<string | Buffer>): string {
+  const hash = crypto.createHash('sha256');
+  for (const part of parts) hash.update(part).update('\0');
+  return hash.digest('hex');
+}
+
+/** 正在进行、或已完成但结果还没被取走的同一个任务 */
+function findReusableAlignJob(signature: string): AlignJobState | null {
+  const now = Date.now();
+  for (const job of alignJobs.values()) {
+    if (job.signature !== signature) continue;
+    if (job.status === 'pending' && now - job.createdAt < PENDING_REUSE_MS + job.waitedMs) return job;
+    if (job.status === 'completed' && !job.delivered && now - (job.finishedAt ?? 0) < UNDELIVERED_REUSE_MS) return job;
+  }
+  return null;
+}
+
 /**
- * 把错误转换为面向用户的中文提示。AppError（鉴权/限流/熔断/上限）原样透传；
- * Gemini 错误沿用 baseline 文案，只把指向 AI Studio「Settings > Secrets」的部分换成迁移后的入口。
+ * 自动听写成功、但随后的对齐失败（例如被限流）时，把识别出的歌词留在内存里一小会儿：
+ * 用户重试时不必再为同一段音频付一次听写的费用。不落盘、不写日志。
  */
-function formatFriendlyGeminiError(
+const recognizedLyrics = new Map<string, { text: string; at: number }>();
+const RECOGNIZED_LYRICS_TTL_MS = 30 * 60_000;
+
+function rememberRecognizedLyrics(key: string, text: string) {
+  const now = Date.now();
+  for (const [k, v] of recognizedLyrics) if (now - v.at > RECOGNIZED_LYRICS_TTL_MS) recognizedLyrics.delete(k);
+  recognizedLyrics.set(key, { text, at: now });
+}
+
+function recallRecognizedLyrics(key: string): string | null {
+  const hit = recognizedLyrics.get(key);
+  return hit && Date.now() - hit.at <= RECOGNIZED_LYRICS_TTL_MS ? hit.text : null;
+}
+
+/**
+ * 把错误转换为面向用户的中文提示。AppError（鉴权/限流/熔断/上限，以及「全部模型都被限流」）原样透传；
+ * 其余 Gemini 错误沿用 baseline 文案，只把指向 AI Studio「Settings > Secrets」的部分换成迁移后的入口。
+ */
+function formatFriendlyAiError(
   err: unknown,
-  kind: 'owner' | 'byok' | null = null,
-  secret?: string,
-): { status: number; message: string; code?: string } {
+  ctx: {
+    feature: 'align' | 'translate';
+    kind?: 'owner' | 'byok' | null;
+    secrets?: Array<string | undefined>;
+    engine?: AiEngineId;
+  },
+): { status: number; message: string; code?: string; retryAfterSec?: number } {
+  const { feature, kind = null, secrets = [], engine = 'gemini' } = ctx;
   if (isAppError(err)) {
-    return { status: err.status, message: err.message, code: err.code };
+    return { status: err.status, message: err.message, code: err.code, retryAfterSec: err.retryAfterSec };
+  }
+  if (err instanceof EngineOutputError) {
+    return { status: 502, message: err.message };
   }
   const errObj = err as { status?: number; message?: string };
-  const rawMsg = redactSecrets(String(errObj?.message || err || ''), [secret]);
+  const rawMsg = redactSecrets(String(errObj?.message || err || ''), secrets);
   const status = typeof errObj?.status === 'number' ? errObj.status : 500;
+  const failure = describeUpstreamFailure(err, engine);
+  const label = AI_ENGINE_LABELS[engine];
   const switchKeyHint =
     kind === 'byok'
       ? '或在右上角「AI 访问」中换用已开启计费的 Gemini API Key'
@@ -775,32 +893,46 @@ function formatFriendlyGeminiError(
         ? '或在右上角「AI 访问」中改用你自己的（已开启计费的）Gemini API Key'
         : '或联系站点管理员';
 
-  if (
-    status === 503 ||
-    rawMsg.includes('"code":503') ||
-    rawMsg.includes('UNAVAILABLE') ||
-    rawMsg.includes('high demand')
-  ) {
+  if (engine !== 'gemini') {
+    if (failure.kind === 'auth') {
+      return {
+        status: 403,
+        code: 'BYOK_KEY_INVALID',
+        message: `你填写的 ${label} API Key 无效或没有权限，请在右上角「AI 访问」中检查后重试。`,
+      };
+    }
+    if (failure.kind === 'overloaded' || failure.kind === 'network') {
+      return {
+        status: 503,
+        message: `${label} 当前服务繁忙或连接失败，请稍后重试，或在右上角「AI 访问」中换用其他翻译引擎。`,
+      };
+    }
+    return {
+      status: status >= 400 && status < 600 ? status : 500,
+      message: `${label} 翻译失败：${rawMsg.slice(0, 280) || '未知错误，请重试。'}`,
+    };
+  }
+
+  if (failure.kind === 'overloaded' && errObj?.status !== 500) {
     return {
       status: 503,
-      message: `AI 语音对齐模型当前处于请求高峰期（503），请稍等几秒后再次点击“生成歌词视频”；${switchKeyHint}以获得更稳定的通道。`,
+      message:
+        feature === 'translate'
+          ? `AI 翻译模型当前处于请求高峰期（503），请稍等几秒后重试；${switchKeyHint}以获得更稳定的通道。`
+          : `AI 语音对齐模型当前处于请求高峰期（503），请稍等几秒后再次点击“生成歌词视频”；${switchKeyHint}以获得更稳定的通道。`,
     };
   }
-  if (status === 429 || rawMsg.includes('RESOURCE_EXHAUSTED')) {
-    const isDaily = rawMsg.includes('PerDay') || rawMsg.includes('per day');
+  if (failure.kind === 'rate_limited') {
+    // 模型调用的 429 由模型池处理；走到这里的是上传音频文件之类的辅助请求
+    const wait = failure.retryAfterMs ? formatRetryAfter(failure.retryAfterMs / 1000) : '1 分钟左右';
     return {
       status: 429,
-      message: isDaily
-        ? `当前 Gemini API Key 今日调用配额已用尽（429），请等待配额恢复后重试，${switchKeyHint}。`
-        : `AI 接口请求频率暂时受限（429），请稍等几秒后重试，${switchKeyHint}。`,
+      code: 'UPSTREAM_RATE_LIMITED',
+      retryAfterSec: failure.retryAfterMs ? Math.ceil(failure.retryAfterMs / 1000) : undefined,
+      message: `Gemini 被限流（429）：${describeLimitDimension(failure.dimension)}。建议：等 ${wait}后再试；${switchKeyHint}。`,
     };
   }
-  if (
-    status === 403 ||
-    rawMsg.includes('PERMISSION_DENIED') ||
-    rawMsg.includes('API_KEY_INVALID') ||
-    rawMsg.includes('API key not valid')
-  ) {
+  if (failure.kind === 'auth') {
     return kind === 'byok'
       ? {
           status: 403,
@@ -872,8 +1004,9 @@ async function transcribeLyricsFromAudio(params: {
   duration: number;
   fileName?: string;
   onStage?: (stage: string) => void;
-}): Promise<string> {
-  const { session, audioPart, duration, fileName, onStage } = params;
+  onWait?: AlignWaitHandler;
+}): Promise<{ text: string; run: AiRunInfo }> {
+  const { session, audioPart, duration, fileName, onStage, onWait } = params;
   const safeDuration =
     typeof duration === 'number' && Number.isFinite(duration) && duration > 0 ? duration : 180;
 
@@ -892,109 +1025,114 @@ async function transcribeLyricsFromAudio(params: {
     '4. If the track is purely instrumental with no intelligible sung lyrics, output exactly [[NO_LYRICS]].',
   ].join('\n');
 
-  let lastErr: unknown = null;
+  const noLyricsError = () => {
+    const err = new Error(
+      '未能从音频中识别出清晰人声歌词（可能是纯音乐或人声过轻），建议上传 .txt 歌词文件后再试。',
+    ) as Error & { status?: number };
+    err.status = 422;
+    return err;
+  };
 
-  // Primary pass: dedicated audio transcription model (gemini-3.5-transcribe)
+  // 专用听写模型优先；不可用时用模型池里的多模态模型听写（主模型与中间档 medium，兜底 minimal）
+  const pool = geminiPool(session, 'medium');
+  const candidates: AiCandidate[] = [
+    { engine: 'gemini', fingerprint: session.fingerprint, model: models.transcribe },
+    ...pool.filter((c) => c.model !== models.transcribe),
+  ];
+
   try {
-    const resp = await callGemini(session, 'transcribe', models.transcribe, () =>
-      session.client.models.generateContent({
-        model: models.transcribe,
-        contents: { parts: [audioPart as never, { text: transcribePrompt }] },
-      }),
-    );
-    const formatted = formatRecognizedLyricsText(resp.text ?? '');
-    if (formatted) {
-      logEvent('ai_feature', { feature: 'transcribe', model: models.transcribe, outcome: 'success', usage: session.kind });
-      return formatted;
-    }
-    if ((resp.text ?? '').includes('[[NO_LYRICS]]')) {
-      const noLyricsErr = new Error(
-        '未能从音频中识别出清晰人声歌词（可能是纯音乐或人声过轻），建议上传 .txt 歌词文件后再试。',
-      ) as Error & { status?: number };
-      noLyricsErr.status = 422;
-      throw noLyricsErr;
-    }
-  } catch (err: unknown) {
-    if ((err as { status?: number })?.status === 422 || isAppError(err)) {
-      throw err;
-    }
-    lastErr = err;
-  }
+    const { value, run } = await runModelPool({
+      feature: 'transcribe',
+      candidates,
+      cooldowns,
+      // 听写沿用迁移前的行为：任何错误（含空结果）都直接换下一个模型；确认没有人声则立即结束
+      advanceOnAnyError: true,
+      backoffBaseMs: config.aiRetry.backoffBaseMs,
+      maxWaitMs: config.aiRetry.maxWaitMs,
+      onEvent: (event) => {
+        logPoolEvent('transcribe', event);
+        if (event.type === 'switch') onStage?.(describeSwitchStage(event));
+        else if (event.type === 'wait') onWait?.(event);
+      },
+      call: async (candidate) => {
+        if (!candidate.thinking) {
+          const resp = await callGemini(session, 'transcribe', candidate.model, () =>
+            session.client.models.generateContent({
+              model: candidate.model,
+              contents: { parts: [audioPart as never, { text: transcribePrompt }] },
+            }),
+          );
+          const formatted = formatRecognizedLyricsText(resp.text ?? '');
+          if (formatted) return formatted;
+          if ((resp.text ?? '').includes('[[NO_LYRICS]]')) return null;
+          throw new Error('empty transcription');
+        }
 
-  // Fallback pass: multimodal lyric transcription via gemini-4-hydrogen / gemini-3.5-flash-lite
-  const fallbackModels: Array<{ role: 'primary' | 'fallback'; model: string; level: ThinkingLevel }> =
-    isPrimaryOnCooldown(session)
-      ? [{ role: 'fallback', model: models.fallback, level: ThinkingLevel.MINIMAL }]
-      : [
-          { role: 'primary', model: models.primary, level: ThinkingLevel.MEDIUM },
-          { role: 'fallback', model: models.fallback, level: ThinkingLevel.MINIMAL },
-        ];
-
-  for (const attempt of fallbackModels) {
-    if (attempt.role === 'primary' && isPrimaryOnCooldown(session)) {
-      continue;
-    }
-    try {
-      onStage?.('正在精校音频歌词文本...');
-      const resp = await callGemini(session, 'transcribe', attempt.model, () =>
-        session.client.models.generateContent({
-          model: attempt.model,
-          contents: { parts: [audioPart as never, { text: transcribePrompt }] },
-          config: {
-            systemInstruction:
-              'You are an accurate music lyric transcriber. Output strict JSON containing only the sung vocal lines in their original language.',
-            thinkingConfig: { thinkingLevel: attempt.level },
-            responseMimeType: 'application/json',
-            responseSchema: {
-              type: Type.OBJECT,
-              properties: {
-                hasVocals: { type: Type.BOOLEAN },
-                lines: {
-                  type: Type.ARRAY,
-                  items: { type: Type.STRING },
+        const resp = await callGemini(session, 'transcribe', candidate.model, () =>
+          session.client.models.generateContent({
+            model: candidate.model,
+            contents: { parts: [audioPart as never, { text: transcribePrompt }] },
+            config: {
+              systemInstruction:
+                'You are an accurate music lyric transcriber. Output strict JSON containing only the sung vocal lines in their original language.',
+              thinkingConfig: { thinkingLevel: THINKING_LEVELS[candidate.thinking!] },
+              responseMimeType: 'application/json',
+              responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                  hasVocals: { type: Type.BOOLEAN },
+                  lines: {
+                    type: Type.ARRAY,
+                    items: { type: Type.STRING },
+                  },
                 },
+                required: ['hasVocals', 'lines'],
               },
-              required: ['hasVocals', 'lines'],
             },
-          },
-        }),
-      );
-      const parsed = JSON.parse((resp.text ?? '{}').trim()) as {
-        hasVocals?: boolean;
-        lines?: string[];
-      };
-      if (parsed.hasVocals === false || !Array.isArray(parsed.lines)) {
-        const noLyricsErr = new Error(
-          '未能从音频中识别出清晰人声歌词（可能是纯音乐或人声过轻），建议上传 .txt 歌词文件后再试。',
-        ) as Error & { status?: number };
-        noLyricsErr.status = 422;
-        throw noLyricsErr;
-      }
-      const formatted = formatRecognizedLyricsText(parsed.lines.join('\n'));
-      if (formatted) {
-        logEvent('ai_feature', { feature: 'transcribe', model: attempt.model, outcome: 'fallback_success', usage: session.kind });
-        return formatted;
-      }
-    } catch (err: unknown) {
-      if ((err as { status?: number })?.status === 422 || isAppError(err)) {
-        throw err;
-      }
-      lastErr = err;
-      if (attempt.role === 'primary' && isDailyQuota429(err)) {
-        startPrimaryCooldown(session);
-      }
+          }),
+        );
+        const parsed = JSON.parse((resp.text ?? '{}').trim()) as {
+          hasVocals?: boolean;
+          lines?: string[];
+        };
+        if (parsed.hasVocals === false || !Array.isArray(parsed.lines)) return null;
+        const formatted = formatRecognizedLyricsText(parsed.lines.join('\n'));
+        if (formatted) return formatted;
+        throw new Error('empty transcription');
+      },
+    });
+    // 模型明确说没有人声：不是失败，不必再换模型重听一遍
+    if (value === null) throw noLyricsError();
+    logEvent('ai_feature', {
+      feature: 'transcribe',
+      model: run.model,
+      outcome: run.switched ? 'fallback_success' : 'success',
+      usage: session.kind,
+    });
+    return { text: value, run };
+  } catch (err) {
+    if (err instanceof PoolExhaustedError && err.failures.every((f) => f.kind === 'fatal')) {
+      // 每个模型都有应答，但都没有识别出歌词
+      throw (err.lastError as Error)?.message === 'empty transcription' ? noLyricsError() : err.lastError;
     }
+    throw poolFailure(err, limitedContext('transcribe', session.kind));
   }
+}
 
-  if (lastErr) {
-    throw lastErr;
-  }
+type AlignWaitHandler = (event: { waitMs: number; until: number; round: number; maxRounds: number }) => void;
 
-  const noLyricsErr = new Error(
-    '未能从音频中识别出清晰人声歌词（可能是纯音乐或人声过轻），建议上传 .txt 歌词文件后再试。',
-  ) as Error & { status?: number };
-  noLyricsErr.status = 422;
-  throw noLyricsErr;
+function limitedContext(feature: AiFeature, geminiKeyKind: 'owner' | 'byok'): LimitedMessageContext {
+  return { feature, geminiKeyKind, byokAllowed: BYOK_ALLOWED };
+}
+
+function describeSwitchStage(event: Extract<PoolEvent<AiCandidate>, { type: 'switch' }>): string {
+  const reason =
+    event.kind === 'rate_limited'
+      ? `被限流（${describeLimitDimension(event.dimension)}）`
+      : event.kind === 'overloaded'
+        ? '服务繁忙'
+        : '暂时不可用';
+  return `${event.from.model} ${reason}，已自动改用 ${event.to.model}...`;
 }
 
 async function performAlignment(params: {
@@ -1005,8 +1143,9 @@ async function performAlignment(params: {
   indexedLyrics: IndexedPromptLineInput[];
   fileName?: string;
   onStage?: (stage: string) => void;
+  onWait?: AlignWaitHandler;
 }) {
-  const { session, audioBuffer, mimeType, duration, indexedLyrics, fileName, onStage } = params;
+  const { session, audioBuffer, mimeType, duration, indexedLyrics, fileName, onStage, onWait } = params;
 
   const hasUserLyrics = Array.isArray(indexedLyrics) && indexedLyrics.length > 0;
   onStage?.(hasUserLyrics ? '正在优化音频人声分析轨道...' : '正在准备音频以识别歌词...');
@@ -1021,16 +1160,27 @@ async function performAlignment(params: {
   let effectiveIndexedLyrics = indexedLyrics;
   let recognizedRawLyrics: string | undefined;
   const lyricsSource: 'user' | 'auto' = hasUserLyrics ? 'user' : 'auto';
+  const aiRuns: AiRunInfo[] = [];
+  const recognizedKey = hasUserLyrics ? '' : sha256(session.fingerprint, audioBuffer);
 
   try {
     if (!hasUserLyrics) {
-      recognizedRawLyrics = await transcribeLyricsFromAudio({
-        session,
-        audioPart,
-        duration: safeDuration,
-        fileName,
-        onStage,
-      });
+      const recalled = recallRecognizedLyrics(recognizedKey);
+      if (recalled !== null) {
+        recognizedRawLyrics = recalled;
+      } else {
+        const transcribed = await transcribeLyricsFromAudio({
+          session,
+          audioPart,
+          duration: safeDuration,
+          fileName,
+          onStage,
+          onWait,
+        });
+        recognizedRawLyrics = transcribed.text;
+        aiRuns.push(transcribed.run);
+        rememberRecognizedLyrics(recognizedKey, transcribed.text);
+      }
       const parsedAuto = parseLyrics(recognizedRawLyrics);
       effectiveIndexedLyrics = buildIndexedLyricsPromptPayload(parsedAuto);
       if (effectiveIndexedLyrics.length === 0) {
@@ -1080,53 +1230,39 @@ async function performAlignment(params: {
 
     const contentsParts: Array<Record<string, unknown>> = [audioPart, { text: promptText }];
 
-    const hydrogenOnCooldown = isPrimaryOnCooldown(session);
-    const attempts: Array<{
-      role: 'primary' | 'fallback';
-      model: string;
-      level: ThinkingLevel;
-      delayMs: number;
-    }> = hydrogenOnCooldown
-      ? [
-          { role: 'fallback', model: models.fallback, level: ThinkingLevel.MINIMAL, delayMs: 0 },
-          { role: 'fallback', model: models.fallback, level: ThinkingLevel.MINIMAL, delayMs: 2000 },
-          { role: 'fallback', model: models.fallback, level: ThinkingLevel.MINIMAL, delayMs: 4000 },
-        ]
-      : [
-          { role: 'primary', model: models.primary, level: ThinkingLevel.LOW, delayMs: 0 },
-          { role: 'fallback', model: models.fallback, level: ThinkingLevel.MINIMAL, delayMs: 1200 },
-          { role: 'fallback', model: models.fallback, level: ThinkingLevel.MINIMAL, delayMs: 3000 },
-          { role: 'primary', model: models.primary, level: ThinkingLevel.LOW, delayMs: 4500 },
-        ];
-
-    let lastErr: unknown = null;
-    let lastTransient503Err: unknown = null;
-    let hitHydrogenDaily429 = hydrogenOnCooldown;
-
-    for (let i = 0; i < attempts.length; i += 1) {
-      const attempt = attempts[i];
-      if (attempt.role === 'primary' && isPrimaryOnCooldown(session)) {
-        continue;
-      }
-
-      if (attempt.delayMs > 0) {
-        onStage?.(`AI 语音服务繁忙，正在进行第 ${i + 1} 次自动重试...`);
-        await new Promise((r) => setTimeout(r, attempt.delayMs));
-      } else {
-        onStage?.(
-          hasUserLyrics ? '正在逐字对齐人声时间轴...' : '正在逐字对齐识别歌词与人声时间轴...',
-        );
-      }
-
-      try {
-        const response = await callGemini(session, 'align', attempt.model, () =>
+    const { value, run } = await runModelPool({
+      feature: 'align',
+      candidates: geminiPool(session),
+      cooldowns,
+      // 503 时的重试序列与迁移前一致；走完仍不行再试池里还没试过的模型
+      overloadPlan: () => [
+        { model: models.fallback, delayMs: 1200 },
+        { model: models.fallback, delayMs: 3000 },
+        { model: models.primary, delayMs: 4500 },
+      ],
+      backoffBaseMs: config.aiRetry.backoffBaseMs,
+      maxWaitMs: config.aiRetry.maxWaitMs,
+      onEvent: (event) => {
+        logPoolEvent('align', event);
+        if (event.type === 'overload_retry') {
+          onStage?.(`AI 语音服务繁忙，正在进行第 ${event.attempt} 次自动重试...`);
+        } else if (event.type === 'switch') {
+          onStage?.(describeSwitchStage(event));
+        } else if (event.type === 'wait') {
+          onWait?.(event);
+        } else {
+          onStage?.(hasUserLyrics ? '正在逐字对齐人声时间轴...' : '正在逐字对齐识别歌词与人声时间轴...');
+        }
+      },
+      call: async (candidate, attempt) => {
+        const response = await callGemini(session, 'align', candidate.model, () =>
           session.client.models.generateContent({
-            model: attempt.model,
+            model: candidate.model,
             contents: { parts: contentsParts as never },
             config: {
               systemInstruction:
                 'You are a precision vocal forced-alignment and music-video art direction engine. Output strict JSON matching the schema. All timestamps are in seconds as floating-point numbers. Return entries for ALL input lines.',
-              thinkingConfig: { thinkingLevel: attempt.level },
+              thinkingConfig: { thinkingLevel: THINKING_LEVELS[candidate.thinking ?? 'low'] },
               responseMimeType: 'application/json',
               responseSchema: {
                 type: Type.OBJECT,
@@ -1248,9 +1384,9 @@ async function performAlignment(params: {
 
         logEvent('ai_feature', {
           feature: 'align',
-          model: attempt.model,
-          attempt: i + 1,
-          outcome: i === 0 ? 'success' : 'fallback_success',
+          model: candidate.model,
+          attempt,
+          outcome: attempt === 1 && candidate.model === models.primary ? 'success' : 'fallback_success',
           usage: session.kind,
           lyricsSource,
           lineCount: compactInputLines.length,
@@ -1268,50 +1404,14 @@ async function performAlignment(params: {
             songTitleGuess: parsed?.analysis?.songTitleGuess || '未命名作品',
           },
           lines: normalizedLines,
-          recognizedRawLyrics,
-          lyricsSource,
         };
-      } catch (err: unknown) {
-        if (isAppError(err)) {
-          throw err;
-        }
-        lastErr = err;
-        const status = (err as { status?: number })?.status;
-        const msg = String((err as Error)?.message || '');
-
-        if (attempt.role === 'primary' && isDailyQuota429(err)) {
-          startPrimaryCooldown(session);
-          hitHydrogenDaily429 = true;
-        }
-
-        if (status === 503 || msg.includes('UNAVAILABLE')) {
-          lastTransient503Err = err;
-        }
-
-        const isTransient =
-          status === 503 ||
-          status === 429 ||
-          status === 500 ||
-          msg.includes('UNAVAILABLE') ||
-          msg.includes('"code":503') ||
-          msg.includes('RESOURCE_EXHAUSTED');
-        if (!isTransient) {
-          throw err;
-        }
-      }
-    }
-
-    if (hitHydrogenDaily429 && lastTransient503Err) {
-      const combined = new Error(
-        `主语音对齐模型今日免费配额（20 次/天）已用尽，备用模型当前处于请求高峰（503）。请稍后再试${
-          session.kind === 'byok' ? '，或在右上角「AI 访问」中换用已开启计费的 Gemini API Key' : ''
-        }。`,
-      ) as Error & { status?: number };
-      combined.status = 503;
-      throw combined;
-    }
-
-    throw lastTransient503Err || lastErr;
+      },
+    });
+    aiRuns.push(run);
+    if (recognizedKey) recognizedLyrics.delete(recognizedKey);
+    return { ...value, recognizedRawLyrics, lyricsSource, aiRuns };
+  } catch (err) {
+    throw poolFailure(err, limitedContext('align', session.kind));
   } finally {
     if (uploadedFileName) {
       session.client.files.delete({ name: uploadedFileName }).catch(() => {});
@@ -1328,10 +1428,26 @@ function clientIp(req: express.Request): string {
 }
 
 function sendAppError(res: express.Response, err: AppError) {
-  if (err.retryAfterSec) {
-    res.set('Retry-After', String(err.retryAfterSec));
+  return sendFriendlyError(res, {
+    status: err.status,
+    message: err.message,
+    code: err.code,
+    retryAfterSec: err.retryAfterSec,
+  });
+}
+
+function sendFriendlyError(
+  res: express.Response,
+  friendly: { status: number; message: string; code?: string; retryAfterSec?: number },
+) {
+  if (friendly.retryAfterSec) {
+    res.set('Retry-After', String(friendly.retryAfterSec));
   }
-  return res.status(err.status).json({ error: err.message, code: err.code });
+  return res.status(friendly.status).json({
+    error: friendly.message,
+    code: friendly.code,
+    ...(friendly.retryAfterSec ? { retryAfterSec: friendly.retryAfterSec } : {}),
+  });
 }
 
 function rateLimitOrThrow(
@@ -2171,15 +2287,35 @@ export async function startServer(): Promise<Server> {
         });
       }
 
+      // 幂等：同一凭证对同一音频 + 同一歌词的任务还在进行（或已完成但结果没被取走）时直接返回它，
+      // 不再调用一次模型，也不再扣一次额度。连点、断网重试、浏览器超时后重新点击都走这里。
+      const headers = req.headers as Record<string, unknown>;
+      const safeFileName = typeof fileName === 'string' ? fileName : undefined;
+      const audioHash = sha256(audioBuffer);
+      const signatureFor = (credential: AiCredential) =>
+        sha256(
+          credential.kind === 'owner' ? `owner:${credential.codeLabel}` : 'byok',
+          keyFingerprint(credential.apiKey),
+          audioHash,
+          JSON.stringify([Number(duration) || 180, safeFileName ?? '', safeIndexedLyrics]),
+        );
+      const reuse = (signature: string) => {
+        const existing = findReusableAlignJob(signature);
+        if (!existing) return false;
+        logEvent('align_job_reused', { status: existing.status });
+        res.status(202).json({ jobId: existing.id, stage: existing.stage, reused: true });
+        return true;
+      };
+      const known = peekAiCredential(config, headers);
+      if (known && reuse(signatureFor(known))) return;
+
       // 额度保护：先鉴权/限流/熔断，再检查音频上限，最后才创建任务
-      const credential = resolveAiAccess({
-        config,
-        guards,
-        headers: req.headers as Record<string, unknown>,
-        ip: clientIp(req),
-      });
+      const credential = resolveAiAccess({ config, guards, headers, ip: clientIp(req) });
       await assertAudioWithinLimits(audioBuffer, duration);
       const session = createGeminiSession(credential);
+      const signature = signatureFor(credential);
+      // 上面有一次 await：几乎同时到达的重复请求可能已经建好了任务
+      if (reuse(signature)) return;
 
       const jobId = crypto.randomBytes(8).toString('base64url');
       const job: AlignJobState = {
@@ -2190,6 +2326,8 @@ export async function startServer(): Promise<Server> {
             ? '正在优化音频人声分析轨道...'
             : '正在准备音频以识别歌词...',
         createdAt: Date.now(),
+        signature,
+        waitedMs: 0,
       };
       alignJobs.set(jobId, job);
 
@@ -2206,9 +2344,15 @@ export async function startServer(): Promise<Server> {
         mimeType: resolvedMime,
         duration: Number(duration) || 180,
         indexedLyrics: safeIndexedLyrics,
-        fileName: typeof fileName === 'string' ? fileName : undefined,
+        fileName: safeFileName,
         onStage: (stage) => {
           job.stage = stage;
+          job.waitUntil = undefined;
+        },
+        onWait: ({ waitMs, until, round, maxRounds }) => {
+          job.waitUntil = until;
+          job.waitLabel = `第 ${round}/${maxRounds} 次`;
+          job.waitedMs += waitMs;
         },
       })
         .then((result) => {
@@ -2218,7 +2362,11 @@ export async function startServer(): Promise<Server> {
           job.finishedAt = Date.now();
         })
         .catch((err) => {
-          const friendly = formatFriendlyGeminiError(err, session.kind, session.secret);
+          const friendly = formatFriendlyAiError(err, {
+            feature: 'align',
+            kind: session.kind,
+            secrets: [session.secret],
+          });
           logEvent(
             'ai_feature',
             { feature: 'align', outcome: 'failed', errorKind: classifyError(err), usage: session.kind },
@@ -2228,6 +2376,7 @@ export async function startServer(): Promise<Server> {
           job.statusCode = friendly.status;
           job.errorCode = friendly.code;
           job.error = friendly.message;
+          job.retryAfterSec = friendly.retryAfterSec;
           job.finishedAt = Date.now();
         })
         .finally(endWork);
@@ -2250,10 +2399,16 @@ export async function startServer(): Promise<Server> {
       return res.status(404).json({ error: '对齐任务不存在或已过期，请重新生成。' });
     }
     if (job.status !== 'pending') job.delivered = true;
+    const waitMs = job.status === 'pending' && job.waitUntil ? job.waitUntil - Date.now() : 0;
     return res.json({
       id: job.id,
       status: job.status,
-      stage: job.stage,
+      stage:
+        waitMs > 0
+          ? `Gemini 的模型都被限流，约 ${Math.ceil(waitMs / 1000)} 秒后自动重试（${job.waitLabel}）...`
+          : job.stage,
+      waitedMs: job.waitedMs,
+      retryAfterSec: job.retryAfterSec,
       result: job.status === 'completed' ? job.result : undefined,
       error: job.status === 'failed' ? job.error : undefined,
       code: job.status === 'failed' ? job.errorCode : undefined,
@@ -2302,18 +2457,30 @@ export async function startServer(): Promise<Server> {
 
       return res.json(result);
     } catch (err: unknown) {
-      const friendly = formatFriendlyGeminiError(err, session?.kind ?? null, session?.secret);
+      const friendly = formatFriendlyAiError(err, {
+        feature: 'align',
+        kind: session?.kind ?? null,
+        secrets: [session?.secret],
+      });
       logEvent(
         'ai_feature',
         { feature: 'align_sync', outcome: 'failed', errorKind: classifyError(err), usage: session?.kind },
         'WARNING',
       );
-      return res.status(friendly.status).json({ error: friendly.message, code: friendly.code });
+      return sendFriendlyError(res, friendly);
     }
   });
 
   app.post('/api/translate-lyrics', async (req, res) => {
     let session: GeminiSession | null = null;
+    /** 出错时正在用的引擎：错误文案要说清是哪一家 */
+    let activeEngine: AiEngineId = 'gemini';
+    const secrets: string[] = [];
+    // 用户点了取消或关掉页面：不再继续重试，也不再等限流恢复
+    const clientGone = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) clientGone.abort();
+    });
     try {
       const { targetLanguage, fullLyricsContext, lines, knownTranslations, songTitle, translateTitle } =
         req.body ?? {};
@@ -2355,14 +2522,15 @@ export async function startServer(): Promise<Server> {
         return res.status(400).json({ error: '没有可翻译的有效歌词行。' });
       }
 
-      const credential = resolveAiAccess({
+      const access = resolveTranslateAccess({
         config,
         guards,
         headers: req.headers as Record<string, unknown>,
         ip: clientIp(req),
       });
-      const activeSession = createGeminiSession(credential);
-      session = activeSession;
+      const geminiSession = access.gemini ? createGeminiSession(access.gemini) : null;
+      session = geminiSession;
+      secrets.push(...[geminiSession?.secret, access.claudeKey, access.openaiKey].filter((k): k is string => Boolean(k)));
 
       const safeKnown: KnownTranslationPair[] = Array.isArray(knownTranslations)
         ? knownTranslations
@@ -2469,52 +2637,79 @@ export async function startServer(): Promise<Server> {
         required: responseRequired,
       };
 
-      const hydrogenOnCooldown = isPrimaryOnCooldown(activeSession);
-      const attempts: Array<{
-        role: 'primary' | 'fallback';
-        model: string;
-        thinkingLevel: 'low' | 'minimal';
-        delayMs: number;
-      }> = hydrogenOnCooldown
-        ? [
-            { role: 'fallback', model: models.fallback, thinkingLevel: 'minimal', delayMs: 0 },
-            { role: 'fallback', model: models.fallback, thinkingLevel: 'minimal', delayMs: 1500 },
-          ]
-        : [
-            { role: 'primary', model: models.primary, thinkingLevel: 'low', delayMs: 0 },
-            { role: 'fallback', model: models.fallback, thinkingLevel: 'minimal', delayMs: 900 },
-            { role: 'primary', model: models.primary, thinkingLevel: 'low', delayMs: 2500 },
-          ];
+      const { claudeModel, openaiModel, claudeBaseUrl, openaiBaseUrl } = config.translateEngines;
+      const candidatesByEngine: Record<AiEngineId, () => AiCandidate[]> = {
+        gemini: () => (geminiSession ? geminiPool(geminiSession) : []),
+        claude: () => [{ engine: 'claude', model: claudeModel, fingerprint: keyFingerprint(access.claudeKey) }],
+        openai: () => [{ engine: 'openai', model: openaiModel, fingerprint: keyFingerprint(access.openaiKey) }],
+      };
+      // 首选引擎在前，其余已填 Key 的引擎在后：首选引擎的模型都被限流时自动切过去
+      const candidates = access.engines.flatMap((engine) => candidatesByEngine[engine]());
 
-      let lastErr: unknown = null;
-      for (let attemptIdx = 0; attemptIdx < attempts.length; attemptIdx += 1) {
-        const attempt = attempts[attemptIdx];
-        if (attempt.role === 'primary' && isPrimaryOnCooldown(activeSession)) {
-          continue;
-        }
-        if (attempt.delayMs > 0) {
-          await new Promise((r) => setTimeout(r, attempt.delayMs));
-        }
-
-        try {
-          const interaction = await callGemini(activeSession, 'translate', attempt.model, () =>
-            activeSession.client.interactions.create({
-              model: attempt.model,
-              input: promptInput,
-              system_instruction: systemInstruction,
-              generation_config: {
-                thinking_level: attempt.thinkingLevel,
+      const requestTranslation = async (candidate: AiCandidate): Promise<string> => {
+        const { engine, model } = candidate;
+        if (engine === 'gemini') {
+          const gemini = geminiSession as GeminiSession;
+          access.consumeGemini();
+          const interaction = await callGemini(gemini, 'translate', model, () =>
+            gemini.client.interactions.create(
+              {
+                model,
+                input: promptInput,
+                system_instruction: systemInstruction,
+                generation_config: {
+                  thinking_level: candidate.thinking,
+                },
+                store: false,
+                response_format: {
+                  type: 'text',
+                  mime_type: 'application/json',
+                  schema: responseSchema,
+                },
               },
-              store: false,
-              response_format: {
-                type: 'text',
-                mime_type: 'application/json',
-                schema: responseSchema,
-              },
-            }),
+              // Interactions SDK 默认会对 429 / 5xx 再悄悄重试 4 次（一批翻译最多放大成 15 次请求，
+              // 自己就能把每分钟配额打爆）：重试统一交给模型池
+              { maxRetries: 0, signal: clientGone.signal },
+            ),
           );
+          return interaction.output_text ?? '';
+        }
+        const isClaude = engine === 'claude';
+        const translate = isClaude ? translateWithClaude : translateWithOpenAi;
+        const result = await trackAiCall({ engine, kind: 'byok', feature: 'translate', model }, () =>
+          translate({
+            apiKey: isClaude ? access.claudeKey : access.openaiKey,
+            baseUrl: isClaude ? claudeBaseUrl : openaiBaseUrl,
+            model,
+            systemInstruction,
+            input: promptInput,
+            schema: responseSchema,
+            signal: clientGone.signal,
+          }),
+        );
+        return result.text;
+      };
 
-          const jsonText = interaction.output_text?.trim() || '{}';
+      const { value, run } = await runModelPool({
+        feature: 'translate',
+        candidates,
+        cooldowns,
+        overloadPlan: (engine) =>
+          engine === 'gemini'
+            ? [
+                { model: models.fallback, delayMs: 900 },
+                { model: models.primary, delayMs: 2500 },
+              ]
+            : [{ model: engine === 'claude' ? claudeModel : openaiModel, delayMs: 1500 }],
+        // 迁移前由 SDK 在背后重试连接失败；关掉 SDK 重试后由这里接手
+        retryNetworkErrors: true,
+        backoffBaseMs: config.aiRetry.backoffBaseMs,
+        maxWaitMs: Math.min(TRANSLATE_MAX_WAIT_MS, config.aiRetry.maxWaitMs),
+        signal: clientGone.signal,
+        onEvent: (event) => logPoolEvent('translate', event),
+        call: async (candidate) => {
+          activeEngine = candidate.engine;
+          const jsonText = (await requestTranslation(candidate)).trim() || '{}';
           const parsed = JSON.parse(jsonText) as {
             detectedSourceLanguage?: string;
             translations?: Array<{ lineIndex: number; translation: string }>;
@@ -2553,57 +2748,59 @@ export async function startServer(): Promise<Server> {
             throw new Error('翻译返回缺少歌名译文，请重试。');
           }
 
-          logEvent('ai_feature', {
-            feature: 'translate',
-            model: attempt.model,
-            attempt: attemptIdx + 1,
-            outcome: attemptIdx === 0 ? 'success' : 'fallback_success',
-            usage: activeSession.kind,
-            targetLanguage: safeTargetLang,
-            lineCount: safeTargets.length,
-            ...(wantsTitle ? { titleOutcome: titleTranslation ? 'translated' : 'missing' } : {}),
-          });
-
-          return res.json({
+          return {
             detectedSourceLanguage:
-              typeof parsed?.detectedSourceLanguage === 'string'
-                ? parsed.detectedSourceLanguage
-                : '',
+              typeof parsed?.detectedSourceLanguage === 'string' ? parsed.detectedSourceLanguage : '',
             translations: orderedTranslations,
             ...(wantsTitle ? { titleTranslation } : {}),
-          });
-        } catch (err: unknown) {
-          if (isAppError(err)) {
-            throw err;
-          }
-          lastErr = err;
-          const status = (err as { status?: number })?.status;
-          const msg = String((err as Error)?.message || '');
-          if (attempt.role === 'primary' && isDailyQuota429(err)) {
-            startPrimaryCooldown(activeSession);
-          }
-          const isTransient =
-            status === 503 ||
-            status === 429 ||
-            status === 500 ||
-            msg.includes('UNAVAILABLE') ||
-            msg.includes('"code":503') ||
-            msg.includes('RESOURCE_EXHAUSTED');
-          if (!isTransient) {
-            throw err;
-          }
-        }
-      }
+          };
+        },
+      }).catch((err: unknown) => {
+        throw poolFailure(err, {
+          feature: 'translate',
+          geminiKeyKind: geminiSession?.kind ?? null,
+          byokAllowed: BYOK_ALLOWED,
+          unusedEngines: AI_ENGINE_IDS.filter((e) => e !== 'gemini' && !access.engines.includes(e)),
+        });
+      });
 
-      throw lastErr || new Error('AI 翻译服务暂时不可用，请重试。');
+      logEvent('ai_feature', {
+        feature: 'translate',
+        engine: run.engine,
+        model: run.model,
+        attempt: run.attempts.filter((a) => a.outcome !== 'skipped').length,
+        outcome: run.switched || run.attempts.length > 1 ? 'fallback_success' : 'success',
+        usage: run.engine === 'gemini' ? geminiSession?.kind : 'byok',
+        targetLanguage: safeTargetLang,
+        lineCount: safeTargets.length,
+        ...(wantsTitle ? { titleOutcome: value.titleTranslation ? 'translated' : 'missing' } : {}),
+      });
+      // 实际用的引擎 / 模型与降级经过放在响应头里：响应体的字段与旧客户端约定的完全一样
+      res.set(AI_RUN_HEADER, encodeAiRunHeader(run));
+      return res.json(value);
     } catch (err: unknown) {
-      const friendly = formatFriendlyGeminiError(err, session?.kind ?? null, session?.secret);
+      if (clientGone.signal.aborted) {
+        logEvent('ai_feature', { feature: 'translate', outcome: 'cancelled' });
+        return;
+      }
+      const friendly = formatFriendlyAiError(err, {
+        feature: 'translate',
+        kind: session?.kind ?? null,
+        secrets,
+        engine: activeEngine,
+      });
       logEvent(
         'ai_feature',
-        { feature: 'translate', outcome: 'failed', errorKind: classifyError(err), usage: session?.kind },
+        {
+          feature: 'translate',
+          engine: activeEngine,
+          outcome: 'failed',
+          errorKind: classifyError(err),
+          usage: activeEngine === 'gemini' ? session?.kind : 'byok',
+        },
         'WARNING',
       );
-      return res.status(friendly.status).json({ error: friendly.message, code: friendly.code });
+      return sendFriendlyError(res, friendly);
     }
   });
 
