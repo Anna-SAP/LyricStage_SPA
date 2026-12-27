@@ -13,6 +13,7 @@ import {
   describeUpstreamFailure,
   isLongLimit,
   nextPacificMidnight,
+  type GeminiSpendScope,
   type UpstreamFailure,
   type UpstreamFailureKind,
 } from './upstreamErrors.ts';
@@ -23,9 +24,11 @@ import {
  *
  * - 429：该模型进入冷却（供应商给了等待时间就用它；没给则按连续次数翻倍），冷却期内任何请求都直接跳过它，
  *   立刻改用下一个候选——不同模型的配额是分开算的，没有必要先等。
- * - 每日配额 / 余额：冷却 10 分钟（沿用迁移前的「Hydrogen 每日配额冷却」），本次运行不再尝试。
+ * - 每日配额：冷却 10 分钟（沿用迁移前的「Hydrogen 每日配额冷却」），本次运行不再尝试。
+ * - 余额 / 消费上限：同一把 Key 的全部模型共用，一个模型报了就整家跳过，不再拿其余模型去试；
+ *   只冷却 1 分钟，充值或调高上限之后很快就能再用。
  * - 503 等服务繁忙：沿用迁移前的重试序列（overloadPlan），走完仍不行再试池里还没试过的模型。
- * - 冷却按 Key 指纹 + 引擎 + 模型分桶，只在内存里。
+ * - 冷却按 Key 指纹 + 引擎 + 模型分桶（余额 / 消费上限按 Key 指纹 + 引擎），只在内存里。
  */
 
 export interface PoolCandidate {
@@ -36,6 +39,8 @@ export interface PoolCandidate {
 }
 
 const LONG_COOLDOWN_MS = 10 * 60_000;
+/** 余额 / 消费上限要人去处理，处理完就该能用：冷却只用来挡住连点，不能让人充了值还被挡 10 分钟 */
+const SPEND_COOLDOWN_MS = 60_000;
 const MAX_SHORT_COOLDOWN_MS = 60 * 60_000;
 /** 供应商没给等待时间时，连续限流的冷却上限：每分钟限额的窗口就是一分钟 */
 const MAX_BACKOFF_MS = 60_000;
@@ -50,6 +55,7 @@ export interface CooldownState {
   /** recoverAt 是供应商给的，还是我们按一分钟窗口估的 */
   estimated: boolean;
   dimension?: AiLimitDimension;
+  spendScope?: GeminiSpendScope;
   outcome: 'rate_limited' | 'unavailable';
   strikes: number;
   at: number;
@@ -67,19 +73,40 @@ export class CooldownRegistry {
     return `${c.fingerprint}|${c.engine}|${c.model}`;
   }
 
+  /** 余额 / 消费上限记在整把 Key 上，不分模型 */
+  private keyWide(c: PoolCandidate) {
+    return `${c.fingerprint}|${c.engine}|*`;
+  }
+
   /** 仍在冷却时返回冷却信息 */
   active(c: PoolCandidate): CooldownState | null {
-    const entry = this.entries.get(this.key(c));
-    return entry && entry.until > this.now() ? entry : null;
+    for (const key of [this.keyWide(c), this.key(c)]) {
+      const entry = this.entries.get(key);
+      if (entry && entry.until > this.now()) return entry;
+    }
+    return null;
   }
 
   strike(c: PoolCandidate, failure: UpstreamFailure): CooldownState {
     const now = this.now();
-    const prev = this.entries.get(this.key(c));
+    const isSpend = failure.kind === 'rate_limited' && failure.dimension === 'spend';
+    const key = isSpend ? this.keyWide(c) : this.key(c);
+    const prev = this.entries.get(key);
     const strikes = prev && now - prev.until < STRIKE_MEMORY_MS ? prev.strikes + 1 : 1;
     let state: CooldownState;
     if (failure.kind === 'unavailable') {
       state = { until: now + LONG_COOLDOWN_MS, recoverAt: null, estimated: false, outcome: 'unavailable', strikes, at: now };
+    } else if (isSpend) {
+      state = {
+        until: now + SPEND_COOLDOWN_MS,
+        recoverAt: null,
+        estimated: false,
+        dimension: 'spend',
+        ...(failure.spendScope ? { spendScope: failure.spendScope } : {}),
+        outcome: 'rate_limited',
+        strikes,
+        at: now,
+      };
     } else if (isLongLimit(failure.dimension)) {
       const daily = failure.dimension === 'rpd' || failure.dimension === 'tpd';
       state = {
@@ -113,13 +140,14 @@ export class CooldownRegistry {
         at: now,
       };
     }
-    this.entries.set(this.key(c), state);
+    this.entries.set(key, state);
     this.prune(now);
     return state;
   }
 
   clear(c: PoolCandidate) {
     this.entries.delete(this.key(c));
+    this.entries.delete(this.keyWide(c));
   }
 
   private prune(now: number) {
@@ -136,6 +164,7 @@ export interface CandidateFailure {
   model: string;
   kind: UpstreamFailureKind;
   dimension?: AiLimitDimension;
+  spendScope?: GeminiSpendScope;
   recoverAt: number | null;
   estimated: boolean;
 }
@@ -279,6 +308,7 @@ export async function runModelPool<C extends PoolCandidate, T>(
             model: c.model,
             kind: cooling.outcome,
             dimension: cooling.dimension,
+            ...(cooling.spendScope ? { spendScope: cooling.spendScope } : {}),
             recoverAt: cooling.recoverAt,
             estimated: cooling.estimated,
           });
@@ -375,6 +405,23 @@ export async function runModelPool<C extends PoolCandidate, T>(
           recoverAt = state.recoverAt;
           estimated = state.estimated;
           if (failure.kind === 'unavailable' || isLongLimit(failure.dimension)) excluded.add(candidate);
+          if (failure.dimension === 'spend') {
+            // 整把 Key 都用不了：本次已经因每分钟限额在冷却的同家模型也不必再等它恢复
+            for (const c of candidates) {
+              if (c.engine !== candidate.engine || c.fingerprint !== candidate.fingerprint) continue;
+              excluded.add(c);
+              const earlier = failures.get(c);
+              if (earlier?.kind === 'rate_limited') {
+                failures.set(c, {
+                  ...earlier,
+                  dimension: 'spend',
+                  spendScope: failure.spendScope,
+                  recoverAt: null,
+                  estimated: false,
+                });
+              }
+            }
+          }
           break;
         }
         case 'overloaded':
@@ -397,6 +444,7 @@ export async function runModelPool<C extends PoolCandidate, T>(
         model: candidate.model,
         kind: failure.kind,
         dimension: failure.dimension,
+        ...(failure.spendScope ? { spendScope: failure.spendScope } : {}),
         recoverAt,
         estimated,
       });
@@ -448,6 +496,54 @@ function describeRecovery(f: CandidateFailure, now: number): string {
   return '';
 }
 
+const GEMINI_SPEND_REASONS: Readonly<Record<GeminiSpendScope | 'unspecified', string>> = {
+  prepay: '所属结算账号的预付余额已用尽',
+  project_cap: '所在项目已达到自己设的每月消费上限',
+  account_cap: '所属结算账号已达到本月的消费上限',
+  unspecified: '的余额或消费上限已用尽',
+};
+
+/** 访客自己的 Key 遇到余额 / 消费上限时该去哪里处理、换哪种 Key 才有用（官方文档：余额与层级上限按结算账号算） */
+const GEMINI_SPEND_ADVICE: Readonly<Record<GeminiSpendScope | 'unspecified', string[]>> = {
+  prepay: [
+    '到 Google AI Studio 的账单页（aistudio.google.com/billing）给这把 Key 所属的结算账号充值，到账后等几分钟再试',
+    '在右上角「AI 访问」换用另一个结算账号下的 Gemini Key（同一结算账号的项目共用余额，换项目没有用）',
+  ],
+  project_cap: [
+    '到 Google AI Studio 的消费页（aistudio.google.com/spend）调高这个项目的每月上限，等几分钟再试',
+    '在右上角「AI 访问」换用另一个 Google Cloud 项目下、已开启计费的 Gemini Key',
+  ],
+  account_cap: [
+    '到 Google AI Studio 的账单页（aistudio.google.com/billing）查看并申请提高上限，不提高则下个月 1 日恢复',
+    '在右上角「AI 访问」换用另一个结算账号下的 Gemini Key（同一结算账号的项目共用上限，换项目没有用）',
+  ],
+  unspecified: [
+    '到 Google AI Studio 查看余额（aistudio.google.com/billing）与消费上限（aistudio.google.com/spend），处理后等几分钟再试',
+    '在右上角「AI 访问」换用另一个结算账号下的 Gemini Key',
+  ],
+};
+
+type GeminiKeyContext = Pick<LimitedMessageContext, 'geminiKeyKind' | 'byokAllowed'>;
+
+/** 「哪把 Key、为什么用不了」与「该怎么办」；上传音频这类不经过模型池的请求也用它 */
+export function describeGeminiSpend(
+  scope: GeminiSpendScope | undefined,
+  ctx: GeminiKeyContext,
+): { reason: string; advice: string[] } {
+  const which = scope ?? 'unspecified';
+  if (ctx.geminiKeyKind === 'owner') {
+    return { reason: `本站的 Gemini Key ${GEMINI_SPEND_REASONS[which]}`, advice: [ownerKeyAdvice(ctx)] };
+  }
+  return {
+    reason: `你在「AI 访问」里填的 Gemini Key ${GEMINI_SPEND_REASONS[which]}`,
+    advice: [...GEMINI_SPEND_ADVICE[which]],
+  };
+}
+
+function ownerKeyAdvice(ctx: GeminiKeyContext): string {
+  return ctx.byokAllowed ? '在右上角「AI 访问」改用你自己的 Gemini Key' : '联系站点管理员';
+}
+
 function describeFailureReason(f: CandidateFailure): string {
   switch (f.kind) {
     case 'rate_limited':
@@ -492,6 +588,10 @@ export function buildLimitedError(
   const count = err.failures.length;
   const state =
     limited === count ? '被限流（429）' : limited > 0 ? '暂时不可用（含 429 限流）' : '暂时不可用';
+  const spent = err.failures.filter((f) => f.engine === 'gemini' && f.dimension === 'spend');
+  const spend = spent.length > 0 ? describeGeminiSpend(spent[0].spendScope, ctx) : null;
+  /** 只用了 Gemini，而且全部卡在余额 / 消费上限：不是请求太频繁，单独写清楚是哪把 Key、去哪里处理 */
+  const onlySpent = spend !== null && spent.length === count;
   const head = multiEngine
     ? `已填 Key 的引擎（${who}）都${state}`
     : count > 1
@@ -510,9 +610,11 @@ export function buildLimitedError(
   if (anyOverloaded || estimatedSoon) advice.push('等 1 分钟左右再试');
   else if (waitSec !== null && waitSec <= 3600) advice.push(`等 ${formatRetryAfter(waitSec)}再试`);
   if (err.failures.some((f) => f.kind === 'unavailable')) advice.push('联系站点管理员检查模型配置');
-  if (err.failures.some((f) => f.engine === 'gemini' && f.kind === 'rate_limited')) {
+  if (spend) {
+    advice.push(...spend.advice);
+  } else if (err.failures.some((f) => f.engine === 'gemini' && f.kind === 'rate_limited')) {
     if (ctx.geminiKeyKind === 'owner') {
-      advice.push(ctx.byokAllowed ? '在右上角「AI 访问」改用你自己的 Gemini Key' : '联系站点管理员');
+      advice.push(ownerKeyAdvice(ctx));
     } else {
       advice.push(
         '在右上角「AI 访问」换用另一个 Google Cloud 项目下、已开启计费的 Gemini Key（同一项目的 Key 共用配额，只换 Key 没有用）',
@@ -534,7 +636,11 @@ export function buildLimitedError(
   return new AppError(
     limited > 0 ? 429 : 503,
     limited > 0 ? 'UPSTREAM_RATE_LIMITED' : 'UPSTREAM_UNAVAILABLE',
-    `${head}：${items.join('；')}。建议：${advice.join('；或')}。${tail}`,
+    `${
+      onlySpent
+        ? `Google 拒绝了这次请求：${spend.reason}${count > 1 ? `，${count} 个模型都用不了，换模型没有用` : ''}`
+        : `${head}：${items.join('；')}`
+    }。建议：${advice.join('；或')}。${tail}`,
     waitSec ?? undefined,
   );
 }

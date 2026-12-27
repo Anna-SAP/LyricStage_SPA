@@ -142,6 +142,76 @@ test('daily quota: skipped for 10 minutes, never retried within the run', async 
   assert.ok(err.failures.every((f) => f.dimension === 'rpd'));
 });
 
+/** Gemini 预付余额用尽：HTTP 402 */
+const depleted = () =>
+  Object.assign(new Error('402'), {
+    status: 402,
+    error: { error: { code: 402, status: 'RESOURCE_EXHAUSTED', message: 'Your prepayment credits are depleted.' } },
+  });
+
+test('spend limit covers the whole key: one request, other models are not tried, back in use after a minute', async () => {
+  const h = harness();
+  const err = await exhausted(h.run(depleted));
+  assert.deepEqual(h.calls, [HYDROGEN.model], 'the other models share the same balance');
+  assert.deepEqual(h.sleeps, []);
+  assert.deepEqual(err.failures.map((f) => [f.model, f.dimension, f.spendScope]), POOL.map((c) => [c.model, 'spend', 'prepay']));
+
+  // 连点：冷却期内一次请求都不发
+  h.calls.length = 0;
+  await exhausted(h.run(() => 'ok'));
+  assert.deepEqual(h.calls, []);
+  // 充值之后：一分钟后就能用，不用等 10 分钟
+  h.advance(61_000);
+  const { run } = await h.run(() => 'ok');
+  assert.equal(run.model, HYDROGEN.model);
+  assert.equal(run.switched, false);
+});
+
+test('spend limit found on a later model: no waiting for the one that was only rate limited', async () => {
+  const h = harness();
+  const err = await exhausted(h.run((m) => (m === HYDROGEN.model ? limited(RPM, '37s') : depleted())));
+  assert.deepEqual(h.calls, [HYDROGEN.model, HELIUM.model]);
+  assert.deepEqual(h.sleeps, []);
+  assert.ok(err.failures.length === 3 && err.failures.every((f) => f.dimension === 'spend'));
+});
+
+test('spend limit on Gemini switches to the next engine after a single request', async () => {
+  const h = harness();
+  const { run } = await h.run((m) => (m.startsWith('gemini') ? depleted() : 'ok'), { candidates: [...POOL, CLAUDE] });
+  assert.deepEqual(h.calls, [HYDROGEN.model, CLAUDE.model]);
+  assert.equal(run.engine, 'claude');
+});
+
+test('spend error text: whose key, which limit, where to fix it', async () => {
+  const h = harness();
+  const align = { feature: 'align', geminiKeyKind: 'byok', byokAllowed: true } as const;
+  const prepay = buildLimitedError(await exhausted(h.run(depleted)), align, h.now());
+  assert.equal(prepay.status, 429);
+  assert.equal(prepay.code, 'UPSTREAM_RATE_LIMITED');
+  assert.equal(prepay.retryAfterSec, undefined, 'the browser must not count down and retry');
+  assert.equal(
+    prepay.message,
+    'Google 拒绝了这次请求：你在「AI 访问」里填的 Gemini Key 所属结算账号的预付余额已用尽，3 个模型都用不了，换模型没有用。' +
+      '建议：到 Google AI Studio 的账单页（aistudio.google.com/billing）给这把 Key 所属的结算账号充值，到账后等几分钟再试；' +
+      '或在右上角「AI 访问」换用另一个结算账号下的 Gemini Key（同一结算账号的项目共用余额，换项目没有用）。' +
+      '对齐与听写要听音频，只能用 Gemini，填写其他引擎的 Key 不起作用。',
+  );
+
+  const cap = harness();
+  const capped = await exhausted(
+    cap.run(() =>
+      Object.assign(new Error('429'), {
+        status: 429,
+        error: { error: { code: 429, status: 'RESOURCE_EXHAUSTED', message: 'Your project has exceeded its monthly spending cap.' } },
+      }),
+    ),
+  );
+  assert.match(buildLimitedError(capped, align, cap.now()).message, /所在项目已达到自己设的每月消费上限.*aistudio\.google\.com\/spend/);
+  const owner = buildLimitedError(capped, { feature: 'align', geminiKeyKind: 'owner', byokAllowed: false }, cap.now());
+  assert.match(owner.message, /本站的 Gemini Key .*建议：联系站点管理员。/);
+  assert.doesNotMatch(owner.message, /aistudio/);
+});
+
 test('all limited without a hint: exponential backoff, at least two retries with growing delays', async () => {
   const h = harness();
   await exhausted(h.run(() => limited(null)));

@@ -42,8 +42,11 @@ export function classifyError(err: unknown): string {
   if (err instanceof SyntaxError) return 'json_parse';
   const status = typeof e?.status === 'number' ? e.status : undefined;
   const msg = String(e?.message || '');
-  if (status === 429 || msg.includes('RESOURCE_EXHAUSTED')) {
-    return isLongLimit(describeUpstreamFailure(err).dimension) ? 'http_429_daily' : 'http_429';
+  if (status === 402 || status === 429 || msg.includes('RESOURCE_EXHAUSTED')) {
+    const { dimension } = describeUpstreamFailure(err);
+    // 余额 / 消费上限不是每日配额，也可能是 402：单独一类
+    if (dimension === 'spend') return 'spend_exhausted';
+    return isLongLimit(dimension) ? 'http_429_daily' : 'http_429';
   }
   if (status === 503 || msg.includes('UNAVAILABLE')) return 'http_503';
   if (msg.includes('API_KEY_INVALID') || msg.includes('PERMISSION_DENIED')) return 'auth';

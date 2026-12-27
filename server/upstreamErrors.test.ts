@@ -66,6 +66,40 @@ test('Gemini 429: zero quota, prepaid credit and unspecified limits are told apa
   assert.equal(isLongLimit('spend'), true);
 });
 
+test('Gemini spend: prepaid credit (402 since 2026-09), project cap and billing account cap are told apart', () => {
+  // generateContent：HTTP 402，status 仍是 RESOURCE_EXHAUSTED
+  const depleted = {
+    error: {
+      code: 402,
+      status: 'RESOURCE_EXHAUSTED',
+      message:
+        'Your prepayment credits are depleted. Please go to AI Studio at https://ai.studio/projects to manage your project and billing.',
+    },
+  };
+  const prepay = { kind: 'rate_limited', status: 402, dimension: 'spend', spendScope: 'prepay' };
+  assert.deepEqual(describeUpstreamFailure(Object.assign(new Error(JSON.stringify(depleted)), { status: 402 })), prepay);
+  // interactions（翻译）：code 是字符串，没有 status 字段
+  const interaction = { error: { code: 'payment_required', message: 'Your Prepay credit balance is depleted.' } };
+  assert.deepEqual(
+    describeUpstreamFailure(Object.assign(new Error('402 Your Prepay credit balance is depleted.'), { status: 402, error: interaction })),
+    prepay,
+  );
+  assert.equal(describeUpstreamFailure({ status: 402 }).spendScope, 'prepay');
+
+  const cap = (message: string) => describeUpstreamFailure(asGenerateError(google429(null, { message })));
+  const project = cap('Your project has exceeded its monthly spending cap. Please go to AI Studio at https://ai.studio/spend to manage it.');
+  assert.deepEqual([project.status, project.dimension, project.spendScope], [429, 'spend', 'project_cap']);
+  const account = cap(
+    'Your billing account has exceeded its monthly spending cap. Please go to AI Studio at https://ai.studio/billing to manage your billing.',
+  );
+  assert.deepEqual([account.dimension, account.spendScope], ['spend', 'account_cap']);
+  const vague = cap('Spending limit reached.');
+  assert.deepEqual([vague.dimension, vague.spendScope], ['spend', undefined]);
+
+  const daily = { status: 429, error: { error: { code: 'quota_exceeded', message: 'You have exceeded your quota.' } } };
+  assert.equal(describeUpstreamFailure(daily).dimension, 'rpd');
+});
+
 test('Claude and OpenAI: rate limits, spend limits, overload and auth are classified', () => {
   const headers = new Headers({ 'retry-after': '21' });
   assert.deepEqual(

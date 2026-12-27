@@ -10,7 +10,7 @@ import type { AiEngineId, AiLimitDimension } from '../src/core/aiRun.ts';
  */
 
 export type UpstreamFailureKind =
-  | 'rate_limited' // 429：换池内下一个模型 / 下一个引擎
+  | 'rate_limited' // 429（余额用尽时是 402）：换池内下一个模型 / 下一个引擎
   | 'overloaded' // 503 / 529 / 500：稍等重试
   | 'network' // 连接失败 / 超时
   | 'unavailable' // 模型不存在或已下线：换下一个
@@ -18,10 +18,21 @@ export type UpstreamFailureKind =
   | 'blocked' // 没有发出请求：本站自己的额度保护（所有者 Key 每日熔断等）
   | 'fatal'; // 其余（请求本身有问题、输出无法解析等）：不重试
 
+/**
+ * Gemini 的余额 / 消费上限具体是哪一种（该去哪里处理、换哪种 Key 才有用都不同）：
+ * - prepay：结算账号的预付余额用尽。同一结算账号下所有项目的 Key 同时停用。
+ *   Google 从 2026-09-18 起用 HTTP 402 返回它（之前是 429），`status` 仍是 RESOURCE_EXHAUSTED。
+ * - project_cap：项目自己设的每月消费上限（429）。
+ * - account_cap：结算账号所在层级的每月消费上限（429）。
+ */
+export type GeminiSpendScope = 'prepay' | 'project_cap' | 'account_cap';
+
 export interface UpstreamFailure {
   kind: UpstreamFailureKind;
   status?: number;
   dimension?: AiLimitDimension;
+  /** 只在 Gemini 的 dimension 为 spend、且能从错误里认出是哪一种时才有 */
+  spendScope?: GeminiSpendScope;
   /** 供应商给出的等待时间（RetryInfo / Retry-After） */
   retryAfterMs?: number;
   /** Google 的 quotaId，如 GenerateRequestsPerMinutePerProjectPerModel-FreeTier；只用于日志 */
@@ -108,13 +119,28 @@ const DIMENSION_RANK: Readonly<Record<AiLimitDimension, number>> = {
   no_quota: 4,
 };
 
-const SPEND_PATTERN = /prepay|credit balance|credits? (are|is|have been) (depleted|exhausted)|spend(ing)?[ -](limit|cap)/i;
+const PREPAY_PATTERN = /prepay|credit balance|credits? (are|is|have been) (depleted|exhausted)/i;
+const SPEND_CAP_PATTERN = /spend(ing)?[ -](limit|cap)/i;
+
+/** Gemini 用 402 / `payment_required`（Interactions 接口的 code）报告预付余额用尽 */
+function isGeminiPaymentRequired(status: number | undefined, body: AnyRecord | null): boolean {
+  return status === 402 || body?.code === 'payment_required';
+}
+
+function geminiSpendScope(message: string): GeminiSpendScope | undefined {
+  if (PREPAY_PATTERN.test(message)) return 'prepay';
+  // “Your project / Your billing account has exceeded its monthly spending cap.”
+  const owner = message.match(/\b(project|billing account)\b[^.]*?\bspend(?:ing)?[ -](?:limit|cap)/i)?.[1];
+  if (!owner) return undefined;
+  return /project/i.test(owner) ? 'project_cap' : 'account_cap';
+}
 
 function describeGoogle429(err: unknown, body: AnyRecord | null, now: number): Omit<UpstreamFailure, 'kind' | 'status'> {
   const message = String(body?.message ?? (err as Error)?.message ?? '');
   const details = Array.isArray(body?.details) ? (body.details as unknown[]).map(asRecord) : [];
 
   let dimension: AiLimitDimension = 'unknown';
+  let spendScope: GeminiSpendScope | undefined;
   let quotaId: string | undefined;
   for (const detail of details) {
     const violations = Array.isArray(detail?.violations) ? (detail.violations as unknown[]).map(asRecord) : [];
@@ -130,8 +156,10 @@ function describeGoogle429(err: unknown, body: AnyRecord | null, now: number): O
   }
   if (!quotaId) {
     if (/\blimit: 0\b/.test(message)) dimension = 'no_quota';
-    else if (SPEND_PATTERN.test(message)) dimension = 'spend';
-    else if (/PerDay|per day/i.test(message)) dimension = 'rpd';
+    else if (PREPAY_PATTERN.test(message) || SPEND_CAP_PATTERN.test(message)) {
+      dimension = 'spend';
+      spendScope = geminiSpendScope(message);
+    } else if (/PerDay|per day/i.test(message) || body?.code === 'quota_exceeded') dimension = 'rpd';
     else if (/tokens? per minute/i.test(message)) dimension = 'tpm';
     else if (/requests? per minute|PerMinute/i.test(message)) dimension = 'rpm';
   }
@@ -140,7 +168,7 @@ function describeGoogle429(err: unknown, body: AnyRecord | null, now: number): O
   const inMessage = message.match(/retry in (\d+(?:\.\d+)?m?s)/i)?.[1];
   const retryAfterMs =
     parseDurationMs(retryInfo?.retryDelay) ?? parseDurationMs(inMessage) ?? headerRetryAfterMs(err, now);
-  return { dimension, quotaId, retryAfterMs };
+  return { dimension, ...(spendScope ? { spendScope } : {}), quotaId, retryAfterMs };
 }
 
 function openAiDimension(body: AnyRecord | null): AiLimitDimension {
@@ -188,6 +216,9 @@ export function describeUpstreamFailure(
 
   if (engine === 'claude' && isClaudeSpendError(status, body)) {
     return { kind: 'rate_limited', status, dimension: 'spend' };
+  }
+  if (engine === 'gemini' && isGeminiPaymentRequired(status, body)) {
+    return { kind: 'rate_limited', status: 402, dimension: 'spend', spendScope: 'prepay' };
   }
   if (status === 429 || body?.status === 'RESOURCE_EXHAUSTED' || message.includes('RESOURCE_EXHAUSTED')) {
     if (engine === 'gemini') return { kind: 'rate_limited', status: 429, ...describeGoogle429(err, body, now) };

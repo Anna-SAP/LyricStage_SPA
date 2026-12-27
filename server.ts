@@ -52,6 +52,7 @@ import {
   CooldownRegistry,
   PoolExhaustedError,
   buildLimitedError,
+  describeGeminiSpend,
   runModelPool,
   type LimitedMessageContext,
   type PoolCandidate,
@@ -272,6 +273,8 @@ async function trackAiCall<T>(
         errorKind: classifyError(err),
         // 429 时记下是哪一项限额（Google 的 quotaId 是固定的枚举名，不含用户内容）
         limit: failure.dimension,
+        spendScope: failure.spendScope,
+        httpStatus: failure.status,
         quotaId: failure.quotaId,
         retryAfterSec: failure.retryAfterMs ? Math.ceil(failure.retryAfterMs / 1000) : undefined,
         usage: kind,
@@ -924,6 +927,14 @@ function formatFriendlyAiError(
   }
   if (failure.kind === 'rate_limited') {
     // 模型调用的 429 由模型池处理；走到这里的是上传音频文件之类的辅助请求
+    if (failure.dimension === 'spend') {
+      const spend = describeGeminiSpend(failure.spendScope, { geminiKeyKind: kind, byokAllowed: BYOK_ALLOWED });
+      return {
+        status: 429,
+        code: 'UPSTREAM_RATE_LIMITED',
+        message: `Google 拒绝了这次请求：${spend.reason}。建议：${spend.advice.join('；或')}。`,
+      };
+    }
     const wait = failure.retryAfterMs ? formatRetryAfter(failure.retryAfterMs / 1000) : '1 分钟左右';
     return {
       status: 429,
