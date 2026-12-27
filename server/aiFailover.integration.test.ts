@@ -392,7 +392,7 @@ test('align and transcribe: Gemini model pool failover', async (t) => {
     const audioId = await uploadAudio(app.base, 21);
     const { json } = await startAlign(app.base, audioId, geminiKey(21));
     const done = await waitForJob(app.base, json.jobId);
-    assert.equal(done.status, 'error');
+    assert.equal(done.status, 'failed');
     assert.deepEqual(up.models(), [HYDROGEN]);
     assert.match(done.error, /你在「AI 访问」里填的 Gemini Key 所属结算账号的预付余额已用尽.*aistudio\.google\.com\/billing/);
     assert.doesNotMatch(done.error, /限流/);
