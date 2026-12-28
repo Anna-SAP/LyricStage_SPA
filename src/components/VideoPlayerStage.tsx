@@ -54,6 +54,7 @@ import {
 } from '../core/titleCard';
 import { useLoadedImages } from '../hooks/useLoadedImages';
 import { useLyricTranslation, type TranslationApplyExtras } from '../hooks/useLyricTranslation';
+import { startFrameLoop } from '../renderer/frameLoop';
 import { renderLyricVideoFrame } from '../renderer/lyricVideoRenderer';
 import type {
   AlignedLine,
@@ -304,8 +305,6 @@ export function VideoPlayerStage({
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
-    let rafId = 0;
-
     const drawFrame = () => {
       const audio = audioRef.current;
       const t = audio && !audio.paused ? audio.currentTime : currentTimeRef.current;
@@ -347,20 +346,9 @@ export function VideoPlayerStage({
         backgroundVideoCover: videoCoverRef.current,
       });
       ctx.restore();
-
-      if (isPlaying) {
-        rafId = requestAnimationFrame(drawFrame);
-      }
     };
 
-    drawFrame();
-    if (isPlaying) {
-      rafId = requestAnimationFrame(drawFrame);
-    }
-
-    return () => {
-      if (rafId) cancelAnimationFrame(rafId);
-    };
+    return startFrameLoop(drawFrame, isPlaying);
   }, [project, peaks, duration, isPlaying, bgImageVersion, stageAspect, videoPosters, videoCover]);
 
   const togglePlay = async () => {
