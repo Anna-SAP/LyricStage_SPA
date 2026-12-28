@@ -14,6 +14,7 @@ import {
   VIDEO_COVER_CAPTURE_STEPS,
   VIDEO_COVER_HOLD_SEC,
   VIDEO_COVER_LONG_SIDE,
+  getCatchUpRateForDrift,
   getLoopedTimeDrift,
   getVideoAudioGain,
   getVideoCropWarning,
@@ -21,8 +22,9 @@ import {
   mixLoopedOverlayAudio,
   resolveVideoAudioMode,
   sanitizeVideoBackgroundForShare,
-  shouldResyncVideo,
-  getVideoCatchUpRate,
+  getVideoSeekLead,
+  planVideoFollow,
+  updateVideoSeekCost,
   updateBackgroundVideoFraming,
   buildVideoBackground,
   describeVideoBackground,
@@ -174,10 +176,10 @@ test('song time maps onto the video by looping; the song decides the length', ()
 test('drift is measured around the loop seam, so a wrap is not treated as a jump', () => {
   assert.ok(Math.abs(getLoopedTimeDrift(0.05, 7.95, 8) - 0.1) < 1e-9);
   assert.ok(Math.abs(getLoopedTimeDrift(7.95, 0.05, 8) + 0.1) < 1e-9);
-  assert.equal(shouldResyncVideo(0.05, 7.95, 8), false);
-  assert.equal(shouldResyncVideo(2, 2.2, 8), false);
-  assert.equal(shouldResyncVideo(2, 3, 8), true);
-  assert.equal(shouldResyncVideo(2, 2.5, 0), true);
+  assert.equal(planVideoFollow(getLoopedTimeDrift(0.05, 7.95, 8), 0).type, 'play');
+  assert.equal(planVideoFollow(getLoopedTimeDrift(2, 2.2, 8), 0).type, 'play');
+  assert.equal(planVideoFollow(getLoopedTimeDrift(2, 3, 8), 0).type, 'seek');
+  assert.equal(planVideoFollow(getLoopedTimeDrift(2, 2.5, 0), 0).type, 'seek');
 });
 
 test('crop warning follows the image rule: cover only, per aspect, above the threshold', () => {
@@ -480,15 +482,15 @@ test('labels', () => {
 
 test('small drift is corrected by nudging playback speed, never by more than 8%', () => {
   // 对齐：不动
-  assert.equal(getVideoCatchUpRate(1.0, 1.01, 6), 1);
+  assert.equal(getCatchUpRateForDrift(getLoopedTimeDrift(1.0, 1.01, 6)), 1);
   // 视频落后 0.1 秒：略快；超前 0.1 秒：略慢
-  assert.equal(getVideoCatchUpRate(1.0, 1.1, 6), 1.05);
-  assert.equal(getVideoCatchUpRate(1.1, 1.0, 6), 0.95);
+  assert.equal(getCatchUpRateForDrift(getLoopedTimeDrift(1.0, 1.1, 6)), 1.05);
+  assert.equal(getCatchUpRateForDrift(getLoopedTimeDrift(1.1, 1.0, 6)), 0.95);
   // 跨过循环点也按最短的一侧算：视频在 5.95、应在 0.05 → 落后 0.1 秒
-  assert.equal(getVideoCatchUpRate(5.95, 0.05, 6), 1.05);
-  // 偏差再大也只调 8%（更大的偏差由 shouldResyncVideo 触发 seek）
-  assert.equal(getVideoCatchUpRate(0, 0.29, 6), 1.08);
-  assert.equal(getVideoCatchUpRate(0.29, 0, 6), 0.92);
+  assert.equal(getCatchUpRateForDrift(getLoopedTimeDrift(5.95, 0.05, 6)), 1.05);
+  // 偏差再大也只调 8%（更大的偏差由 planVideoFollow 处理）
+  assert.equal(getCatchUpRateForDrift(getLoopedTimeDrift(0, 0.29, 6)), 1.08);
+  assert.equal(getCatchUpRateForDrift(getLoopedTimeDrift(0.29, 0, 6)), 0.92);
 });
 
 // ---------------------------------------------------------------------------
@@ -669,4 +671,26 @@ test('crop warning looks at what is left after the user’s own crop', () => {
   const cropped = patchBackgroundVideos(PLAYLIST, [ITEM.id], (item) => ({ ...item, crop: portraitStrip }));
   assert.equal(getVideoCropWarning(cropped, '9:16'), null);
   assert.deepEqual(getVideoCropWarning(cropped, '16:9')?.itemIds, [ITEM.id]);
+});
+
+test('following the song: slow-seeking files are chased or waited for, not seeked over and over', () => {
+  // 小偏差：与以前一样只微调速度
+  assert.deepEqual(planVideoFollow(0.01, 0), { type: 'play', rate: 1 });
+  assert.deepEqual(planVideoFollow(-0.1, 3), { type: 'play', rate: 1.05 });
+  // 落后超过阈值：seek 快的文件直接 seek；seek 比落后的时间还久的，加快播放追
+  assert.deepEqual(planVideoFollow(-0.5, 0.1), { type: 'seek' });
+  assert.deepEqual(planVideoFollow(-24, 0), { type: 'seek' });
+  assert.deepEqual(planVideoFollow(-1, 2.5), { type: 'play', rate: 1.25 });
+  assert.deepEqual(planVideoFollow(-3, 2.5), { type: 'seek' });
+  // 超前：等；超前太多（用户往回跳）才 seek
+  assert.deepEqual(planVideoFollow(0.8, 0), { type: 'hold' });
+  assert.deepEqual(planVideoFollow(0.1, 0, true), { type: 'hold' });
+  assert.deepEqual(planVideoFollow(0.1, 0, false), { type: 'play', rate: 0.95 });
+  assert.deepEqual(planVideoFollow(30, 2.5), { type: 'seek' });
+  // 提前量盖得住实测的耗时，估计值会随更快的 seek 慢慢降下来
+  assert.ok(getVideoSeekLead(2.5) > 2.5);
+  assert.ok(getVideoSeekLead(100) <= 8);
+  assert.equal(updateVideoSeekCost(0, 2), 2);
+  assert.equal(updateVideoSeekCost(2, 0.5), 1.4);
+  assert.equal(updateVideoSeekCost(1, 3), 3);
 });

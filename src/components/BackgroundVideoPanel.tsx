@@ -55,6 +55,7 @@ import type {
 } from '../types/lyricVideo';
 import { getBackgroundVideo, registerBackgroundVideoBlob } from '../video/backgroundVideoStore';
 import { probeVideoBlob, UnsupportedVideoError, type VideoProbeResult } from '../video/probeVideo';
+import { addWebmSeekIndex } from '../video/webmIndex';
 import { BackgroundFramingEditor, FIT_MODE_OPTIONS, getFramedImageStyle } from './BackgroundFramingEditor';
 import { VideoCoverPicker } from './VideoCoverPicker';
 import { VideoCropEditor } from './VideoCropEditor';
@@ -215,6 +216,16 @@ export function BackgroundVideoPanel({
     progressPrefix: string,
   ): Promise<PreparedVideo> => {
     const { fromUrl } = source;
+    // 浏览器录出来的 WebM 没有 seek 索引：先补上，否则拖动后画面会停很久才跟上。已在服务器上有一份的不改
+    const indexed = source.serverVideoId ? source.blob : await addWebmSeekIndex(source.blob);
+    if (indexed !== source.blob) {
+      try {
+        const probe = await probeVideoBlob(indexed);
+        return { blob: indexed, probe, fileName: source.fileName, transcoded: false };
+      } catch {
+        // 补过索引的反而放不了：下面照原文件处理
+      }
+    }
     try {
       const probe = await probeVideoBlob(source.blob);
       return { blob: source.blob, probe, fileName: source.fileName, serverVideoId: source.serverVideoId, transcoded: false };

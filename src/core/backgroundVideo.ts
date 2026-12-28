@@ -26,7 +26,7 @@ export const DEFAULT_VIDEO_AUDIO_REDUCTION_PERCENT = 0;
 export const DEFAULT_VIDEO_SCRIM_OPACITY = 0.48;
 export const MAX_VIDEO_SCRIM_OPACITY = 0.85;
 export const MAX_VIDEO_BLUR_PX = 16;
-/** 预览里视频与歌曲时间相差超过这个秒数才重新对时，避免每帧 seek 造成卡顿 */
+/** 预览里视频与歌曲时间相差在这个秒数以内只微调速度；超过才等 / 追 / seek（见 planVideoFollow） */
 export const VIDEO_RESYNC_THRESHOLD_SEC = 0.3;
 /** 分享数据里封面帧 dataUrl 的长度上限（字符），超过就不随分享保存 */
 export const MAX_SHARED_POSTER_CHARS = 400_000;
@@ -276,29 +276,77 @@ export function getLoopedTimeDrift(actual: number, expected: number, videoDurati
   return wrapped;
 }
 
-export function shouldResyncVideo(
-  actual: number,
-  expected: number,
-  videoDuration: number,
-  threshold = VIDEO_RESYNC_THRESHOLD_SEC,
-): boolean {
-  return Math.abs(getLoopedTimeDrift(actual, expected, videoDuration)) > threshold;
-}
-
 /**
- * 小偏差用微调播放速度的方式追平（不 seek，画面与原音都不会顿一下）：
+ * 小偏差（秒，画面 − 歌曲）用微调播放速度的方式追平（不 seek，画面与原音都不会顿一下）：
  * 偏差在 ±0.02 秒内返回 1；落后则略快、超前则略慢，幅度与偏差成正比，最多 ±8%。
- * 偏差超过 shouldResyncVideo 的阈值时由调用方直接 seek。
+ * 偏差超过 VIDEO_RESYNC_THRESHOLD_SEC 时怎么办见 planVideoFollow。
  */
-export function getVideoCatchUpRate(actual: number, expected: number, videoDuration: number): number {
-  return getCatchUpRateForDrift(getLoopedTimeDrift(actual, expected, videoDuration));
-}
-
-/** 同上，直接给偏差（秒，实际 − 应该）：播放列表里的每一条自己不循环，偏差不用绕回。 */
 export function getCatchUpRateForDrift(drift: number): number {
   if (!Number.isFinite(drift) || Math.abs(drift) <= 0.02) return 1;
   const rate = 1 - Math.max(-0.08, Math.min(0.08, drift * 0.5));
   return Math.round(rate * 1000) / 1000;
+}
+
+/** 画面落后、又不值得 seek 时，加快播放追赶的最大幅度（25%） */
+export const VIDEO_CHASE_MAX_SPEEDUP = 0.25;
+/** 还没量过 seek 耗时的文件，画面超前不多于这么多秒时停下来等歌曲，不往回 seek */
+export const VIDEO_HOLD_DEFAULT_SEC = 1.5;
+/** 还没量过这个文件 seek 要多久时，先按这么久估（秒） */
+export const VIDEO_SEEK_LEAD_DEFAULT_SEC = 0.15;
+/** seek 提前量的上限（秒） */
+export const VIDEO_SEEK_LEAD_MAX_SEC = 8;
+
+/**
+ * 播放中 seek 的提前量（秒）。seek 要花时间，这段时间里歌曲照常往前走：跳到“现在”的位置，
+ * 跳完时已经落后了。所以跳到“跳完那一刻歌曲会走到的位置”，略微多给一点，早到了就停下来等。
+ */
+export function getVideoSeekLead(seekCostSec: number): number {
+  if (!Number.isFinite(seekCostSec) || seekCostSec <= 0) return VIDEO_SEEK_LEAD_DEFAULT_SEC;
+  return Math.min(VIDEO_SEEK_LEAD_MAX_SEC, seekCostSec * 1.2 + 0.05);
+}
+
+/**
+ * 记下这一次 seek 的耗时。同一个文件每次 seek 的耗时差很多（取决于目标离前一个关键帧多远），
+ * 取“这一次”与“以前的估计打折”里较大的那个：宁可早到，不可落后。
+ */
+export function updateVideoSeekCost(previousSec: number, measuredSec: number): number {
+  const previous = safeDuration(previousSec);
+  const measured = safeDuration(measuredSec);
+  return Math.max(measured, previous * 0.7);
+}
+
+export type VideoFollowAction =
+  /** 跳到 expected 之后 getVideoSeekLead 秒 */
+  | { type: 'seek' }
+  /** 停在当前这一帧，等歌曲追上来 */
+  | { type: 'hold' }
+  /** 按这个速度继续播 */
+  | { type: 'play'; rate: number };
+
+/**
+ * 歌曲在播时，画面该怎么跟上（drift = 画面 − 歌曲，秒；seekCostSec = 这个文件实测的 seek 耗时，0 = 没量过）。
+ *
+ * 只看偏差、超过阈值就 seek 是不够的：seek 比阈值还慢的文件（关键帧稀疏、没有索引的录屏 WebM，网络慢的
+ * 分享页），每次跳完都又落后超过阈值，于是一直在 seek、一帧也画不出来——画面看上去停在首帧。
+ * - 偏差在阈值内：微调速度（与以前相同）；
+ * - 超前（seek 的提前量给多了、歌曲起播慢了一拍）：停下来等，不往回 seek；
+ * - 落后，但还没落后到一次 seek 的耗时：加快播放追上去，画面一直在动；
+ * - 落后更多：seek（带提前量）。
+ */
+export function planVideoFollow(drift: number, seekCostSec: number, holding = false): VideoFollowAction {
+  if (!Number.isFinite(drift)) return { type: 'seek' };
+  const cost = safeDuration(seekCostSec);
+  if (drift > VIDEO_RESYNC_THRESHOLD_SEC || (holding && drift > 0.02)) {
+    // 等的时间明显比再 seek 一次还长（用户往回跳了一大段）才往回 seek
+    const holdLimit = cost > 0 ? cost * 1.8 + VIDEO_RESYNC_THRESHOLD_SEC : VIDEO_HOLD_DEFAULT_SEC;
+    return drift <= holdLimit ? { type: 'hold' } : { type: 'seek' };
+  }
+  const behind = -drift;
+  if (behind > VIDEO_RESYNC_THRESHOLD_SEC) {
+    if (behind >= cost) return { type: 'seek' };
+    return { type: 'play', rate: 1 + Math.min(VIDEO_CHASE_MAX_SPEEDUP, Math.round(behind * 500) / 1000) };
+  }
+  return { type: 'play', rate: getCatchUpRateForDrift(drift) };
 }
 
 export interface VideoCropWarning {

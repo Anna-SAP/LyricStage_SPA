@@ -8,10 +8,11 @@
  * （`frames()` 交给 `renderLyricVideoFrame` 的 `backgroundVideoFrames`）。
  */
 import {
-  getCatchUpRateForDrift,
-  getVideoCatchUpRate,
+  getLoopedTimeDrift,
+  getVideoSeekLead,
   mapSongTimeToVideoTime,
-  shouldResyncVideo,
+  planVideoFollow,
+  updateVideoSeekCost,
   VIDEO_RESYNC_THRESHOLD_SEC,
 } from '../core/backgroundVideo';
 import {
@@ -38,7 +39,19 @@ interface Slot {
   forcedMute: boolean;
   /** 加载失败（文件失效 / 解不了） */
   failed: boolean;
+  /** 本播放器发起、还没完成的 seek 的开始时刻（毫秒）；没有时为 null */
+  seekStartedAt: number | null;
+  /** 这个文件实测的 seek 耗时（秒）；0 = 还没量过 */
+  seekCost: number;
+  /** 画面超前，正停着等歌曲追上来 */
+  holding: boolean;
+  /** seek 之前正显示的那一帧：seek 期间 <video> 画不出东西，用它顶着 */
+  still: HTMLCanvasElement | null;
+  stillValid: boolean;
 }
+
+/** seek 期间顶着的那一帧的长边上限（像素），与导出分辨率 1280×720 / 720×1280 对应 */
+const STILL_LONG_SIDE = 1280;
 
 export interface VideoPlaylistPlayerOptions {
   /** 把两个 <video> 挂到这个节点下（不显示）；不给则不进文档 */
@@ -76,23 +89,76 @@ export class VideoPlaylistPlayer {
     el.dataset.testid = 'background-video-source';
     el.dataset.slot = String(index);
     el.style.cssText = HIDDEN_STYLE;
-    const slot: Slot = { el, key: null, forcedMute: false, failed: false };
+    const slot: Slot = {
+      el,
+      key: null,
+      forcedMute: false,
+      failed: false,
+      seekStartedAt: null,
+      seekCost: 0,
+      holding: false,
+      still: null,
+      stillValid: false,
+    };
     const onReady = () => {
       if (!this.disposed) this.options.onFrameReady?.();
     };
     const onError = () => {
       if (slot.key !== null) slot.failed = true;
     };
+    const onSeeked = () => {
+      if (slot.seekStartedAt !== null && !el.seeking) {
+        slot.seekCost = updateVideoSeekCost(slot.seekCost, (this.now() - slot.seekStartedAt) / 1000);
+        slot.seekStartedAt = null;
+      }
+      onReady();
+    };
     el.addEventListener('loadeddata', onReady);
-    el.addEventListener('seeked', onReady);
+    el.addEventListener('seeked', onSeeked);
     el.addEventListener('error', onError);
     this.listeners.push(() => {
       el.removeEventListener('loadeddata', onReady);
-      el.removeEventListener('seeked', onReady);
+      el.removeEventListener('seeked', onSeeked);
       el.removeEventListener('error', onError);
     });
     this.options.host?.appendChild(el);
     return slot;
+  }
+
+  private now(): number {
+    return performance.now();
+  }
+
+  /** 把 <video> 正显示的那一帧存下来，seek 期间代替它出画面。取不到时保留上一次的。 */
+  private keepStill(slot: Slot): void {
+    const { el } = slot;
+    if (el.readyState < 2 || !(el.videoWidth > 0) || !(el.videoHeight > 0)) return;
+    try {
+      const canvas = slot.still ?? document.createElement('canvas');
+      const scale = Math.min(1, STILL_LONG_SIDE / Math.max(el.videoWidth, el.videoHeight));
+      const width = Math.max(2, Math.round(el.videoWidth * scale));
+      const height = Math.max(2, Math.round(el.videoHeight * scale));
+      if (canvas.width !== width) canvas.width = width;
+      if (canvas.height !== height) canvas.height = height;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+      ctx.drawImage(el, 0, 0, width, height);
+      slot.still = canvas;
+      slot.stillValid = true;
+    } catch {
+      // 取不到就算了：seek 期间退回首帧小图
+    }
+  }
+
+  private seek(slot: Slot, time: number): void {
+    this.keepStill(slot);
+    try {
+      slot.el.currentTime = time;
+      slot.seekStartedAt = this.now();
+      slot.holding = false;
+    } catch {
+      // 还不能 seek：下一帧再试
+    }
   }
 
   /**
@@ -131,6 +197,10 @@ export class VideoPlaylistPlayer {
     slot.key = key;
     slot.forcedMute = false;
     slot.failed = false;
+    slot.seekStartedAt = null;
+    slot.seekCost = 0;
+    slot.holding = false;
+    slot.stillValid = false;
     const url = key === null ? null : (this.items.find((item) => item.key === key)?.url ?? null);
     const el = slot.el;
     try {
@@ -175,7 +245,7 @@ export class VideoPlaylistPlayer {
   /**
    * 让画面对上歌曲时间。
    * - playing：歌曲在播 → 当前这一条跟着播；否则停在该显示的那一帧上。
-   * - force：无条件对时（seek / 暂停时）；否则偏差超过阈值才 seek，小偏差靠微调播放速度追平。
+   * - force：停着时精确对到那一帧（拖进度条 / 暂停）。歌曲在播时怎么追由 `planVideoFollow` 决定，与 force 无关。
    * - userGesture：这次调用来自用户的点击（播放按钮）：之前被浏览器临时静音的原音在这里恢复。
    */
   sync(songTime: number, mode: { playing: boolean; force?: boolean; userGesture?: boolean }): void {
@@ -228,36 +298,38 @@ export class VideoPlaylistPlayer {
     if (el.currentSrc && el.readyState >= 1 && !el.seeking) {
       const elementDuration = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : 0;
       let expected: number;
-      let needsSeek: boolean;
-      let rate = 1;
+      let drift: number;
+      /** 歌曲再走 lead 秒时该显示的位置 */
+      let ahead: (lead: number) => number;
       if (single) {
         // 循环点以浏览器实际读到的时长为准（<video loop> 就是在那里回到开头的），读不到时用项目里记录的时长
         const loopLength = elementDuration || this.durations[pos.index] || 0;
         if (loopLength <= 0) return;
         expected = mapSongTimeToVideoTime(songTime, loopLength);
-        needsSeek = force
-          ? Math.abs(el.currentTime - expected) > 0.04
-          : shouldResyncVideo(el.currentTime, expected, loopLength);
-        if (!force && !needsSeek) rate = getVideoCatchUpRate(el.currentTime, expected, loopLength);
+        drift = getLoopedTimeDrift(el.currentTime, expected, loopLength);
+        ahead = (lead) => mapSongTimeToVideoTime(songTime + lead, loopLength);
       } else {
         // 多条：时间线用项目里记录的各条时长（三处一致）；这一条实际略短时停在它的最后一帧上等切换
-        expected = elementDuration ? Math.min(pos.videoTime, Math.max(0, elementDuration - 0.02)) : pos.videoTime;
-        const drift = el.currentTime - expected;
-        needsSeek = Math.abs(drift) > (force ? 0.04 : VIDEO_RESYNC_THRESHOLD_SEC);
-        if (!force && !needsSeek) rate = getCatchUpRateForDrift(drift);
+        const last = elementDuration ? Math.max(0, elementDuration - 0.02) : Number.POSITIVE_INFINITY;
+        expected = Math.min(pos.videoTime, last);
+        drift = el.currentTime - expected;
+        ahead = (lead) => Math.min(pos.videoTime + lead, last);
       }
-      if (needsSeek) {
-        try {
-          el.currentTime = expected;
-        } catch {
-          // 还不能 seek：下一帧再试
-        }
+      let rate = 1;
+      if (!mode.playing) {
+        // 停着：精确停在该显示的那一帧上
+        active.holding = false;
+        if (Math.abs(el.currentTime - expected) > (force ? 0.04 : VIDEO_RESYNC_THRESHOLD_SEC)) this.seek(active, expected);
+      } else {
+        const action = planVideoFollow(drift, active.seekCost, active.holding);
+        active.holding = action.type === 'hold';
+        if (action.type === 'seek') this.seek(active, ahead(getVideoSeekLead(active.seekCost)));
+        else if (action.type === 'play') rate = action.rate;
       }
-      if (!mode.playing) rate = 1;
       if (Math.abs(el.playbackRate - rate) > 0.004) el.playbackRate = rate;
     }
 
-    if (mode.playing) {
+    if (mode.playing && !active.holding) {
       // 已经播到这一条的结尾（多条时不循环）：停在最后一帧，不要从头再来
       if (el.paused && !(el.ended && !single)) this.play(active);
     } else if (!el.paused) {
@@ -289,7 +361,9 @@ export class VideoPlaylistPlayer {
       list[this.standbyIndex] = standby.el;
     }
     if (this.activeIndex >= 0 && this.activeIndex < list.length && active.key !== null) {
-      list[this.activeIndex] = active.el;
+      // seek 期间 <video> 没有可画的帧：继续显示 seek 之前的那一帧，不闪回首帧小图
+      const drawable = active.el.readyState >= 2 && active.el.videoWidth > 0;
+      list[this.activeIndex] = !drawable && active.stillValid && active.still ? active.still : active.el;
     }
     return list;
   }
@@ -334,6 +408,8 @@ export class VideoPlaylistPlayer {
       el.load();
       el.remove();
       slot.key = null;
+      slot.still = null;
+      slot.stillValid = false;
     }
     this.items = [];
     this.durations = [];
