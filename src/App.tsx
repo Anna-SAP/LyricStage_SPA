@@ -9,10 +9,12 @@ import {
   type PublicServerConfig,
 } from './api/aiAccess';
 import { requestAlignment, safeParseApiJson } from './api/alignApi';
+import { alignWithReuse, findSavedAlignment } from './api/alignWithReuse';
 import { uploadBackgroundVideo, VideoApiError } from './api/backgroundVideoApi';
 import { blobToBase64, decodeAudioSummary } from './audio/audioUtils';
 import { AiAccessDialog } from './components/AiAccessDialog';
 import { buildSampleProject } from './audio/sampleSong';
+import { SavedAlignmentNotice } from './components/SavedAlignmentNotice';
 import { TopBar } from './components/TopBar';
 import { UploadStage } from './components/UploadStage';
 import { applyAlignmentResponse } from './core/alignment';
@@ -25,6 +27,13 @@ import {
 import { getVideoShareUsage } from './core/backgroundVideoPlaylist';
 import { readLyricColor } from './core/lyricColor';
 import { normalizeLyricPosition } from './core/lyricPosition';
+import {
+  applyTimingEdits,
+  extractTimingEdits,
+  mergeRealignedProject,
+  restoreBaseTiming,
+  type SavedAlignment,
+} from './core/savedAlignment';
 import { estimateSharePayload } from './core/shareLimits';
 import { buildSharePayload } from './core/sharePayload';
 import { getEffectiveTitleTranslation, normalizeTitleTranslation } from './core/songTitle';
@@ -36,7 +45,8 @@ import {
 } from './core/lyrics';
 import type { AudioExportResult } from './export/audioMp3Exporter';
 import type { VideoExportResult } from './export/videoExporter';
-import type { LyricVideoProject } from './types/lyricVideo';
+import { alignmentStore, keepStorageIfQuiet } from './storage/alignmentStore';
+import type { AlignedLine, LyricVideoProject } from './types/lyricVideo';
 import {
   getBackgroundVideo,
   loadBackgroundVideoBlob,
@@ -75,6 +85,17 @@ interface AudioFileState {
   serverAudioId?: string;
 }
 
+/** 当前项目用的是哪一份保存的对齐结果：手动微调要写回那一份 */
+interface AlignmentSession {
+  saved: SavedAlignment;
+  /** 只认这个项目（换成示例、分享或重新生成后不再写回） */
+  projectCreatedAt: string;
+  /** 没有微调过的自动对齐时间轴 */
+  baseLines: AlignedLine[];
+  /** 已经写回的微调，避免没变也写 */
+  savedEdits: string;
+}
+
 export default function App() {
   const [mode, setMode] = useState<'create' | 'player' | 'share'>('create');
 
@@ -93,11 +114,19 @@ export default function App() {
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   /** 对齐 / 听写时发生过模型降级：进入播放页后提示一次 */
   const [aiSwitchNotice, setAiSwitchNotice] = useState<string | null>(null);
+  /** 这次直接用了保存的对齐结果：播放页提示，并可重新对齐 */
+  const [reusedAlignment, setReusedAlignment] = useState<SavedAlignment | null>(null);
+  const [realignError, setRealignError] = useState<string | null>(null);
+  /** 制作台当前选的歌曲 + 歌词已有保存的结果 */
+  const [availableAlignment, setAvailableAlignment] = useState<SavedAlignment | null>(null);
+  const alignmentSessionRef = useRef<AlignmentSession | null>(null);
   /** 正在生成：按钮禁用要等下一次渲染，用 ref 挡住同一瞬间的连点 */
   const generatingRef = useRef(false);
 
   // Active loaded project
   const [project, setProject] = useState<LyricVideoProject | null>(null);
+  const projectRef = useRef(project);
+  projectRef.current = project;
   const [activeAudioUrl, setActiveAudioUrl] = useState<string | null>(null);
   const [activeAudioBlob, setActiveAudioBlob] = useState<Blob | null>(null);
   const [activeAudioBuffer, setActiveAudioBuffer] = useState<AudioBuffer | null>(null);
@@ -196,9 +225,40 @@ export default function App() {
     }
   }, [currentVideoIdsKey]);
 
+  // 「微调时间轴」改过的时间跟着对齐结果一起保存：每次改动立即写回，改回原样就清掉
+  useEffect(() => {
+    const session = alignmentSessionRef.current;
+    if (!project || !session || project.createdAt !== session.projectCreatedAt) return;
+    const edits = extractTimingEdits(session.baseLines, project.lines, project.timingOffset);
+    const serialized = JSON.stringify(edits);
+    if (serialized === session.savedEdits) return;
+    session.savedEdits = serialized;
+    void alignmentStore.saveTimingEdits(session.saved.key, session.saved.savedAt, edits);
+  }, [project]);
+
+  // 制作台：选好歌曲与歌词就查有没有保存过的结果，生成之前先告诉用户这次要不要花 tokens
+  const selectedAudioBlob = audioFileState?.blob;
+  const selectedLyrics = lyricFile?.rawText.trim() ? lyricFile.rawText : null;
+  useEffect(() => {
+    setAvailableAlignment(null);
+    if (mode !== 'create' || !selectedAudioBlob) return;
+    let cancelled = false;
+    void findSavedAlignment(
+      alignmentStore,
+      selectedAudioBlob,
+      selectedLyrics === null ? null : parseLyrics(selectedLyrics),
+    ).then((found) => {
+      if (!cancelled) setAvailableAlignment(found);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [mode, selectedAudioBlob, selectedLyrics]);
+
   const handleLoadSample = useCallback(async () => {
     setErrorMessage(null);
     setAiSwitchNotice(null);
+    setReusedAlignment(null);
     setShareUrl(null);
     setShareError(null);
     setSunoCoverDataUrl(null);
@@ -494,22 +554,27 @@ export default function App() {
     }
   };
 
-  const handleGenerate = async () => {
+  /**
+   * - reuse：有保存的结果就直接用，没有才调用模型
+   * - fresh：制作台里用户要求不用保存的结果，重新对齐
+   * - realign：播放页里对当前作品重新对齐，保留背景、歌词位置、颜色等设置
+   */
+  const handleGenerate = async (generation: 'reuse' | 'fresh' | 'realign' = 'reuse') => {
     if (!audioFileState || generatingRef.current) return;
     generatingRef.current = true;
     try {
-      await generateLyricVideo(audioFileState);
+      await generateLyricVideo(audioFileState, generation);
     } finally {
       generatingRef.current = false;
     }
   };
 
-  const generateLyricVideo = async (audioFileState: AudioFileState) => {
-    setErrorMessage(null);
-    setAiSwitchNotice(null);
-    setShareUrl(null);
-    setShareError(null);
-
+  /** 真正调用模型的对齐；只有走到这里才需要 AI 凭证、才上传音频、才消耗 tokens */
+  const runModelAlignment = async (
+    audioFileState: AudioFileState,
+    indexedLyrics: ReturnType<typeof buildIndexedLyricsPromptPayload>,
+    hasUserLyrics: boolean,
+  ) => {
     // 额度保护预检：在上传音频之前就提示缺少凭证 / 超出时长上限
     const cfg = serverConfig ?? (await fetchServerConfig());
     if (!hasUsableAiAccess(cfg)) {
@@ -518,15 +583,44 @@ export default function App() {
           ? '生成歌词视频需要调用 AI：请先在右上角「AI 访问」中填写邀请码，或使用你自己的 Gemini API Key。'
           : '生成歌词视频需要调用 AI：请先在右上角「AI 访问」中填写邀请码。'
         : '生成歌词视频需要调用 AI：请先在右上角「AI 访问」中填写你自己的 Gemini API Key。';
-      setErrorMessage(msg);
       requestAiAccess(msg);
-      return;
+      throw new Error(msg);
     }
     if (cfg && audioFileState.duration > cfg.limits.maxAudioMinutes * 60) {
-      setErrorMessage(
+      throw new Error(
         `音频时长约 ${(audioFileState.duration / 60).toFixed(1)} 分钟，超过本站 AI 对齐上限 ${cfg.limits.maxAudioMinutes} 分钟，请截取后再试。`,
       );
-      return;
+    }
+
+    setGenerationStage(hasUserLyrics ? '正在解析原稿歌词结构...' : '正在准备音频以识别歌词...');
+    return requestAlignment({
+      request: {
+        mimeType: audioFileState.mimeType,
+        duration: audioFileState.duration,
+        indexedLyrics,
+        fileName: audioFileState.name,
+      },
+      getServerAudioId: (forceUpload) =>
+        ensureServerAudioId(
+          forceUpload ? { ...audioFileState, serverAudioId: undefined } : audioFileState,
+          setGenerationStage,
+        ),
+      onStage: setGenerationStage,
+      submitStage: hasUserLyrics ? '正在提交逐字人声对齐任务...' : '正在识别音频歌词并提交对齐任务...',
+    });
+  };
+
+  const generateLyricVideo = async (
+    audioFileState: AudioFileState,
+    generation: 'reuse' | 'fresh' | 'realign',
+  ) => {
+    setErrorMessage(null);
+    setRealignError(null);
+    setShareUrl(null);
+    setShareError(null);
+    if (generation !== 'realign') {
+      setAiSwitchNotice(null);
+      setReusedAlignment(null);
     }
 
     // 重新对齐同一首歌（音频没换）时，用户手动改过或关掉的情绪标签要保留
@@ -537,28 +631,24 @@ export default function App() {
 
     try {
       const hasUserLyrics = Boolean(lyricFile && lyricFile.rawText.trim());
-      const parsedUserLines = hasUserLyrics ? parseLyrics(lyricFile!.rawText) : [];
-      const indexedLyrics = hasUserLyrics ? buildIndexedLyricsPromptPayload(parsedUserLines) : [];
+      const parsedUserLines = hasUserLyrics ? parseLyrics(lyricFile!.rawText) : null;
 
-      setGenerationStage(
-        hasUserLyrics ? '正在解析原稿歌词结构...' : '正在准备音频以识别歌词...',
-      );
+      setGenerationStage('正在查找已保存的对齐结果...');
 
-      const { result: apiResult, switchNotice } = await requestAlignment({
-        request: {
-          mimeType: audioFileState.mimeType,
-          duration: audioFileState.duration,
-          indexedLyrics,
-          fileName: audioFileState.name,
-        },
-        getServerAudioId: (forceUpload) =>
-          ensureServerAudioId(
-            forceUpload ? { ...audioFileState, serverAudioId: undefined } : audioFileState,
-            setGenerationStage,
+      const alignment = await alignWithReuse({
+        store: alignmentStore,
+        audio: audioFileState.blob,
+        userLines: parsedUserLines,
+        forceFresh: generation !== 'reuse',
+        runModel: () =>
+          runModelAlignment(
+            audioFileState,
+            parsedUserLines ? buildIndexedLyricsPromptPayload(parsedUserLines) : [],
+            hasUserLyrics,
           ),
-        onStage: setGenerationStage,
-        submitStage: hasUserLyrics ? '正在提交逐字人声对齐任务...' : '正在识别音频歌词并提交对齐任务...',
       });
+      const { result: apiResult, saved } = alignment;
+      if (saved && !alignment.reused) void keepStorageIfQuiet();
 
       const effectiveRawLyrics = hasUserLyrics
         ? lyricFile!.rawText
@@ -567,16 +657,16 @@ export default function App() {
         throw new Error('未能从音频中识别出清晰歌词，请尝试上传 .txt 歌词文件。');
       }
 
-      const effectiveParsedLines = hasUserLyrics
-        ? parsedUserLines
-        : parseLyrics(effectiveRawLyrics);
       const effectiveSource = hasUserLyrics ? 'user' : apiResult.lyricsSource || 'auto';
 
-      const alignedLines = applyAlignmentResponse(
-        effectiveParsedLines,
+      const baseLines = applyAlignmentResponse(
+        alignment.parsedLines,
         apiResult.lines || [],
         audioFileState.duration,
       );
+      // 保存过的手动微调放回自动对齐的时间轴上（刚对齐出来的结果没有微调）
+      const timingEdits = saved?.timingEdits ?? null;
+      const alignedLines = applyTimingEdits(baseLines, timingEdits);
 
       const resolvedTitle =
         songTitle.trim() || apiResult.analysis?.songTitleGuess?.trim() || '未命名作品';
@@ -586,7 +676,7 @@ export default function App() {
         ? normalizeTitleTranslation(songTitleTranslation)
         : undefined;
 
-      const builtProject: LyricVideoProject = {
+      const newProject: LyricVideoProject = {
         title: resolvedTitle,
         titleTranslation: resolvedTitleTranslation,
         rawLyrics: effectiveRawLyrics,
@@ -594,7 +684,7 @@ export default function App() {
         duration: audioFileState.duration,
         lines: alignedLines,
         analysis: apiResult.analysis,
-        timingOffset: 0,
+        timingOffset: timingEdits?.offset ?? 0,
         lyricPosition: 'center',
         bilingualDisplayMode: resolveBilingualDisplayMode(
           'bilingual',
@@ -606,15 +696,37 @@ export default function App() {
         ...carryOverMoodLabelControls(realignedFrom),
         createdAt: new Date().toISOString(),
       };
+      // 播放页里重新对齐：只换时间轴与分析，其余设置取对齐结束时的最新状态
+      const current = projectRef.current;
+      const builtProject =
+        generation === 'realign' && current && current.createdAt === project?.createdAt
+          ? mergeRealignedProject(current, newProject)
+          : newProject;
+
+      alignmentSessionRef.current = saved
+        ? {
+            saved,
+            projectCreatedAt: builtProject.createdAt,
+            baseLines,
+            // 与下面 effect 的算法一致，刚载入时不会重复写一遍
+            savedEdits: JSON.stringify(
+              extractTimingEdits(baseLines, builtProject.lines, builtProject.timingOffset),
+            ),
+          }
+        : null;
 
       setManagedAudioBlob(audioFileState.blob);
       setActiveAudioBuffer(audioFileState.audioBuffer);
       setActivePeaks(audioFileState.peaks);
       setProject(builtProject);
-      setAiSwitchNotice(switchNotice);
+      setAiSwitchNotice([alignment.switchNotice, alignment.unsavedNotice].filter(Boolean).join('') || null);
+      setReusedAlignment(alignment.reused ? saved : null);
       setMode('player');
     } catch (err: unknown) {
-      setErrorMessage((err as Error)?.message || '生成歌词视频时发生错误，请重试。');
+      const message = (err as Error)?.message || '生成歌词视频时发生错误，请重试。';
+      // 重新对齐期间用户可能已经回到制作台：两处都记下，在哪一页就显示在哪一页
+      setErrorMessage(message);
+      if (generation === 'realign') setRealignError(message);
     } finally {
       setIsGenerating(false);
       setGenerationStage('');
@@ -890,12 +1002,20 @@ export default function App() {
     }
   };
 
+  /** 去掉手动微调，回到自动对齐的时间轴（不调用模型） */
+  const handleRestoreBaseTiming = () => {
+    const session = alignmentSessionRef.current;
+    if (!session || project?.createdAt !== session.projectCreatedAt) return;
+    setProject(restoreBaseTiming(project, session.baseLines));
+  };
+
   const handleGoCreate = () => {
     if (window.location.search.includes('share=')) {
       window.history.replaceState({}, '', '/');
     }
     setErrorMessage(null);
     setAiSwitchNotice(null);
+    setReusedAlignment(null);
     setShareUrl(null);
     setShareError(null);
     setMode('create');
@@ -911,6 +1031,14 @@ export default function App() {
       document.getElementById('sync-guide')?.scrollIntoView({ behavior: 'smooth' });
     }
   };
+
+  const alignmentSession = alignmentSessionRef.current;
+  const hasTimingEdits = Boolean(
+    project &&
+      alignmentSession &&
+      project.createdAt === alignmentSession.projectCreatedAt &&
+      extractTimingEdits(alignmentSession.baseLines, project.lines, project.timingOffset),
+  );
 
   return (
     <div className="min-h-screen bg-[#0A0A0C] text-[#F4F2ED]">
@@ -942,6 +1070,19 @@ export default function App() {
             </button>
           </div>
         </div>
+      )}
+
+      {mode === 'player' && reusedAlignment && project && (
+        <SavedAlignmentNotice
+          saved={reusedAlignment}
+          hasTimingEdits={hasTimingEdits}
+          isRealigning={isGenerating}
+          stage={generationStage}
+          error={realignError}
+          onRealign={() => void handleGenerate('realign')}
+          onRestoreTiming={handleRestoreBaseTiming}
+          onClose={() => setReusedAlignment(null)}
+        />
       )}
 
       {mode === 'create' && (
@@ -978,7 +1119,9 @@ export default function App() {
           onClearLyricFile={() => setLyricFile(null)}
           onSelectAudioFile={handleSelectAudioFile}
           onImportSuno={handleImportSuno}
-          onGenerate={handleGenerate}
+          savedAlignment={availableAlignment}
+          onGenerate={() => void handleGenerate('reuse')}
+          onRealign={() => void handleGenerate('fresh')}
           onExportMp3={handleExportStandaloneMp3}
           onLoadSample={handleLoadSample}
           onClearError={() => setErrorMessage(null)}

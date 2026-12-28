@@ -32,7 +32,8 @@ Express 服务端 (server.ts，Node 22)
 | `src/export/` | 浏览器端视频/MP3 导出 |
 | `src/video/` | 视频背景的浏览器端工具：会话内文件登记表（`videoId` → Blob / 分享地址）、探测（时长 / 尺寸 / 首帧 / 是否有音轨）、播放列表播放器（`videoPlaylistPlayer.ts`：两个 `<video>`，当前条 + 预载下一条）、导出取帧、原音解码与混音、给没有 seek 索引的 WebM 补索引（`webmIndex.ts`） |
 | `src/components/` | React 组件 |
-| `src/api/` | 前端调用服务端的封装（`aiAccess.ts`：AI 访问凭证、翻译引擎选择、`aiFetch`；`aiQueue.ts`：AI 串行队列与限流倒计时重试；`alignApi.ts`：提交对齐任务并轮询；`aiRunLog.ts`：最近的 AI 调用） |
+| `src/api/` | 前端调用服务端的封装（`aiAccess.ts`：AI 访问凭证、翻译引擎选择、`aiFetch`；`aiQueue.ts`：AI 串行队列与限流倒计时重试；`alignApi.ts`：提交对齐任务并轮询；`alignWithReuse.ts`：对齐的入口，先查保存的结果，没有才调用模型；`aiRunLog.ts`：最近的 AI 调用） |
+| `src/storage/` | 浏览器本地存储：`alignmentStore.ts` 把对齐结果存进 IndexedDB |
 | `src/hooks/` · `src/audio/` · `src/types/` | React hooks、音频工具与示例歌曲、类型 |
 | `test/fixtures/` | 测试夹具（歌词样例；`fake-yt-dlp.mjs` 是不联网的假 yt-dlp，链接导入的测试用它） |
 | `Dockerfile` · `fly.toml` · `deploy/` | 生产镜像（含 ffmpeg 与固定版本的 yt-dlp）；Fly.io 部署配置；容器入口（Volume 权限）、部署与自动回滚（`fly-deploy.sh`）、部署后健康检查、测试分享脚本 |
@@ -92,7 +93,13 @@ Express 服务端 (server.ts，Node 22)
 - 临时音频与临时视频：`$TEMP_DIR`（默认 `$DATA_DIR/temp`），6 小时清理；分片残留 1 小时清理。视频只在生成分享链接或需要服务器转码时才上传，预览与导出用浏览器里的本地文件。从链接导入的视频也先落在这里（下载用的工作目录 `ds_url_<jobId>/` 用完即删），浏览器取回后同样只用本地那一份。
 - 视频背景文件本身不进项目数据：项目里每条视频只有一个 `videoId`，文件登记在 `src/video/backgroundVideoStore.ts`（内存，刷新即失效，与项目本身一致）。
 - 用量账本（熔断计数）：`$DATA_DIR/state/`；链接导入的每日流量账本也在这里（`video-url-import.json`）。
-- 前端不使用 IndexedDB；访客自带的 Key（Gemini / Claude / OpenAI）与邀请码只存在浏览器 sessionStorage（勾选“记住”时 localStorage）。
+- 对齐结果：存在访客自己浏览器的 IndexedDB（库 `lyricstage`、表 `alignments`），**不上传、不落服务器磁盘**——站点没有账号，存在服务器就得解决“谁能读到谁的歌词”，还要占 Volume。
+  - 对齐一律走 `src/api/alignWithReuse.ts` 的 `alignWithReuse`：同一段音频内容 + 同一份歌词内容有保存的结果就直接用（不需要凭证、不上传音频、不调用模型）；没有才调用，成功后保存。不得绕开它直接调 `requestAlignment`。
+  - “同一份”的判定集中在 `src/core/savedAlignment.ts`（`describeLyricsIdentity`）：文件名、换行符、空行、多余空格、译文、导出 TXT 的歌名标注行不算变化；演唱文字、标点、段落标注变了就重新对齐。
+  - 存的是模型返回的结果（含情绪 / 视觉分析、听写出的歌词）+ 用户的时间轴微调（`timingEdits`），行号与字号存成序号。存储格式不兼容时升 `SAVED_ALIGNMENT_VERSION`（旧记录当作没有，不删除）；**换模型、改提示词不升版本**，要不要花 tokens 重新对齐由用户点「重新对齐」决定。降级到其他模型得到的结果同样保存，界面写明是哪个模型。
+  - 有时间的句子不到一半的残缺结果不保存；存储不可用时照常对齐并提示没能保存，不得因此挡住对齐。不自动删除已保存的结果。
+  - 见 `src/core/savedAlignment.test.ts`、`src/api/alignWithReuse.test.ts`、`test/e2e/savedAlignment.e2e.ts`（真实 Chrome，关掉重开后零调用）。
+- 除此之外前端不持久保存项目数据（背景、颜色、译文等刷新即失效）；访客自带的 Key（Gemini / Claude / OpenAI）与邀请码只存在浏览器 sessionStorage（勾选“记住”时 localStorage）。
 
 ## 安全红线
 
@@ -108,6 +115,7 @@ bun install --frozen-lockfile   # 安装（锁定 bun.lock）
 bun run dev                     # 本地开发：Express + Vite 中间件（HMR），http://localhost:3000
 bun run typecheck               # 类型检查（tsc --noEmit）
 bun run test                    # 全部测试（node:test + tsx）
+bun run test:e2e                # 浏览器端到端测试（先 build；要有 Chrome，可用 CHROME_PATH 指定）
 bun run build                   # 构建前端 dist/ + 服务端 dist-server/server.mjs
 bun run start                   # 生产启动（NODE_ENV=production，服务 dist/）
 ```

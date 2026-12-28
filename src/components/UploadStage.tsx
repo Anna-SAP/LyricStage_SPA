@@ -18,6 +18,7 @@ import {
   buildBilingualTxtFileName,
   formatBilingualTxtDownload,
 } from '../core/bilingualTranslate';
+import { formatSavedAt, type SavedAlignment } from '../core/savedAlignment';
 import { countDirectiveLines, countSpeakableUnits, parseLyrics } from '../core/lyrics';
 import { normalizeTitleTranslation } from '../core/songTitle';
 import { useLyricTranslation, type TranslationApplyExtras } from '../hooks/useLyricTranslation';
@@ -49,7 +50,11 @@ interface UploadStageProps {
   onClearLyricFile: () => void;
   onSelectAudioFile: (file: File) => void;
   onImportSuno: (url: string) => void;
+  /** 当前歌曲 + 歌词以前对齐过：生成时直接使用，不调用模型 */
+  savedAlignment: SavedAlignment | null;
   onGenerate: () => void;
+  /** 不用保存的结果，重新对齐 */
+  onRealign: () => void;
   onExportMp3: () => void;
   onLoadSample: () => void;
   onClearError: () => void;
@@ -72,7 +77,9 @@ export function UploadStage({
   onClearLyricFile,
   onSelectAudioFile,
   onImportSuno,
+  savedAlignment,
   onGenerate,
+  onRealign,
   onExportMp3,
   onLoadSample,
   onClearError,
@@ -830,6 +837,21 @@ export function UploadStage({
                 )}
               </button>
             </div>
+
+            {savedAlignment && !isGenerating && (
+              <p data-testid="saved-alignment-hint" className="text-xs leading-relaxed text-[#A1A1AA]">
+                这首歌和这份歌词已在 {formatSavedAt(savedAlignment.savedAt)} 对齐过，生成时直接使用
+                {savedAlignment.timingEdits ? '（含你的时间轴微调）' : ''}，不消耗 tokens。{' '}
+                <button
+                  type="button"
+                  disabled={!canGenerate}
+                  onClick={onRealign}
+                  className="text-[#D4D4D8] underline hover:text-white disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer"
+                >
+                  重新对齐（消耗 tokens，替换这份结果）
+                </button>
+              </p>
+            )}
           </div>
         </div>
 
