@@ -1,5 +1,5 @@
 import fs from 'node:fs'; import http from 'node:http'; import {spawn} from 'node:child_process';
-const CLIP='/tmp/out/clip.webm'; const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+const CLIP=process.argv[2]||'/tmp/out/clip.webm'; const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 // 粗略解析：Cluster / SimpleBlock 的时间与关键帧
 { const b=fs.readFileSync(CLIP); let p=0; const vint=(o,m)=>{let l=1,x=b[o];while(l<=8&&!(x&(0x80>>(l-1))))l++;let v=m?x&(0xff>>l):x;for(let i=1;i<l;i++)v=v*256+b[o+i];return [v,l];}; const cl=[],kf=[]; let ct=0;
  while(p<b.length-12){ const [id,il]=vint(p,false); const [sz,sl]=vint(p+il,true); const d=p+il+sl; const unk=sz===2**(7*sl)-1; if(id===0x18538067||id===0x1F43B675){ if(id===0x1F43B675) cl.push(null); p=d; continue; } if(id===0xE7){ct=0;for(let i=0;i<sz;i++)ct=ct*256+b[d+i];cl[cl.length-1]=ct;} if(id===0xA3){const [t,tl]=vint(d,true);const rel=b.readInt16BE(d+tl);const f=b[d+tl+2];if((f&0x80)&&sz>2000)kf.push([t,(ct+rel)/1000]);} if(unk||!il)break; p=d+sz; }

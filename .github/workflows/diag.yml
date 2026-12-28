@@ -5,6 +5,36 @@ on:
 permissions:
   contents: read
 jobs:
+  app:
+    runs-on: ubuntu-latest
+    timeout-minutes: 14
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [firefox, chrome]
+        version: [claude/background-video-frozen-preview]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ matrix.version }}
+          path: app
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.4
+      - name: run
+        env:
+          B: ${{ matrix.browser }}
+          V: ${{ matrix.version }}
+        run: |
+          (sudo apt-get update -qq && sudo apt-get install -y -qq pulseaudio) >/dev/null 2>&1
+          pulseaudio --start --exit-idle-time=-1 && pactl load-module module-null-sink sink_name=n >/dev/null && pactl set-default-sink n
+          cd app && bun install --frozen-lockfile >/dev/null 2>&1 && bun run build >/dev/null 2>&1 && cp -r . ../app-long
+          cd ../app-long && sed -i 's/^const SAMPLE_DURATION = 18.0;/const SAMPLE_DURATION = 231.6;/' src/audio/sampleSong.ts && bun run build >/dev/null 2>&1; cd ..
+          (cd app && PORT=3101 DATA_DIR=/tmp/d1 bun run start >/tmp/s1.log 2>&1 &) ; (cd app-long && PORT=3102 DATA_DIR=/tmp/d2 bun run start >/tmp/s2.log 2>&1 &)
+          SEC=170 node diag-harness/diag/diag.mjs record; ls -la /tmp/out
+          timeout 200 node diag-harness/diag/app.mjs $B "$V" 3102 long
+          timeout 170 node diag-harness/diag/app.mjs $B "$V" 3101 short
   ff:
     runs-on: ubuntu-latest
     timeout-minutes: 8
@@ -14,4 +44,5 @@ jobs:
           (sudo apt-get update -qq && sudo apt-get install -y -qq pulseaudio) >/dev/null 2>&1
           pulseaudio --start --exit-idle-time=-1 && pactl load-module module-null-sink sink_name=n >/dev/null && pactl set-default-sink n
           SEC=60 node diag-harness/diag/diag.mjs record
-          timeout 200 node diag-harness/diag/ff.mjs
+          node diag-harness/diag/idx.mjs $PWD/diag-harness/ix/video/webmIndex.js /tmp/out/clip.webm
+          timeout 200 node diag-harness/diag/ff.mjs /tmp/out/clip_ix.webm
