@@ -91,7 +91,15 @@ async function startApp(geminiUrl: string, dataDir: string) {
   await until('服务启动', () => fetch(`${base}/api/health`).then((r) => r.ok, () => false)).catch((err) => {
     throw new Error(`${err.message}\n${output}`);
   });
-  return { base, stop: () => child.kill('SIGTERM') };
+  return {
+    base,
+    // 等进程真正退出：它退出前还会写用量账本，抢在前面删目录会失败
+    stop: async () => {
+      const exited = new Promise((r) => child.once('exit', r));
+      child.kill('SIGTERM');
+      await exited;
+    },
+  };
 }
 
 /** 12 秒静音 WAV；seed 不同则内容不同 */
@@ -136,7 +144,7 @@ test('alignment results survive closing the browser and are reused without calli
   let page: Page | null = null;
   t.after(async () => {
     await page?.kill().catch(() => {});
-    app.stop();
+    await app.stop();
     gemini.close();
     fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
   });
