@@ -110,6 +110,17 @@ function limited(period: 'Minute' | 'Day' | null = 'Minute', retryDelay?: string
   };
 }
 
+/** 预付余额用尽：HTTP 402；generateContent 与 interactions 的错误体不同（按官方文档） */
+const outOfPrepay = (call: UpstreamCall): UpstreamReply => ({
+  status: 402,
+  body: {
+    error:
+      call.kind === 'interaction'
+        ? { code: 'payment_required', message: 'Your Prepay credit balance is depleted.' }
+        : { code: 402, status: 'RESOURCE_EXHAUSTED', message: 'Your prepayment credits are depleted.' },
+  },
+});
+
 const generated = (text: string, delayMs = 0): UpstreamReply => ({
   status: 200,
   delayMs,
@@ -376,6 +387,19 @@ test('align and transcribe: Gemini model pool failover', async (t) => {
     assert.match(job.error, /换用另一个 Google Cloud 项目下、已开启计费的 Gemini Key/);
   });
 
+  await t.test('prepaid credit used up (402): one request for the whole key, error says whose key and where to top up', async () => {
+    up.reset(outOfPrepay);
+    const audioId = await uploadAudio(app.base, 21);
+    const { json } = await startAlign(app.base, audioId, geminiKey(21));
+    const done = await waitForJob(app.base, json.jobId);
+    assert.equal(done.status, 'failed');
+    assert.deepEqual(up.models(), [HYDROGEN]);
+    assert.match(done.error, /你在「AI 访问」里填的 Gemini Key 所属结算账号的预付余额已用尽.*aistudio\.google\.com\/billing/);
+    assert.doesNotMatch(done.error, /限流/);
+    const log = app.logs().split('\n').find((l) => l.includes('"spendScope":"prepay"')) ?? '';
+    assert.match(log, /"limit":"spend".*"httpStatus":402/);
+  });
+
   await t.test('auto lyrics: transcribe model first, then the pool; a retry does not pay for transcription twice', async () => {
     const lyricsJson = JSON.stringify({ hasVocals: true, lines: [LYRIC_LINE] });
     const isTranscription = (call: UpstreamCall) => !JSON.stringify(call.body).includes('Indexed Lyrics JSON');
@@ -518,6 +542,14 @@ test('translate: engines, automatic switching and errors', async (t) => {
     const next = await translate({ ...geminiKey(1), ...claude });
     assert.equal(next.status, 200);
     assert.deepEqual(up.models(), ['claude-opus-5-6']);
+  });
+
+  await t.test('Gemini prepaid credit used up (402): one Gemini request, then Claude', async () => {
+    up.reset((call) => (call.engine === 'gemini' ? outOfPrepay(call) : translated(call)));
+    const both = { ...geminiKey(22), 'x-anthropic-api-key': CLAUDE_KEY };
+    const r = await postJson(`${app.base}/api/translate-lyrics`, translateBody, both);
+    assert.equal(r.status, 200, JSON.stringify(r.json));
+    assert.deepEqual(up.calls.map((c) => c.engine), ['gemini', 'claude']);
   });
 
   await t.test('Gemini limited, only an OpenAI key: switches to OpenAI', async () => {

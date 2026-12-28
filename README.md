@@ -143,10 +143,20 @@ bun run build && bun run start    # 默认端口 3000，可用 PORT 覆盖
 
 Gemini 的配额**按 Google Cloud 项目**计（同一项目下换一把 Key 没有用），分每分钟请求数、每分钟 token 数、每日请求数三项，每日配额在太平洋时间 0 点重置。
 
+**余额与消费上限是另一回事**，等待或换模型都没有用，要到 Google AI Studio 处理：
+
+| Google 的说法 | 含义 | 去哪里处理 |
+| --- | --- | --- |
+| HTTP 402，`prepayment credits are depleted` | 结算账号的预付余额用尽，该账号下**所有项目**的 Key 一起停用 | [账单页](https://aistudio.google.com/billing)充值；或换另一个结算账号下的 Key |
+| HTTP 429，`project has exceeded its monthly spending cap` | 到了项目自己设的每月上限 | [消费页](https://aistudio.google.com/spend)调高；或换另一个项目的 Key |
+| HTTP 429，`billing account has exceeded its monthly spending cap` | 到了结算账号所在层级的每月上限 | [账单页](https://aistudio.google.com/billing)申请提高，或等下个月 1 日；或换另一个结算账号下的 Key |
+
+遇到这三种时只发一次请求就停（翻译会换到其他已填 Key 的引擎），报错写明是谁的 Key、哪一种、去哪里处理；处理完最多 1 分钟本站就会重新放行（Google 那边入账可能要几分钟）。
+
 1. **先换模型**：主模型被限 → 立刻改用 `gemini-helium` → `gemini-3.5-flash-lite`。被限的模型在冷却期内直接跳过。
 2. **翻译再换引擎**：Gemini 的模型都被限、而访客还填了 Claude 或 OpenAI 的 Key 时，自动切过去。首选哪家在「AI 访问」里选，默认 Gemini。对齐与听写要听音频，只能用 Gemini。
 3. **都被限才等**：按指数退避（或供应商给出的恢复时间）等待后自动重试，界面上有倒计时。每日配额用尽这类等不回来的限流不等，直接报错：哪家哪个模型、哪一项配额、多久恢复、可以怎么办。
-4. **发生过降级或切换会提示**，也能在浏览器控制台（`[LyricStage AI]` 开头）和「AI 访问 → 最近的 AI 调用」里看到；服务端日志的 `ai_call` 记下 `limit`（哪一项限额）、`quotaId` 与 `retryAfterSec`。
+4. **发生过降级或切换会提示**，也能在浏览器控制台（`[LyricStage AI]` 开头）和「AI 访问 → 最近的 AI 调用」里看到；服务端日志的 `ai_call` 记下 `limit`（哪一项限额）、`quotaId`、`retryAfterSec`，余额 / 消费上限另有 `spendScope`（`prepay` / `project_cap` / `account_cap`）与 `httpStatus`。
 
 重复点击、断网或超时后重试不会重复计费：同一把 Key 对同一段音频、同一份歌词的对齐任务，服务器只跑一次。浏览器同一时间只发一个 AI 请求。
 

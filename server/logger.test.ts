@@ -27,6 +27,7 @@ test('classifyError reports categories only, never message content', () => {
   }
   assert.equal(classifyError(parseErr), 'json_parse');
   assert.equal(classifyError({ status: 429, message: 'RESOURCE_EXHAUSTED PerDay' }), 'http_429_daily');
+  assert.equal(classifyError({ status: 402, message: 'Your prepayment credits are depleted.' }), 'spend_exhausted');
   assert.equal(classifyError({ status: 429, message: 'RESOURCE_EXHAUSTED' }), 'http_429');
   assert.equal(classifyError({ status: 503 }), 'http_503');
   assert.equal(classifyError({ message: 'API_KEY_INVALID' }), 'auth');
