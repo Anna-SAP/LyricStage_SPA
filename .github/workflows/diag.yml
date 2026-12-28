@@ -1,0 +1,19 @@
+name: diag-video-preview (temporary)
+on:
+  push:
+    branches: [claude/diag-video-preview]
+permissions:
+  contents: read
+jobs:
+  diag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq pulseaudio >/dev/null
+          pulseaudio --start --exit-idle-time=-1 && pactl load-module module-null-sink sink_name=n && pactl set-default-sink n
+          cd diag-harness
+          node diag/diag.mjs record
+          for v in before after; do timeout 240 node diag/diag.mjs firefox $v start late seekplay hiccup; done
+          for v in before after; do timeout 240 node diag/diag.mjs chrome $v late hiccup; done

@@ -1,0 +1,9 @@
+// 与 TubeMuse 录片段相同的做法：1080p 画布 captureStream(30) + WebAudio → MediaRecorder（Firefox 只支持 VP8 + Opus）
+window.rec = async (sec)=>{ const c=document.createElement('canvas'); c.width=1920;c.height=1080; document.body.append(c); c.style.width='300px'; const g=c.getContext('2d',{alpha:false});
+  const tex=[]; for(let k=0;k<6;k++){ const t=document.createElement('canvas'); t.width=480;t.height=270; const q=t.getContext('2d'); const d=q.createImageData(480,270); for(let i=0;i<d.data.length;i+=4){const v=60+Math.random()*90; d.data[i]=v;d.data[i+1]=v*.9;d.data[i+2]=v*.8;d.data[i+3]=255;} q.putImageData(d,0,0); tex.push(t);} 
+  const ac=new AudioContext({sampleRate:48000}); const osc=ac.createOscillator(), dst=ac.createMediaStreamDestination(); osc.connect(dst); osc.start(); await Promise.race([ac.resume(),new Promise(r=>setTimeout(r,2000))]);
+  const st=c.captureStream(30); const mime=['video/webm;codecs=vp9,opus','video/webm;codecs=vp8,opus'].find(m=>MediaRecorder.isTypeSupported(m));
+  const r=new MediaRecorder(new MediaStream([...st.getVideoTracks(),...dst.stream.getAudioTracks()]),{mimeType:mime,videoBitsPerSecond:8e6,audioBitsPerSecond:128000}); const ch=[]; r.ondataavailable=e=>ch.push(e.data); 
+  let t0=null; const paint=()=>{ const n=t0===null?0:Math.round((performance.now()-t0)*.03); g.drawImage(tex[n%6],0,0,1920,1080); g.fillStyle='#101010'; g.fillRect(160,880,1600,160); g.fillStyle='#ebebeb'; for(let b=0;b<16;b++) if(n>>b&1) g.fillRect(170+b*100,890,80,140); };
+  paint(); const started=new Promise(k=>r.onstart=k); r.start(1000); await started; t0=performance.now(); const iv=setInterval(paint,33); await new Promise(k=>setTimeout(k,sec*1000)); const stop=new Promise(k=>r.onstop=k); r.stop(); await stop; clearInterval(iv);
+  const b=new Blob(ch,{type:mime}); await fetch('/save',{method:'POST',body:b}); return {mime,size:b.size,ac:ac.state,mp4:MediaRecorder.isTypeSupported('video/mp4;codecs=avc1,mp4a.40.2')}; };
