@@ -192,6 +192,8 @@ test('alignment results survive closing the browser and are reused without calli
     if (!SHOTS) return;
     fs.mkdirSync(SHOTS, { recursive: true });
     await p.screenshot(path.join(SHOTS, `${name}.png`));
+    const { data } = await p.send('Page.captureScreenshot', { format: 'jpeg', quality: 55, clip: { x: 0, y: 0, width: 1280, height: 1500, scale: 0.7 } });
+    for (let i = 0; i < data.length; i += 4000) console.log(`SHOT ${name} ${data.slice(i, i + 4000)}`);
   };
   let edited: string[] = [];
   let original: string[] = [];
