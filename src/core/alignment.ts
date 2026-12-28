@@ -458,6 +458,19 @@ export function getActiveLyricState(
   };
 }
 
+/** 把一行移到新的起止时间，逐字时间按比例跟着走；文字不变。调用方保证 end > start。 */
+export function retimeLine(line: AlignedLine, start: number, end: number): AlignedLine {
+  const oldSpan = Math.max(0.05, line.end - line.start);
+  const newSpan = end - start;
+  const move = (time: number) => Number((start + ((time - line.start) / oldSpan) * newSpan).toFixed(3));
+  return {
+    ...line,
+    start: Number(start.toFixed(3)),
+    end: Number(end.toFixed(3)),
+    tokens: line.tokens.map((tok) => ({ ...tok, start: move(tok.start), end: move(tok.end) })),
+  };
+}
+
 /**
  * Updates a single line's start/end timestamps while re-interpolating its tokens
  * proportionally and keeping lyric text 100% untouched.

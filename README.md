@@ -44,6 +44,7 @@ bun run build && bun run start    # 默认端口 3000，可用 PORT 覆盖
 | `bun run dev` | 本地开发（`tsx server.ts`，Vite 中间件 + HMR） | ✅ 约 1 秒就绪；`/api/health` 正常；浏览器控制台 `[vite] connected.` |
 | `bun run typecheck` | 类型检查（`tsc --noEmit`） | ✅ exit 0 |
 | `bun run test` | 全部测试（16 个文件，`node:test` + `tsx`） | ✅ **93 个测试，93 通过 / 0 失败**，约 34 秒（含启动真实服务端的停机 / 唤醒集成测试） |
+| `bun run test:e2e` | 浏览器端到端测试（先 `bun run build`；要有 Chrome） | CI 每次都跑 |
 | `bun run build` | 前端 → `dist/`，服务端 → `dist-server/server.mjs` | ✅ 首屏 JS 102 kB，最大 JS 块 218 kB（vendor-react），无 >500 kB 警告 |
 | `bun run start` | 生产启动（`NODE_ENV=production`，服务 `dist/`） | ✅ 首页、`/api/health?deep=1`（存储可写）、`/?share=<id>` 均正常 |
 | `docker build .` + `docker run` | 生产镜像（含 ffmpeg，非 root） | ✅ 健康检查通过；`docker stop` 退出码 0；同一数据卷重启 / 换新容器后旧分享仍可读 |
@@ -175,7 +176,8 @@ Gemini 的配额**按 Google Cloud 项目**计（同一项目下换一把 Key �
 - 分享链接格式 `/?share=<id>`（与原版一致，旧链接继续可用）。数据存于 `$DATA_DIR/shares/<id>/meta.json` + `audio.bin`（背景是视频的分享另有 `video-0.bin`、`video-1.bin`…——播放列表里每条视频一个文件，序号就是它在列表里的位置，经 `/api/shares/<id>/video/<序号>` 读取；meta 里追加 `videoMimeTypes` 与视频背景设置 `customBackground.videos[]`，某一条框选过画面时有 `crop`（保留区域，以原画面宽高为 1 的 `x` / `y` / `width` / `height`；没有该字段时显示完整画面——视频文件本身不会被裁剪），第一条选过封面时还有 `coverTimeSec` / `coverDataUrl`——封面在视频里的位置与那一帧的图片，没有这两个字段时开头显示视频的开头。改成播放列表之前生成的视频分享是单个 `video.bin` + `videoMimeType`、设置直接写在 `customBackground` 上，照常可以打开，按只有一条视频的列表显示，与以前一致。某条视频的文件丢失时跳过那一条，全部丢失时该分享退回默认背景，仍可打开）；`meta.json` 字段只追加不改义，包含歌词与时间轴、译文、歌名译文（`titleTranslation`；旧分享没有该字段时标题按仅原文显示）、双语显示模式、歌词位置、歌词颜色（`lyricColor`，预设色板的 id；只在选过颜色时才写，旧分享没有该字段时按默认字色显示）、背景设置（多图、轮播、过渡，以及每张图的焦点与填充方式；旧分享没有这些字段时按居中裁切显示）、情绪标签与中央歌名卡的显示控制（`moodLabel` / `showMoodLabel` / `showTitleCard` / `titleCardPosition`；旧分享没有这些字段时显示 AI 原标签、歌名卡居中显示）。
 - 线上 `DATA_DIR=/app/.data`，挂载 Fly Volume `lyricstage_data`；目录结构与原版 `.data` 相同：`shares/`（分享）、`temp/`（临时音频与临时视频，6 小时清理）、`state/`（用量账本、链接导入的每日流量账本）。重新部署、停机唤醒都不会清空分享——每次部署都会实测（见下文 CD 步骤）。
 - Fly 每天自动给 Volume 做快照，保留 5 天（10 GB 以内免费），误删可用 `fly volumes snapshots list` 找回。
-- 前端不使用 IndexedDB；浏览器只保存「AI 访问」里的 Key / 邀请码。
+- 对齐结果存在你自己的浏览器里（IndexedDB），不上传服务器。同一首歌（音频内容相同）+ 同一份歌词再次生成时直接使用，不调用模型、不消耗 tokens，也不需要填 Key；在「微调时间轴」里改过的时间一并保留。歌曲、演唱文字、标点或段落标注变了就重新对齐；想重做就点「重新对齐」。换浏览器或设备、用无痕窗口、清除本站数据后没有。背景、歌词颜色与位置、播放页里做的翻译不在其中，刷新后要重新设置。
+- 浏览器另外只保存「AI 访问」里的 Key / 邀请码。
 
 ## 部署（Fly.io）
 

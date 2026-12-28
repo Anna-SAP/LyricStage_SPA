@@ -1,7 +1,7 @@
 # 词韵 LyricStage：CI 与自动部署（Fly.io）。
 #
 # CI（job build-test）：每个 PR、每次 push 到 main 都跑——锁定安装、类型检查、全部测试、前端与服务端构建、
-#     生产模式冒烟测试、Docker 镜像构建与冒烟测试（挂数据卷、优雅停机、重启后分享仍可打开）。
+#     浏览器端到端测试、生产模式冒烟测试、Docker 镜像构建与冒烟测试（挂数据卷、优雅停机、重启后分享仍可打开）。
 #     任一步失败流水线变红。注意：红灯本身不阻止合并——必须在仓库 Settings 把 build-test 设为 main 的
 #     必需状态检查（见 README「部署」一次性清单第 5 步）。CI 不需要任何真实 API Key：AI 测试走本地模拟的 Gemini。
 #
@@ -63,6 +63,20 @@ jobs:
 
       - name: 构建前端与服务端
         run: bun run build
+
+      - name: 浏览器端到端测试（真实 Chrome + 模拟的 Gemini）
+        run: bun run test:e2e
+        env:
+          E2E_SCREENSHOT_DIR: ${{ runner.temp }}/e2e-screenshots
+
+      - name: 端到端测试截图
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-screenshots
+          path: ${{ runner.temp }}/e2e-screenshots
+          if-no-files-found: ignore
+          retention-days: 7
 
       - name: 生产模式冒烟测试（bun run start）
         run: |

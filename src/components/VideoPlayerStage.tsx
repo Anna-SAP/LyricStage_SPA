@@ -16,7 +16,7 @@ import {
   Baseline,
 } from 'lucide-react';
 import { formatTimecode, getAudioEnergyAtTime } from '../audio/audioUtils';
-import { getActiveLyricState } from '../core/alignment';
+import { getActiveLyricState, retimeLine } from '../core/alignment';
 import { normalizeBackgroundImages } from '../core/backgroundCarousel';
 import type { FrameAspect } from '../core/backgroundFraming';
 import {
@@ -436,22 +436,7 @@ export function VideoPlayerStage({
       if (line.lineIndex !== lineIndex) return line;
       const newStart = Math.max(0, Math.min(duration - 0.2, line.start + deltaStart));
       const newEnd = Math.max(newStart + 0.2, Math.min(duration, line.end + deltaEnd));
-      const oldSpan = Math.max(0.05, line.end - line.start);
-      const newSpan = newEnd - newStart;
-      return {
-        ...line,
-        start: Number(newStart.toFixed(3)),
-        end: Number(newEnd.toFixed(3)),
-        tokens: line.tokens.map((tok) => {
-          const r0 = (tok.start - line.start) / oldSpan;
-          const r1 = (tok.end - line.start) / oldSpan;
-          return {
-            ...tok,
-            start: Number((newStart + r0 * newSpan).toFixed(3)),
-            end: Number((newStart + r1 * newSpan).toFixed(3)),
-          };
-        }),
-      };
+      return retimeLine(line, newStart, newEnd);
     });
     onUpdateProject({ ...project, lines: updatedLines });
   };
