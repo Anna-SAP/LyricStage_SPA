@@ -32,6 +32,6 @@ jobs:
           cd app && bun install --frozen-lockfile >/dev/null 2>&1 && bun run build >/dev/null 2>&1 && cp -r . ../app-long
           cd ../app-long && sed -i 's/^const SAMPLE_DURATION = 18.0;/const SAMPLE_DURATION = 231.6;/' src/audio/sampleSong.ts && bun run build >/dev/null 2>&1; cd ..
           (cd app && PORT=3101 DATA_DIR=/tmp/d1 bun run start >/tmp/s1.log 2>&1 &) ; (cd app-long && PORT=3102 DATA_DIR=/tmp/d2 bun run start >/tmp/s2.log 2>&1 &)
-          SEC=100 node diag-harness/diag/diag.mjs record; ls -la /tmp/out
+          SEC=170 node diag-harness/diag/diag.mjs record; ls -la /tmp/out
           timeout 200 node diag-harness/diag/app.mjs $B "$V" 3102 long
           timeout 170 node diag-harness/diag/app.mjs $B "$V" 3101 short

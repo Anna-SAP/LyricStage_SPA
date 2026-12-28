@@ -18,7 +18,11 @@ try{
  const e=await call('POST',B+'/element',{using:'css selector',value:'#bg-video-upload-input'}); await call('POST',B+'/element/'+Object.values(e)[0]+'/value',{text:CLIP});
  console.log(label,await js(`await T.until(()=>document.querySelector('[data-testid=bg-video-thumb]'),60000);await T.w(3000);for(const v of document.querySelectorAll('[data-testid=background-video-source]'))v.addEventListener('seeking',()=>T.seeks=(T.seeks||0)+1);return document.querySelector('[data-testid=bg-video-summary]').innerText+' | '+document.querySelector('[data-testid=bg-video-editing]').innerText`));
  if(mode==='long'){
-  await js(`T.btn('开始播放').click();await T.w(6000);`);
+  const st=`const r=T.stop();r.fps=Math.round(r.samples/((T.log.at(-1)[5]-T.log[0][5])/1000));return r`;
+  await js(`T.start();T.btn('开始播放').click();await T.w(26000);`); out('play from 0',await js(st));
+  for(const t of [100,40,130,15]){ await js(`T.seeks=0;T.start();T.scrub(${t});await T.w(12000);`); out('scrub to '+t+' while playing',await js(st)); }
+  await js(`T.btn('暂停播放').click();await T.w(600);`);
+  await js(`T.btn('开始播放').click();await T.w(4000);`);
   out('pause then scrub to 77',await js(`const a=document.querySelector('audio'),c=document.querySelector('[data-testid=lyric-video-canvas]'),v=[...document.querySelectorAll('[data-testid=background-video-source]')].find(x=>x.src);const R=[];const snap=k=>R.push([k,a.paused?'P':'-',a.currentTime.toFixed(2),T.btn('暂停播放')?'playing':'stopped',v.currentTime.toFixed(2),v.readyState,v.seeking?1:0,v.paused?'p':'-',T.read(c,c.width,c.height)].join('/'));snap('before');T.btn('暂停播放').click();for(let i=0;i<5;i++){await T.w(100);snap('pause+'+i);}T.scrub(77);snap('scrub');for(let i=0;i<14;i++){await T.w(i<8?120:500);snap('t'+i);}return {R}`));
  } else {
   await js(`const h=document.createElement('script');h.textContent="{const o=URL.createObjectURL;URL.createObjectURL=b=>{const u=o.call(URL,b);if(b.type&&b.type.startsWith('video/')&&b.size>1000)document.documentElement.dataset.g=u+'|'+b.type+'|'+b.size;return u;};URL.revokeObjectURL=()=>{};}";document.head.append(h);T.btn('导出视频文件').click();`); await sleep(1500);
