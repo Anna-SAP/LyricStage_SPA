@@ -1,0 +1,39 @@
+name: TMP export acceptance
+on:
+  push:
+    branches: [claude/export-mp3-and-range]
+permissions:
+  contents: read
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [frame-by-frame, realtime, baseline]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: oven-sh/setup-bun@v2
+        with: { bun-version: 1.4.4 }
+      - uses: actions/setup-node@v7
+        with: { node-version: 22 }
+      - run: bun install --frozen-lockfile && bun run build:client
+      - if: matrix.part != 'baseline'
+        run: E2E_EXPORT_LONG=1 node_modules/.bin/tsx --test --test-name-pattern="export options, ${{ matrix.part }}" test/e2e/exportRange.e2e.ts
+        env:
+          E2E_SCREENSHOT_DIR: ${{ runner.temp }}/shots
+      - if: matrix.part == 'baseline'
+        run: |
+          git fetch --depth 1 origin main
+          git worktree add /tmp/base FETCH_HEAD
+          ln -s "$PWD/node_modules" /tmp/base/node_modules
+          (cd /tmp/base && bun run build:client)
+          BASE_DIST=/tmp/base/dist node_modules/.bin/tsx --test test/e2e/tmpBaseline.tmp.ts
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: shots-${{ matrix.part }}
+          path: ${{ runner.temp }}/shots
+          if-no-files-found: ignore
+          retention-days: 2
