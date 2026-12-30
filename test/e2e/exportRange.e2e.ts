@@ -27,7 +27,7 @@ const mmss = (t: number) => `${String(Math.floor(t / 60)).padStart(2, '0')}:${St
 const VIDEOS = [50, 40];
 /** 片段开始多久之后背景换到另一条视频（长短两套都会跨过一次切换） */
 const CUT = (START < VIDEOS[0] ? VIDEOS[0] : VIDEOS[0] + VIDEOS[1]) - START;
-/** 与预览比对的两个时刻（片段里的秒）。取奇数的 0.1 秒：预览差一帧时条码只差一格，不影响比对 */
+/** 与预览比对歌词的两个时刻（片段里的秒） */
 const COMPARE = [3.5, LONG ? 20.7 : 6.3];
 const COVER_TIME = 20;
 const FIXTURES = path.resolve(import.meta.dirname, '../fixtures/video');
@@ -108,11 +108,16 @@ const PAGE_TOOLS = `
       const bits = Array.from({ length: 10 }, (_, i) => (level(i + 2) > (white + black) / 2 ? 1 : 0));
       const read = { t, clip: bits[0], time: parseInt(bits.slice(1).join(''), 2) / 10, contrast: Math.round(white - black) };
       if (window.__references) {
+        // 只看已唱歌词的亮字（背景条码压过遮罩后不到 130）：两幅画面亮字的重合程度，0–1
         const got = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
-        read.diff = window.__references.map((ref) => {
-          let sum = 0;
-          for (let i = 0; i < got.length; i += 4) sum += Math.abs(got[i + 1] - ref[i + 1]);
-          return sum / (got.length / 4);
+        read.lyrics = window.__references.map((ref) => {
+          let both = 0, either = 0;
+          for (let i = 1; i < got.length; i += 4) {
+            const a = got[i] > 180, b = ref[i] > 180;
+            if (a && b) both++;
+            if (a || b) either++;
+          }
+          return either ? Math.round((both / either) * 100) / 100 : 0;
         });
       }
       reads.push(read);
@@ -413,13 +418,9 @@ for (const mode of ['frame-by-frame', 'realtime'] as const) {
         await shot(`4-${label}-完成`);
         const video = await checkVideo(0, START, END - START, label);
         assert.deepEqual([video.width, video.height], size);
-        const at = (time: number) => video.reads.find((r: { t: number }) => r.t === time + 0.01).diff as number[];
-        // 实时录制的背景视频允许有对时误差，条码会差一两格，不逐像素比
-        if (mode === 'frame-by-frame') {
-          for (const [i, time] of COMPARE.entries()) {
-            const diff = at(time);
-            assert.ok(diff[i] < diff[2] / 2, `歌词与背景应与原时间轴一致：${diff}`);
-          }
+        for (const [i, time] of COMPARE.entries()) {
+          const match: number[] = video.reads.find((read: { t: number }) => read.t === time + 0.01).lyrics;
+          assert.ok(match[i] > 0.6 && match[i] > match[2] + 0.2, `${label} 第 ${time} 秒的歌词应与原时间轴一致：${match}`);
         }
         if (withMp3) {
           const mp3 = await p.evaluate('window.__readAudio(1)');
