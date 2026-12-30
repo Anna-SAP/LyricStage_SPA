@@ -349,6 +349,7 @@ for (const mode of ['frame-by-frame', 'realtime'] as const) {
         t.diagnostic(`完整 + MP3 用时 ${seconds} 秒`);
         assert.deepEqual(names, [`${title}.mp4`, `${title}.mp3`]);
         assert.match(await dialog(), /视频与 MP3 音频已准备就绪\n[\s\S]*下载视频与 MP3/);
+        t.diagnostic(`真的 AAC 编码器：${await p.evaluate('!window.__pcm')}`);
         await checkVideo(0, 0, SONG_SECONDS, '完整');
         checkAudio(await p.evaluate('window.__readAudio(1)'), 0, SONG_SECONDS, '完整 MP3');
         keep('逐帧-完整+MP3');
