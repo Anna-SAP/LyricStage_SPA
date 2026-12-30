@@ -15,10 +15,20 @@ import { DIST, KEY, startApp, startGemini } from './app.ts';
 import { findChrome, launchChrome, until, type Page } from './chrome.ts';
 
 const SHOTS = process.env.E2E_SCREENSHOT_DIR;
-/** 设了就把导出的文件也留在截图目录里，并多跑一遍实时录制的完整时长 */
-const KEEP = Boolean(SHOTS && process.env.E2E_KEEP_EXPORTS);
-const SONG_SECONDS = 130;
+/**
+ * 平时（CI）用一分钟的歌和几秒的片段。设了 E2E_EXPORT_LONG 就跑长的一套：2:10 的歌、1:23–2:05 的片段，
+ * 整首另外再导一次不带 MP3 的、实时录制也录一次整首，并把导出的文件留在截图目录里（十几分钟）。
+ */
+const LONG = Boolean(process.env.E2E_EXPORT_LONG);
+const SONG_SECONDS = LONG ? 130 : 60;
+const START = LONG ? 83 : 47;
+const END = LONG ? 125 : 55;
+const mmss = (t: number) => `${String(Math.floor(t / 60)).padStart(2, '0')}:${String(t % 60).padStart(2, '0')}`;
 const VIDEOS = [50, 40];
+/** 片段开始多久之后背景换到另一条视频（长短两套都会跨过一次切换） */
+const CUT = (START < VIDEOS[0] ? VIDEOS[0] : VIDEOS[0] + VIDEOS[1]) - START;
+/** 与预览比对的两个时刻（片段里的秒） */
+const COMPARE = [3.4, LONG ? 20.6 : 6.2];
 const COVER_TIME = 20;
 const FIXTURES = path.resolve(import.meta.dirname, '../fixtures/video');
 
@@ -176,10 +186,10 @@ for (const mode of ['frame-by-frame', 'realtime'] as const) {
     await p.evaluate(`sessionStorage.setItem('lyricstage.aiAccess.v1', ${JSON.stringify(JSON.stringify({ geminiApiKey: KEY }))})`);
     await p.open(`${app.base}/?`);
 
-    // 做一首 130 秒、每 3 秒一句的歌，配两条背景视频，并给开头选一帧封面
+    // 做一首每 3 秒一句的歌，配两条背景视频，并给开头选一帧封面
     await p.chooseFile('#audio-mp3-input', file('时间码.wav', timecodeSong()));
     await p.waitFor(`document.body.innerText.includes('可试听核对音频')`);
-    const lines = Array.from({ length: 42 }, (_, i) => `第 ${i + 1} 句 歌词在这里`);
+    const lines = Array.from({ length: Math.floor(SONG_SECONDS / 3) - 1 }, (_, i) => `第 ${i + 1} 句 歌词在这里`);
     await p.chooseFile('#lyric-txt-input', file('歌词.txt', lines.join('\n')));
     await p.waitFor(`document.body.innerText.includes('歌词.txt')`);
     await p.click('生成歌词视频');
@@ -229,8 +239,8 @@ for (const mode of ['frame-by-frame', 'realtime'] as const) {
       return { names, seconds };
     };
     const keep = (label: string) => {
-      if (!KEEP) return;
-      for (const name of fs.readdirSync(downloads)) fs.copyFileSync(path.join(downloads, name), path.join(SHOTS!, `${label}-${name}`));
+      if (!LONG || !SHOTS) return;
+      for (const name of fs.readdirSync(downloads)) fs.copyFileSync(path.join(downloads, name), path.join(SHOTS, `${label}-${name}`));
     };
     const reopenDialog = async () => {
       await p.click('关闭导出窗口');
@@ -239,7 +249,9 @@ for (const mode of ['frame-by-frame', 'realtime'] as const) {
     };
     /** 成片的第 at 秒，画面与声音都应来自歌曲的第 start + at 秒 */
     const checkVideo = async (index: number, start: number, seconds: number, label: string) => {
-      const at = [0, 0.5, 3.35, 6.75, 7.25, 20.55, 41.55].filter((x) => x < seconds - 0.2);
+      const at = [0, 0.5, CUT - 0.25, CUT + 0.25, ...COMPARE.map((x) => x + 0.01), seconds - 0.45]
+        .filter((x) => x < seconds - 0.2)
+        .sort((a, b) => a - b);
       const video = await p.evaluate(`window.__readVideo(${index}, ${JSON.stringify(at)})`);
       const audio = await p.evaluate(`window.__readAudio(${index})`);
       t.diagnostic(`${label}: ${JSON.stringify({ video, audio: { duration: audio.duration, first: audio.seconds.slice(0, 3), last: audio.seconds.slice(-2) } })}`);
@@ -275,7 +287,7 @@ for (const mode of ['frame-by-frame', 'realtime'] as const) {
     if (mode === 'frame-by-frame') {
       await t.test('nothing touched: the whole song plus MP3, same names and wording as before', async () => {
         assert.match(await dialog(), /与完整音轨合成为视频文件，并同步导出一份完整 MP3 音频。/);
-        assert.match(await p.text('[data-testid=export-range-summary]'), /导出完整时长\s*时长 02:10/);
+        assert.match(await p.text('[data-testid=export-range-summary]'), /导出完整时长\s*时长 0[12]:[01]0/);
         await shot('1-默认');
         const { names, seconds } = await runExport(2);
         t.diagnostic(`完整 + MP3 用时 ${seconds} 秒`);
@@ -286,7 +298,7 @@ for (const mode of ['frame-by-frame', 'realtime'] as const) {
         keep('逐帧-完整+MP3');
       });
 
-      await t.test('MP3 off: only the video is made and downloaded', async () => {
+      if (LONG) await t.test('MP3 off: only the video is made and downloaded', async () => {
         await reopenDialog();
         await setMp3(false);
         assert.match(await dialog(), /与完整音轨合成为视频文件，不导出 MP3。/);
@@ -300,7 +312,7 @@ for (const mode of ['frame-by-frame', 'realtime'] as const) {
 
       await t.test('a range that is not usable is explained in place and cannot be exported', async () => {
         await reopenDialog();
-        await setRange('02:05', '01:23');
+        await setRange(mmss(END), mmss(START));
         assert.match(await p.text('#export-range-error'), /结束必须比开始晚至少 1 秒/);
         assert.equal(await startDisabled(), true);
         await shot('2-时段非法');
@@ -309,9 +321,9 @@ for (const mode of ['frame-by-frame', 'realtime'] as const) {
         assert.equal(await startDisabled(), true);
         // 超过歌曲总时长：钳制到结尾
         await p.fill('#export-range-end', '59:00');
-        assert.equal(await p.evaluate(`document.querySelector('#export-range-end').value`), '02:10');
+        assert.equal(await p.evaluate(`document.querySelector('#export-range-end').value`), mmss(SONG_SECONDS));
         assert.equal(await startDisabled(), false);
-        assert.match(await p.text('[data-testid=export-range-summary]'), /02:05–02:10\s*时长 00:05/);
+        assert.match(await p.text('[data-testid=export-range-summary]'), new RegExp(`${mmss(END)}–${mmss(SONG_SECONDS)}\\s*时长 00:05`));
       });
     }
 
@@ -319,41 +331,49 @@ for (const mode of ['frame-by-frame', 'realtime'] as const) {
       ['16:9 横屏', '横屏片段+MP3', true, [1280, 720]],
       ['9:16 竖屏', '竖屏片段', false, [720, 1280]],
     ] as const) {
-      await t.test(`1:23–2:05, ${aspect}, MP3 ${withMp3}`, async () => {
+      const span = `${mmss(START)}–${mmss(END)}`;
+      await t.test(`${span}, ${aspect}, MP3 ${withMp3}`, async () => {
         await reopenDialog();
         await p.evaluate(`[...document.querySelectorAll('[role=dialog] button')].find((b) => b.innerText.includes(${JSON.stringify(aspect)})).click()`);
         await setMp3(withMp3);
-        await setRange('01:23', '02:05');
-        assert.match(await dialog(), withMp3 ? /把 01:23–02:05 的逐字动态画面与同一段音频.*同步导出这一段的 MP3/ : /把 01:23–02:05 的逐字动态画面.*不导出 MP3/);
-        assert.match(await p.text('[data-testid=export-range-summary]'), /导出 01:23–02:05\s*时长 00:42/);
+        await setRange(mmss(START), mmss(END));
+        const intro = await dialog();
+        assert.ok(intro.includes(`把 ${span} 的逐字动态画面与同一段音频合成`), intro);
+        assert.ok(intro.includes(withMp3 ? '并同步导出这一段的 MP3 音频。' : '不导出 MP3。'), intro);
+        const summary = await p.text('[data-testid=export-range-summary]');
+        assert.ok(summary.includes(`导出 ${span}`) && summary.includes(`时长 ${mmss(END - START)}`), summary);
 
-        // 预览用同一个渲染器：歌曲第 83+3.35、83+20.55 秒，以及“从 0 重新对齐”时会看到的 3.35 秒
+        // 预览用同一个渲染器：片段里两个时刻对应的歌曲时间，以及误把片段从 0 重新对齐时会看到的画面
         await p.evaluate('window.__setReferences()');
-        for (const time of [86.4, 103.6, 3.4]) {
-          await p.fill('#export-preview-time', String(time));
+        for (const time of [START + COMPARE[0], START + COMPARE[1], COMPARE[0]]) {
+          await p.fill('#export-preview-time', time.toFixed(1));
           await new Promise((r) => setTimeout(r, 1200));
           await p.evaluate('window.__addReference()');
         }
-        await p.fill('#export-range-start', '01:23');
+        await p.fill('#export-range-end', mmss(END));
+        await p.fill('#export-range-start', mmss(START));
         await shot(`3-${label}-设置`);
 
         const { names, seconds } = await runExport(withMp3 ? 2 : 1);
         t.diagnostic(`${label} 用时 ${seconds} 秒`);
-        const base = `${title}_01-23-02-05`;
+        const base = `${title}_${span.replace('–', '-').replaceAll(':', '-')}`;
         assert.deepEqual(names, withMp3 ? [`${base}.mp4`, `${base}.mp3`] : [`${base}.mp4`]);
-        assert.match(await dialog(), /已准备就绪（01:23–02:05，时长 00:42）/);
+        assert.ok((await dialog()).includes(`已准备就绪（${span}，时长 ${mmss(END - START)}）`), await dialog());
         await shot(`4-${label}-完成`);
-        const video = await checkVideo(0, 83, 42, label);
+        const video = await checkVideo(0, START, END - START, label);
         assert.deepEqual([video.width, video.height], size);
-        const at = (time: number) => video.reads.find((r: { t: number }) => r.t === time).diff as number[];
+        const at = (time: number) => video.reads.find((r: { t: number }) => r.t === time + 0.01).diff as number[];
+        // 实时录制的背景视频允许有对时误差，条码会差一两格，不逐像素比
         if (mode === 'frame-by-frame') {
-          assert.ok(at(3.35)[0] < at(3.35)[2] / 3, `歌词与背景应与原时间轴一致：${at(3.35)}`);
-          assert.ok(at(20.55)[1] < at(20.55)[2] / 3, `歌词与背景应与原时间轴一致：${at(20.55)}`);
+          for (const [i, time] of COMPARE.entries()) {
+            const diff = at(time);
+            assert.ok(diff[i] < diff[2] / 3, `歌词与背景应与原时间轴一致：${diff}`);
+          }
         }
         if (withMp3) {
           const mp3 = await p.evaluate('window.__readAudio(1)');
           t.diagnostic(`${label} MP3: ${mp3.duration} 秒，${mp3.seconds.slice(0, 3)} … ${mp3.seconds.slice(-2)}`);
-          checkAudio(mp3, 83, 42, `${label} 的 MP3`);
+          checkAudio(mp3, START, END - START, `${label} 的 MP3`);
         }
         keep(`${mode === 'realtime' ? '实时' : '逐帧'}-${label}`);
         await p.evaluate('window.__references = undefined');
@@ -369,7 +389,7 @@ for (const mode of ['frame-by-frame', 'realtime'] as const) {
       await checkVideo(0, 0, 6, '从 0 开始的片段');
     });
 
-    if (mode === 'realtime' && KEEP) {
+    if (mode === 'realtime' && LONG) {
       await t.test('the whole song, recorded in real time', async () => {
         await reopenDialog();
         await setMp3(true);
