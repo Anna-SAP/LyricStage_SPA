@@ -15,6 +15,9 @@ export interface BackgroundVideoFrameProvider {
   dispose(): void;
 }
 
+/** 要的时间比上一次往后跳了这么多秒，就从新位置解码，不把中间的画面全解一遍（只导出歌曲中间一段时会遇到） */
+const DECODE_SKIP_AHEAD_SEC = 2;
+
 class DecoderFrameProvider implements BackgroundVideoFrameProvider {
   readonly kind = 'decoder' as const;
   private iterator: AsyncGenerator<WrappedCanvas, void, unknown> | null = null;
@@ -35,8 +38,12 @@ class DecoderFrameProvider implements BackgroundVideoFrameProvider {
   }
 
   async getFrame(videoTime: number): Promise<CanvasImageSource | null> {
-    // 时间往回走（视频循环回到开头）时从新位置重新开始顺序解码
-    if (!this.iterator || videoTime < this.lastTime - 1e-3) {
+    // 时间往回走（视频循环回到开头）或往后跳了一大段时，从新位置重新开始顺序解码
+    if (
+      !this.iterator ||
+      videoTime < this.lastTime - 1e-3 ||
+      videoTime > this.lastTime + DECODE_SKIP_AHEAD_SEC
+    ) {
       await this.restart(videoTime);
     }
     this.lastTime = videoTime;

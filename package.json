@@ -14,7 +14,7 @@
     "build:server": "esbuild server.ts --bundle --platform=node --target=node22 --format=esm --packages=external --sourcemap --log-level=warning --outfile=dist-server/server.mjs",
     "start": "NODE_ENV=production node --enable-source-maps dist-server/server.mjs",
     "test": "tsx --test \"src/**/*.test.ts\" \"server/**/*.test.ts\"",
-    "test:e2e": "tsx --test test/e2e/savedAlignment.e2e.ts",
+    "test:e2e": "tsx --test --test-concurrency=1 \"test/e2e/*.e2e.ts\"",
     "typecheck": "tsc --noEmit",
     "lint": "tsc --noEmit",
     "preview": "vite preview",

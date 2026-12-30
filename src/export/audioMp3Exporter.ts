@@ -1,4 +1,5 @@
 import { Mp3Encoder } from '@breezystack/lamejs';
+import { getExportRangeSuffix, getExportSampleRange, type ExportRange } from '../core/exportRange';
 
 export interface AudioExportResult {
   blob: Blob;
@@ -12,6 +13,8 @@ export interface ExportAudioAsMp3Options {
   audioBuffer: AudioBuffer;
   sourceBlob?: Blob | null;
   kbps?: number;
+  /** 只导出歌曲的这一段；缺省 / null = 完整时长 */
+  range?: ExportRange | null;
   signal?: AbortSignal;
   onProgress?: (ratio: number, stageLabel: string) => void;
 }
@@ -24,8 +27,8 @@ export function sanitizeAudioFileName(name: string): string {
   return name.replace(/[\\/:*?"<>|]+/g, '_').trim() || 'lyric-video';
 }
 
-export function buildAudioExportFileName(projectTitle: string): string {
-  return `${sanitizeAudioFileName(projectTitle)}.mp3`;
+export function buildAudioExportFileName(projectTitle: string, range?: ExportRange | null): string {
+  return `${sanitizeAudioFileName(projectTitle)}${getExportRangeSuffix(range)}.mp3`;
 }
 
 export function resolveStandaloneAudioTitle(songTitle: string, audioFileName?: string): string {
@@ -206,6 +209,7 @@ export async function exportAudioAsMp3({
   audioBuffer,
   sourceBlob,
   kbps = 192,
+  range,
   signal,
   onProgress,
 }: ExportAudioAsMp3Options): Promise<AudioExportResult> {
@@ -213,9 +217,10 @@ export async function exportAudioAsMp3({
     throw new DOMException('Export cancelled', 'AbortError');
   }
 
-  const fileName = buildAudioExportFileName(projectTitle);
+  const fileName = buildAudioExportFileName(projectTitle, range);
 
-  if (sourceBlob && sourceBlob.size > 0) {
+  // 完整时长且原文件就是 MP3：直接用原文件。片段要从解码后的音轨里截，再编码
+  if (!range && sourceBlob && sourceBlob.size > 0) {
     onProgress?.(0.15, '正在准备完整 MP3 音轨...');
     const headBuf = await sourceBlob.slice(0, 4096).arrayBuffer();
     const headBytes = new Uint8Array(headBuf);
@@ -234,26 +239,29 @@ export async function exportAudioAsMp3({
     }
   }
 
-  onProgress?.(0.2, '正在将完整音轨编码为 MP3...');
+  const encodingLabel = range ? '正在将所选时段编码为 MP3...' : '正在将完整音轨编码为 MP3...';
+  onProgress?.(0.2, encodingLabel);
   const targetRate = resolveSupportedMp3SampleRate(audioBuffer.sampleRate);
   const workingBuffer =
     audioBuffer.sampleRate === targetRate
       ? audioBuffer
       : await resampleAudioBuffer(audioBuffer, targetRate);
 
-  const channels: Float32Array[] = [workingBuffer.getChannelData(0)];
+  const { from, to } = getExportSampleRange(range, workingBuffer.sampleRate, workingBuffer.length);
+  const readChannel = (index: number) => workingBuffer.getChannelData(index).subarray(from, to);
+  const channels: Float32Array[] = [readChannel(0)];
   if (workingBuffer.numberOfChannels >= 2) {
-    channels.push(workingBuffer.getChannelData(1));
+    channels.push(readChannel(1));
   }
 
   const mp3Bytes = await encodePcmChannelsToMp3(channels, workingBuffer.sampleRate, kbps, {
     signal,
     onProgress: (ratio) => {
-      onProgress?.(0.2 + ratio * 0.78, '正在将完整音轨编码为 MP3...');
+      onProgress?.(0.2 + ratio * 0.78, encodingLabel);
     },
   });
 
-  onProgress?.(1, '完整 MP3 音轨已就绪');
+  onProgress?.(1, range ? '所选时段的 MP3 已就绪' : '完整 MP3 音轨已就绪');
   return {
     blob: new Blob([mp3Bytes], { type: 'audio/mpeg' }),
     mimeType: 'audio/mpeg',
