@@ -65,7 +65,12 @@ jobs:
         run: bun run build
 
       - name: 浏览器端到端测试（真实 Chrome + 模拟的 Gemini）
-        run: bun run test:e2e
+        run: |
+          git fetch --depth 1 origin main
+          git worktree add /tmp/base FETCH_HEAD
+          ln -s "$PWD/node_modules" /tmp/base/node_modules
+          (cd /tmp/base && bun run build:client)
+          BASE_DIST=/tmp/base/dist E2E_KEEP_EXPORTS=1 bun run test:e2e
         env:
           E2E_SCREENSHOT_DIR: ${{ runner.temp }}/e2e-screenshots
 
