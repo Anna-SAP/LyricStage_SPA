@@ -58,7 +58,7 @@ export async function startGemini() {
   return { state, url: `http://127.0.0.1:${port}`, close: () => server.close() };
 }
 
-export async function startApp(geminiUrl: string, dataDir: string, staticDir = DIST) {
+export async function startApp(geminiUrl: string, dataDir: string) {
   const probe = net.createServer();
   const port = await listen(probe);
   await new Promise((r) => probe.close(r));
@@ -67,12 +67,10 @@ export async function startApp(geminiUrl: string, dataDir: string, staticDir = D
     cwd: ROOT,
     env: {
       PATH: process.env.PATH || '',
-      SystemRoot: process.env.SystemRoot || '',
-      TEMP: process.env.TEMP || '',
       NODE_ENV: 'production',
       PORT: String(port),
       DATA_DIR: dataDir,
-      STATIC_DIR: staticDir,
+      STATIC_DIR: DIST,
       GEMINI_BASE_URL: geminiUrl,
     },
     stdio: ['ignore', 'pipe', 'pipe'],
