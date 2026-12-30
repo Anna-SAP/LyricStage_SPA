@@ -16,6 +16,16 @@ import {
   updateBackgroundVideoFraming,
 } from '../core/backgroundVideo';
 import { mapSongTimeToVideoPlaylist } from '../core/backgroundVideoPlaylist';
+import {
+  clampRangeTime,
+  formatExportRange,
+  formatRangeTime,
+  getExportSpan,
+  parseRangeTime,
+  resolveExportRange,
+  type ExportOptions,
+  type ExportRange,
+} from '../core/exportRange';
 import type { AudioExportResult } from '../export/audioMp3Exporter';
 import type { VideoExportResult } from '../export/videoExporter';
 import { useLoadedImages } from '../hooks/useLoadedImages';
@@ -95,14 +105,23 @@ function ExportFramePreview({
   peaks,
   aspect,
   images,
+  range,
+  jumpTo,
 }: {
   project: LyricVideoProject;
   peaks: number[];
   aspect: '16:9' | '9:16';
   images: Array<HTMLImageElement | null>;
+  /** 当前选择的时段；null = 完整时长，undefined = 时段还没填对 */
+  range: ExportRange | null | undefined;
+  /** 刚填好的开始 / 结束时间：预览跟着跳过去看那一帧 */
+  jumpTo: number | null;
 }) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [time, setTime] = useState(() => getDefaultPreviewTime(project));
+  useEffect(() => {
+    if (jumpTo !== null) setTime(jumpTo);
+  }, [jumpTo]);
   const frame = getFrameSizeForAspect(aspect);
   const duration = Math.max(0.1, project.duration);
 
@@ -177,7 +196,64 @@ function ExportFramePreview({
         onChange={(e) => setTime(Number(e.target.value))}
         className="w-full accent-[#E04F33] cursor-pointer"
       />
+      <div
+        data-testid="export-range-summary"
+        className="flex items-center justify-between text-xs text-[#A1A1AA] tabular-nums"
+      >
+        <span>{range === undefined ? '时段未填好' : range ? `导出 ${formatExportRange(range)}` : '导出完整时长'}</span>
+        <span>时长 {range === undefined ? '--:--' : formatRangeTime(getExportSpan(range, project.duration))}</span>
+      </div>
     </div>
+  );
+}
+
+/** 时段的一个输入框（mm:ss）。离开时把超出歌曲的时间钳回来，并让预览跳到那一刻。 */
+function RangeTimeInput({
+  id,
+  label,
+  value,
+  duration,
+  invalid,
+  onChange,
+  onCommit,
+}: {
+  id: string;
+  label: string;
+  value: string;
+  duration: number;
+  invalid: boolean;
+  onChange: (text: string) => void;
+  onCommit: (seconds: number) => void;
+}) {
+  const commit = () => {
+    const parsed = parseRangeTime(value);
+    if (parsed === null) return;
+    const clamped = clampRangeTime(parsed, duration);
+    onChange(formatRangeTime(clamped));
+    onCommit(clamped);
+  };
+  return (
+    <label htmlFor={id} className="flex flex-1 items-center gap-2 text-xs text-[#A1A1AA]">
+      <span className="shrink-0">{label}</span>
+      <input
+        id={id}
+        type="text"
+        autoComplete="off"
+        maxLength={6}
+        placeholder="mm:ss"
+        value={value}
+        aria-invalid={invalid}
+        aria-describedby={invalid ? 'export-range-error' : undefined}
+        onChange={(e) => onChange(e.target.value)}
+        onBlur={commit}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter') commit();
+        }}
+        className={`w-full min-w-0 rounded-lg border bg-[#0A0A0C] px-3 py-2 text-center font-mono text-sm tabular-nums text-[#F4F2ED] outline-none focus:border-[#E04F33] ${
+          invalid ? 'border-red-500/60' : 'border-white/10'
+        }`}
+      />
+    </label>
   );
 }
 
@@ -194,6 +270,9 @@ interface ExportModalProps {
   result: VideoExportResult | null;
   audioResult?: AudioExportResult | null;
   error: string | null;
+  /** 是否同时导出 MP3、导出哪一段 */
+  options: ExportOptions;
+  onChangeOptions: (options: ExportOptions) => void;
   onChangeAspect: (aspect: '16:9' | '9:16') => void;
   onStartExport: () => void;
   onCancelExport: () => void;
@@ -213,6 +292,8 @@ export function ExportModal({
   result,
   audioResult,
   error,
+  options,
+  onChangeOptions,
   onChangeAspect,
   onStartExport,
   onCancelExport,
@@ -228,7 +309,27 @@ export function ExportModal({
       : bgItems.map((item) => item.dataUrl),
   );
 
+  const [previewJump, setPreviewJump] = useState<number | null>(null);
+
   if (!open) return null;
+
+  const songDuration = Math.max(0, project?.duration ?? 0);
+  const resolvedRange = resolveExportRange(options, songDuration);
+  const rangeError = resolvedRange.ok ? null : resolvedRange.error;
+  const range = resolvedRange.ok ? resolvedRange.range : undefined;
+  const { includeMp3 } = options;
+  const changeOptions = (patch: Partial<ExportOptions>) => onChangeOptions({ ...options, ...patch });
+  const intro =
+    range === null
+      ? `将在本地浏览器把逐字动态画面与完整音轨合成为视频文件${
+          includeMp3 ? '，并同步导出一份完整 MP3 音频。' : '，不导出 MP3。'
+        }`
+      : `将在本地浏览器把${range ? ` ${formatExportRange(range)} ` : '所选时段'}的逐字动态画面与同一段音频合成为视频文件${
+          includeMp3 ? '，并同步导出这一段的 MP3 音频。' : '，不导出 MP3。'
+        }`;
+  const resultRangeLabel = result?.range
+    ? `（${formatExportRange(result.range)}，时长 ${formatRangeTime(getExportSpan(result.range, songDuration))}）`
+    : '';
 
   const showPreview = Boolean(project) && !isExporting && !result;
   const cropWarnings =
@@ -271,8 +372,8 @@ export function ExportModal({
           </button>
         </div>
 
-        <p className="mt-2 text-sm text-[#A1A1AA]">
-          将在本地浏览器把逐字动态画面与完整音轨合成为视频文件，并同步导出一份完整 MP3 音频。
+        <p data-testid="export-intro" className="mt-2 text-sm text-[#A1A1AA]">
+          {intro}
         </p>
 
         {!isExporting && !result && (
@@ -305,12 +406,81 @@ export function ExportModal({
               </div>
             </div>
 
+            <div role="radiogroup" aria-labelledby="export-range-label" className="space-y-2">
+              <div id="export-range-label" className="text-xs font-medium text-[#A1A1AA]">
+                导出时段
+              </div>
+              <div className="flex flex-wrap gap-x-6 gap-y-2 text-sm text-[#F4F2ED]">
+                {(
+                  [
+                    ['full', '完整时长'],
+                    ['custom', '自定义时段'],
+                  ] as const
+                ).map(([mode, label]) => (
+                  <label key={mode} className="inline-flex cursor-pointer items-center gap-2">
+                    <input
+                      type="radio"
+                      name="export-range-mode"
+                      value={mode}
+                      checked={options.rangeMode === mode}
+                      onChange={() => changeOptions({ rangeMode: mode })}
+                      className="accent-[#E04F33]"
+                    />
+                    {label}
+                  </label>
+                ))}
+              </div>
+              {options.rangeMode === 'custom' && (
+                <>
+                  <div className="flex items-center gap-4">
+                    <RangeTimeInput
+                      id="export-range-start"
+                      label="开始"
+                      value={options.startText}
+                      duration={songDuration}
+                      invalid={Boolean(rangeError)}
+                      onChange={(startText) => changeOptions({ startText })}
+                      onCommit={setPreviewJump}
+                    />
+                    <RangeTimeInput
+                      id="export-range-end"
+                      label="结束"
+                      value={options.endText}
+                      duration={songDuration}
+                      invalid={Boolean(rangeError)}
+                      onChange={(endText) => changeOptions({ endText })}
+                      onCommit={setPreviewJump}
+                    />
+                  </div>
+                  {rangeError && (
+                    <p id="export-range-error" role="alert" className="text-xs text-red-400">
+                      {rangeError}
+                    </p>
+                  )}
+                </>
+              )}
+            </div>
+
+            <label className="inline-flex cursor-pointer items-center gap-2 text-sm text-[#F4F2ED]">
+              <input
+                type="checkbox"
+                role="switch"
+                data-testid="export-include-mp3"
+                checked={includeMp3}
+                onChange={(e) => changeOptions({ includeMp3: e.target.checked })}
+                className="accent-[#E04F33]"
+              />
+              同时导出 MP3
+            </label>
+
             {project && showPreview && (
               <ExportFramePreview
                 project={project}
                 peaks={peaks ?? []}
                 aspect={aspect}
                 images={bgImages}
+                range={range}
+                jumpTo={previewJump}
               />
             )}
 
@@ -406,7 +576,7 @@ export function ExportModal({
 
             {keepsVideoAudio && (
               <p data-testid="export-video-audio-note" className="text-xs text-[#A1A1AA]">
-                已选择保留视频原音：视频文件的音轨是歌曲 + 视频原音；同步导出的 MP3 仍只有歌曲。
+                已选择保留视频原音：视频文件的音轨是歌曲 + 视频原音{includeMp3 ? '；同步导出的 MP3 仍只有歌曲。' : '。'}
               </p>
             )}
 
@@ -428,7 +598,8 @@ export function ExportModal({
               <button
                 type="button"
                 onClick={onStartExport}
-                className="inline-flex items-center gap-2 rounded-lg bg-[#E04F33] px-5 py-2 text-xs font-semibold text-white hover:bg-[#C94329] cursor-pointer"
+                disabled={Boolean(rangeError)}
+                className="inline-flex items-center gap-2 rounded-lg bg-[#E04F33] px-5 py-2 text-xs font-semibold text-white hover:bg-[#C94329] cursor-pointer disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-[#E04F33]"
               >
                 <Download className="h-3.5 w-3.5" />
                 <span>开始合成并下载</span>
@@ -471,6 +642,7 @@ export function ExportModal({
               <div className="min-w-0 space-y-1">
                 <div className="font-medium">
                   {audioResult ? '视频与 MP3 音频已准备就绪' : '视频文件已准备就绪'}
+                  {resultRangeLabel}
                 </div>
                 <div className="truncate text-xs text-emerald-200/80 tabular-nums">
                   {result.fileName} · {(result.blob.size / (1024 * 1024)).toFixed(2)} MB

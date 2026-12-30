@@ -375,7 +375,7 @@ export class VideoPlaylistPlayer {
   }
 
   /**
-   * 等当前这一条解出画面（实时录制开始前用）。文件失效 / 浏览器解不了 / 超时都算失败。
+   * 等当前这一条解出画面、并且没有在跳转（实时录制开始前用）。文件失效 / 浏览器解不了 / 超时都算失败。
    */
   whenActiveReady(timeoutMs: number): Promise<void> {
     return new Promise((resolve, reject) => {
@@ -383,7 +383,9 @@ export class VideoPlaylistPlayer {
       const check = () => {
         if (this.disposed) return reject(new Error('disposed'));
         const active = this.slots[this.activeSlot];
-        if (active.key !== null && active.el.readyState >= 2 && active.el.videoWidth > 0) return resolve();
+        if (active.key !== null && !active.el.seeking && active.el.readyState >= 2 && active.el.videoWidth > 0) {
+          return resolve();
+        }
         if (active.key === null || active.failed || Date.now() - startedAt > timeoutMs) {
           return reject(new Error('background video not ready'));
         }

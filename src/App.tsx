@@ -43,6 +43,7 @@ import {
   parseLyrics,
   resolveBilingualDisplayMode,
 } from './core/lyrics';
+import { getDefaultExportOptions, resolveExportRange, type ExportOptions } from './core/exportRange';
 import type { AudioExportResult } from './export/audioMp3Exporter';
 import type { VideoExportResult } from './export/videoExporter';
 import { alignmentStore, keepStorageIfQuiet } from './storage/alignmentStore';
@@ -145,6 +146,9 @@ export default function App() {
   const [exportProgress, setExportProgress] = useState(0);
   const [exportStage, setExportStage] = useState('');
   const [exportAspect, setExportAspect] = useState<'16:9' | '9:16'>('16:9');
+  // 是否带 MP3、导出哪一段：同一首作品反复打开导出窗口时保留（横屏竖屏各导一份不用重填），换了作品回到默认
+  const [exportOptions, setExportOptions] = useState<ExportOptions>(() => getDefaultExportOptions(0));
+  const exportOptionsForRef = useRef<string | null>(null);
   const [exportResult, setExportResult] = useState<VideoExportResult | null>(null);
   const [exportAudioResult, setExportAudioResult] = useState<AudioExportResult | null>(null);
   const [exportError, setExportError] = useState<string | null>(null);
@@ -941,6 +945,10 @@ export default function App() {
 
   const handleStartExport = async () => {
     if (!project || !activeAudioBuffer) return;
+    const resolvedRange = resolveExportRange(exportOptions, project.duration);
+    if (!resolvedRange.ok) return;
+    const { range } = resolvedRange;
+    const { includeMp3 } = exportOptions;
     setExportError(null);
     setExportResult(null);
     setExportAudioResult(null);
@@ -955,9 +963,9 @@ export default function App() {
       const width = exportAspect === '16:9' ? 1280 : 720;
       const height = exportAspect === '16:9' ? 720 : 1280;
 
-      const [{ exportLyricVideo }, { exportAudioAsMp3 }] = await Promise.all([
+      const [{ exportLyricVideo }, audioExporter] = await Promise.all([
         loadVideoExporter(),
-        loadAudioExporter(),
+        includeMp3 ? loadAudioExporter() : null,
       ]);
 
       const result = await exportLyricVideo({
@@ -967,26 +975,30 @@ export default function App() {
         width,
         height,
         fps: 30,
+        range,
         signal: controller.signal,
         onProgress: (ratio, label) => {
-          setExportProgress(0.02 + ratio * 0.9);
+          setExportProgress(0.02 + ratio * (audioExporter ? 0.9 : 0.98));
           setExportStage(label);
         },
       });
 
-      setExportProgress(0.93);
-      setExportStage('正在准备完整 MP3 音轨...');
-
-      const audioResult = await exportAudioAsMp3({
-        projectTitle: project.title,
-        audioBuffer: activeAudioBuffer,
-        sourceBlob: activeAudioBlob,
-        signal: controller.signal,
-        onProgress: (ratio, label) => {
-          setExportProgress(0.92 + ratio * 0.08);
-          setExportStage(label);
-        },
-      });
+      let audioResult: AudioExportResult | null = null;
+      if (audioExporter) {
+        setExportProgress(0.93);
+        setExportStage(range ? '正在准备所选时段的 MP3...' : '正在准备完整 MP3 音轨...');
+        audioResult = await audioExporter.exportAudioAsMp3({
+          projectTitle: project.title,
+          audioBuffer: activeAudioBuffer,
+          sourceBlob: activeAudioBlob,
+          range,
+          signal: controller.signal,
+          onProgress: (ratio, label) => {
+            setExportProgress(0.92 + ratio * 0.08);
+            setExportStage(label);
+          },
+        });
+      }
 
       setExportProgress(1);
       setExportResult(result);
@@ -1152,6 +1164,10 @@ export default function App() {
                 void loadExportModal();
                 void loadVideoExporter();
                 void loadAudioExporter();
+                if (exportOptionsForRef.current !== project.createdAt) {
+                  exportOptionsForRef.current = project.createdAt;
+                  setExportOptions(getDefaultExportOptions(project.duration));
+                }
                 setExportResult(null);
                 setExportAudioResult(null);
                 setExportError(null);
@@ -1194,6 +1210,8 @@ export default function App() {
         result={exportResult}
         audioResult={exportAudioResult}
         error={exportError}
+        options={exportOptions}
+        onChangeOptions={setExportOptions}
         onChangeAspect={setExportAspect}
         onStartExport={handleStartExport}
         onCancelExport={() => exportAbortRef.current?.abort()}

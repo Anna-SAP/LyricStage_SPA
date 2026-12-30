@@ -128,3 +128,47 @@ test('exportAudioAsMp3 passes through genuine MP3 sourceBlob and transcodes WAV 
   assert.equal(isMp3Bytes(outBytes), true);
   assert.ok(outBytes.length > 1000);
 });
+
+test('a clip MP3 contains only that part of the song, even when the source is already an MP3', async () => {
+  const sampleRate = 22050;
+  const songSeconds = 20;
+  // 第 n 秒整秒都是固定的一个值：编码器收到的是哪一段一看便知
+  const song = new Float32Array(sampleRate * songSeconds).map((_, i) => (Math.floor(i / sampleRate) + 1) / 100);
+  const read: Float32Array[] = [];
+  const realSubarray = song.subarray.bind(song);
+  song.subarray = ((from?: number, to?: number) => {
+    const part = realSubarray(from, to);
+    read.push(part);
+    return part;
+  }) as typeof song.subarray;
+  const buffer = {
+    sampleRate,
+    numberOfChannels: 1,
+    duration: songSeconds,
+    length: song.length,
+    getChannelData: () => song,
+  } as unknown as AudioBuffer;
+  const source = new Blob([new Uint8Array([0x49, 0x44, 0x33, 0x03, 0x00, 0x00])], { type: 'audio/mpeg' });
+
+  const clip = await exportAudioAsMp3({
+    projectTitle: '片段',
+    audioBuffer: buffer,
+    sourceBlob: source,
+    kbps: 128,
+    range: { start: 5, end: 12 },
+  });
+  assert.equal(clip.fileName, '片段_00-05-00-12.mp3');
+  assert.equal(read.length, 1);
+  assert.equal(read[0].length, 7 * sampleRate);
+  assert.ok(Math.abs(read[0][0] - 0.06) < 1e-6, '从第 5 秒开始');
+  assert.ok(Math.abs(read[0].at(-1)! - 0.12) < 1e-6, '到第 12 秒之前结束');
+  // 固定码率：文件大小就是时长（MP3 首尾最多多出几帧）
+  const seconds = (clip.blob.size * 8) / 128_000;
+  assert.ok(seconds >= 7 && seconds < 7.2, `MP3 时长 ${seconds}`);
+  assert.equal(isMp3Bytes(new Uint8Array(await clip.blob.arrayBuffer())), true);
+
+  // 不给时段：原样使用原文件，不带后缀
+  const full = await exportAudioAsMp3({ projectTitle: '片段', audioBuffer: buffer, sourceBlob: source, range: null });
+  assert.equal(full.fileName, '片段.mp3');
+  assert.equal(full.blob, source);
+});

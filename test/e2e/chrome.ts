@@ -95,6 +95,8 @@ export async function launchChrome(binary: string, profileDir: string) {
       expression,
       awaitPromise: true,
       returnByValue: true,
+      // 当作用户操作：没有它，页面里新建的 AudioContext 会一直停着（实时录制导出就不会走）
+      userGesture: true,
     });
     if (exceptionDetails) throw new Error(exceptionDetails.exception?.description ?? exceptionDetails.text);
     return result.value;
@@ -125,6 +127,17 @@ export async function launchChrome(binary: string, profileDir: string) {
         button?.click();
         return !!button;
       })()`);
+    },
+    /** 在输入框里填写并离开（React 要用原生 setter 才认） */
+    async fill(selector: string, value: string) {
+      await evaluate(`(() => {
+        const input = document.querySelector(${JSON.stringify(selector)});
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, ${JSON.stringify(value)});
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      })()`);
+      await sleep(50);
+      await evaluate(`document.querySelector(${JSON.stringify(selector)}).dispatchEvent(new FocusEvent('focusout', { bubbles: true }))`);
+      await sleep(50);
     },
     text: (selector: string): Promise<string> =>
       evaluate(`document.querySelector(${JSON.stringify(selector)})?.innerText ?? ''`),
