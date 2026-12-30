@@ -35,7 +35,7 @@ Express 服务端 (server.ts，Node 22)
 | `src/api/` | 前端调用服务端的封装（`aiAccess.ts`：AI 访问凭证、翻译引擎选择、`aiFetch`；`aiQueue.ts`：AI 串行队列与限流倒计时重试；`alignApi.ts`：提交对齐任务并轮询；`alignWithReuse.ts`：对齐的入口，先查保存的结果，没有才调用模型；`aiRunLog.ts`：最近的 AI 调用） |
 | `src/storage/` | 浏览器本地存储：`alignmentStore.ts` 把对齐结果存进 IndexedDB |
 | `src/hooks/` · `src/audio/` · `src/types/` | React hooks、音频工具与示例歌曲、类型 |
-| `test/fixtures/` | 测试夹具（歌词样例；`fake-yt-dlp.mjs` 是不联网的假 yt-dlp，链接导入的测试用它） |
+| `test/fixtures/` | 测试夹具（歌词样例；`fake-yt-dlp.mjs` 是不联网的假 yt-dlp，链接导入的测试用它；`video/` 是画着时间码的背景视频，导出的端到端测试用它） |
 | `Dockerfile` · `fly.toml` · `deploy/` | 生产镜像（含 ffmpeg 与固定版本的 yt-dlp）；Fly.io 部署配置；容器入口（Volume 权限）、部署与自动回滚（`fly-deploy.sh`）、部署后健康检查、测试分享脚本 |
 | `.github/workflows/ci-cd.yml` | CI（job `build-test`）与部署到 Fly.io（job `deploy`） |
 | `docs/reference/aistudio/` | 迁移前 AI Studio 对话中的参考截图（不参与构建） |
