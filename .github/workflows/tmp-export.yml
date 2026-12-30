@@ -6,12 +6,17 @@ permissions:
   contents: read
 jobs:
   run:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        part: [frame-by-frame, realtime, baseline]
+        include:
+          - { part: frame-by-frame, os: macos-latest }
+          - { part: frame-by-frame, os: ubuntu-latest }
+          - { part: realtime, os: macos-latest }
+          - { part: realtime, os: ubuntu-latest }
+          - { part: baseline, os: macos-latest }
     steps:
       - uses: actions/checkout@v7
       - uses: oven-sh/setup-bun@v2
@@ -33,7 +38,7 @@ jobs:
       - if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: shots-${{ matrix.part }}
+          name: shots-${{ matrix.part }}-${{ matrix.os }}
           path: ${{ runner.temp }}/shots
           if-no-files-found: ignore
           retention-days: 2

@@ -119,23 +119,29 @@ const PAGE_TOOLS = `
   };
   /** 每一秒中段的纯音频率 → 它是歌曲的第几秒；offset = 第一次换音的时刻与整秒差多少 */
   window.__readAudio = async (index) => {
-    const ctx = new OfflineAudioContext(1, 48000, 48000);
-    const audio = await ctx.decodeAudioData(await window.__downloads[index].blob.arrayBuffer());
-    const data = audio.getChannelData(0);
+    const { name, blob } = window.__downloads[index];
+    let data = window.__pcm;
+    let rate = window.__pcmRate;
+    if (!data || !name.endsWith('.mp4')) {
+      const audio = await new OfflineAudioContext(1, 48000, 48000).decodeAudioData(await blob.arrayBuffer());
+      data = audio.getChannelData(0);
+      rate = audio.sampleRate;
+    }
+    const duration = data.length / rate;
     const hz = (from, to) => {
       let first = -1, last = -1, count = 0;
-      for (let i = Math.round(from * 48000); i < Math.round(to * 48000) && i + 1 < data.length; i++) {
+      for (let i = Math.round(from * rate); i < Math.round(to * rate) && i + 1 < data.length; i++) {
         if (data[i] < 0 && data[i + 1] >= 0) {
           const at = i + data[i] / (data[i] - data[i + 1]);
           if (first < 0) first = at; else count++;
           last = at;
         }
       }
-      return count ? (count * 48000) / (last - first) : 0;
+      return count ? (count * rate) / (last - first) : 0;
     };
     const seconds = [];
-    for (let n = 0; n + 0.8 <= audio.duration; n++) seconds.push((hz(n + 0.3, n + 0.7) - 200) / 15);
-    return { duration: audio.duration, seconds };
+    for (let n = 0; n + 0.8 <= duration; n++) seconds.push((hz(n + 0.3, n + 0.7) - 200) / 15);
+    return { duration, seconds };
   };
   window.__setReferences = () => { window.__references = []; };
   window.__addReference = () => {
@@ -143,6 +149,47 @@ const PAGE_TOOLS = `
     window.__references.push(canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height).data);
   };
 `;
+
+/**
+ * Linux 版 Chrome 没有 AAC 编码器，逐帧 MP4 这条路在那里走不通。编码器不支持时换成一个替身：
+ * 记下收到的 PCM（声音从它核对），写进文件的是等长的静音 AAC 帧。macOS / Windows 上用真的编码器。
+ */
+const AAC_STAND_IN = `(() => {
+  const Real = window.AudioEncoder;
+  let standIn = false;
+  class StandIn {
+    constructor({ output }) { this.output = output; this.parts = []; }
+    configure(config) { this.config = config; }
+    encode(audio) {
+      const part = new Float32Array(audio.numberOfFrames);
+      audio.copyTo(part, { planeIndex: 0, format: 'f32-planar' });
+      this.parts.push(part);
+    }
+    async flush() {
+      const { sampleRate } = this.config;
+      const pcm = new Float32Array(this.parts.reduce((sum, part) => sum + part.length, 0));
+      let at = 0;
+      for (const part of this.parts) { pcm.set(part, at); at += part.length; }
+      window.__pcm = pcm;
+      window.__pcmRate = sampleRate;
+      const description = new Uint8Array(sampleRate === 48000 ? [0x11, 0x88] : [0x12, 0x08]);
+      const us = (samples) => Math.round((samples / sampleRate) * 1e6);
+      for (let i = 0; i < pcm.length; i += 1024) {
+        const data = new Uint8Array([0x01, 0x18, 0x20, 0x07]);
+        this.output(
+          new EncodedAudioChunk({ type: 'key', timestamp: us(i), duration: us(1024), data }),
+          { decoderConfig: { codec: 'mp4a.40.2', sampleRate, numberOfChannels: 1, description } },
+        );
+      }
+    }
+  }
+  window.AudioEncoder = function (init) { return standIn ? new StandIn(init) : new Real(init); };
+  window.AudioEncoder.isConfigSupported = async (config) => {
+    const real = await Real.isConfigSupported(config);
+    standIn = !real.supported;
+    return { config, supported: true };
+  };
+})();`;
 
 const NO_WEBCODECS = `Object.defineProperty(window, 'VideoEncoder', { value: undefined });`;
 
@@ -180,7 +227,7 @@ for (const mode of ['frame-by-frame', 'realtime'] as const) {
     p = await launchChrome(chrome, path.join(dir, 'profile'));
     await p.send('Page.setDownloadBehavior', { behavior: 'allow', downloadPath: downloads });
     await p.send('Page.addScriptToEvaluateOnNewDocument', {
-      source: PAGE_TOOLS + (mode === 'realtime' ? NO_WEBCODECS : ''),
+      source: PAGE_TOOLS + (mode === 'realtime' ? NO_WEBCODECS : AAC_STAND_IN),
     });
     await p.open(app.base);
     await p.evaluate(`sessionStorage.setItem('lyricstage.aiAccess.v1', ${JSON.stringify(JSON.stringify({ geminiApiKey: KEY }))})`);
@@ -236,6 +283,8 @@ for (const mode of ['frame-by-frame', 'realtime'] as const) {
         return names.every((n) => found.includes(n));
       });
       assert.equal(fs.readdirSync(downloads).length, expectedCount);
+      // 实时录制存成 MP4 还是 WebM 由浏览器支持什么决定
+      if (mode === 'realtime') names[0] = names[0].replace(/\.webm$/, '.mp4');
       return { names, seconds };
     };
     const keep = (label: string) => {
