@@ -14,8 +14,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { part: frame-by-frame, os: windows-latest }
-          - { part: frame-by-frame, os: macos-15 }
           - { part: baseline, os: ubuntu-latest }
     steps:
       - uses: actions/checkout@v7

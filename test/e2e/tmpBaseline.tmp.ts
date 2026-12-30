@@ -7,7 +7,7 @@ import path from 'node:path';
 import { DIST, startApp, startGemini } from './app.ts';
 import { findChrome, launchChrome, until } from './chrome.ts';
 
-const SEED = `(() => { let s = 7; Math.random = () => { s = (s * 1103515245 + 12345) % 2147483648; return s / 2147483648; }; })();
+const SEED = `(() => { let s = 7; Math.random = () => { s = (s * 1103515245 + 12345) % 2147483648; return s / 2147483648; }; const cid = CanvasRenderingContext2D.prototype.createImageData; CanvasRenderingContext2D.prototype.createImageData = function (...a) { s = 7; return cid.apply(this, a); }; })();
 (() => {
   const mix = (h, v) => Math.imul(h ^ v, 16777619) >>> 0;
   window.__v = { frames: 0, hash: 2166136261 }; window.__a = { chunks: 0, hash: 2166136261 };
