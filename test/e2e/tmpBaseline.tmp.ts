@@ -7,7 +7,25 @@ import path from 'node:path';
 import { DIST, startApp, startGemini } from './app.ts';
 import { findChrome, launchChrome, until } from './chrome.ts';
 
-const SEED = `(() => { let s = 7; Math.random = () => { s = (s * 1103515245 + 12345) % 2147483648; return s / 2147483648; }; })();`;
+const SEED = `(() => { let s = 7; Math.random = () => { s = (s * 1103515245 + 12345) % 2147483648; return s / 2147483648; }; })();
+(() => {
+  const mix = (h, v) => Math.imul(h ^ v, 16777619) >>> 0;
+  window.__v = { frames: 0, hash: 2166136261 }; window.__a = { chunks: 0, hash: 2166136261 };
+  const VF = window.VideoFrame, AD = window.AudioData;
+  window.VideoFrame = function (canvas, init) {
+    const d = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height).data;
+    let h = window.__v.hash;
+    for (let i = 0; i < d.length; i += 12) h = mix(h, d[i] | (d[i + 1] << 8) | (d[i + 2] << 16));
+    window.__v.hash = mix(mix(h, init.timestamp), init.duration); window.__v.frames++;
+    return new VF(canvas, init);
+  };
+  window.AudioData = function (init) {
+    let h = window.__a.hash; const b = new Uint32Array(init.data.buffer);
+    for (let i = 0; i < b.length; i++) h = mix(h, b[i]);
+    window.__a.hash = mix(mix(h, init.timestamp), init.numberOfFrames); window.__a.chunks++;
+    return new AD(init);
+  };
+})();`;
 function boxes(buf: Buffer) {
   const out: Record<string, string> = {};
   for (let i = 0; i < buf.length; ) {
@@ -43,12 +61,12 @@ test('TEMP default export equals main', { timeout: 600_000 }, async (t) => {
     await p.waitFor(`!!document.querySelector('[data-testid=export-frame-preview]')`);
     await p.click('开始合成并下载');
     await p.waitFor(`document.querySelector('[role=dialog]').innerText.includes('已准备就绪')`, 200_000);
-    await until('two files', () => fs.readdirSync(path.join(dir, 'd')).filter((n) => !n.endsWith('.crdownload')).length === 2);
+    await until('two files', () => fs.readdirSync(path.join(dir, 'd')).filter((n) => /\.mp[34]$/.test(n)).length === 2);
     const files = Object.fromEntries(fs.readdirSync(path.join(dir, 'd')).sort().map((n) => {
       const buf = fs.readFileSync(path.join(dir, 'd', n));
       return [n, n.endsWith('.mp4') ? boxes(buf) : crypto.createHash('sha256').update(buf).digest('hex').slice(0, 16)];
     }));
-    t.diagnostic(`${label} ${JSON.stringify({ files, dialog: await p.text('[role=dialog]') })}`);
+    t.diagnostic(`${label} ${JSON.stringify({ files, video: await p.evaluate('window.__v'), audio: await p.evaluate('window.__a'), dialog: await p.text('[role=dialog]') })}`);
     results.push(files);
     await p.kill(); await app.stop(); gemini.close();
   }
