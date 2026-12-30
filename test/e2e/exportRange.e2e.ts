@@ -93,11 +93,13 @@ const PAGE_TOOLS = `
     const ctx = canvas.getContext('2d', { willReadFrequently: true });
     const reads = [];
     for (const t of times) {
-      await seek(t);
+      // 第 0 帧也要 seek 过去：刚加载好时 <video> 可能还没有把它交出来
+      await seek(Math.max(t, 0.005));
       ctx.drawImage(video, 0, 0);
-      const row = canvas.height / 12;
+      // 12 条横码在画面高度的 10%–90%（上下留给遮幅黑边）：白、黑、哪一条视频、9 位的 0.1 秒数
+      const row = (canvas.height * 0.8) / 12;
       const level = (r) => {
-        const { data } = ctx.getImageData(Math.round(canvas.width * 0.01), Math.round((r + 0.3) * row), Math.round(canvas.width * 0.03), Math.round(row * 0.4));
+        const { data } = ctx.getImageData(Math.round(canvas.width * 0.01), Math.round(canvas.height * 0.1 + (r + 0.3) * row), Math.round(canvas.width * 0.03), Math.round(row * 0.4));
         let sum = 0;
         for (let i = 0; i < data.length; i += 4) sum += data[i] + data[i + 1] + data[i + 2];
         return sum / (data.length / 4) / 3;
