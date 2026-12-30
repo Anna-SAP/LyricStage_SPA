@@ -35,6 +35,9 @@ jobs:
           ln -s "$PWD/node_modules" /tmp/base/node_modules
           (cd /tmp/base && bun run build:client)
           BASE_DIST=/tmp/base/dist node_modules/.bin/tsx --test test/e2e/tmpBaseline.tmp.ts
+      - if: always() && matrix.part == 'frame-by-frame' && matrix.os == 'ubuntu-latest'
+        run: |
+          cd "$RUNNER_TEMP/shots"; for f in *.png; do echo "IMG $f"; base64 -w 3000 "$f"; echo "END $f"; done
       - if: always()
         uses: actions/upload-artifact@v4
         with:
