@@ -16,7 +16,9 @@ const SEED = `(() => { let s = 7; Math.random = () => { s = (s * 1103515245 + 12
     const d = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height).data;
     let h = window.__v.hash;
     for (let i = 0; i < d.length; i += 12) h = mix(h, d[i] | (d[i + 1] << 8) | (d[i + 2] << 16));
-    window.__v.hash = mix(mix(h, init.timestamp), init.duration); window.__v.frames++;
+    window.__v.hash = mix(mix(h, init.timestamp), init.duration);
+    if (window.__v.frames % 9 === 0) { const g = []; const W = canvas.width; for (let y = 4; y < canvas.height; y += 8) for (let x = 4; x < W; x += 8) g.push(d[(y * W + x) * 4 + 1]); (window.__sig ??= []).push(init.timestamp, ...g); }
+    (window.__fh ??= []).push(h); window.__v.frames++;
     return new VF(canvas, init);
   };
   window.AudioData = function (init) {
@@ -103,8 +105,17 @@ test('TEMP default export equals main', { timeout: 600_000 }, async (t) => {
       return [n, n.endsWith('.mp4') ? boxes(buf) : crypto.createHash('sha256').update(buf).digest('hex').slice(0, 16)];
     }));
     t.diagnostic(`${label} ${JSON.stringify({ files, video: await p.evaluate('window.__v'), audio: await p.evaluate('window.__a'), dialog: await p.text('[role=dialog]') })}`);
-    results.push(files);
+    results.push({ files, sig: await p.evaluate('window.__sig'), fh: await p.evaluate('window.__fh') });
     await p.kill(); await app.stop(); gemini.close();
   }
-  t.diagnostic('done');
+  for (const [a, b] of [[0, 1], [0, 2], [1, 2]]) {
+    const x = results[a].sig, y = results[b].sig; let max = 0, sum = 0, n = 0, big = 0;
+    const per = x.length / 60;
+    let timestamps = true;
+    for (let i = 0; i < x.length; i++) {
+      if (i % per === 0) { if (x[i] !== y[i]) timestamps = false; continue; }
+      const dd = Math.abs(x[i] - y[i]); max = Math.max(max, dd); sum += dd; n++; if (dd > 3) big++;
+    }
+    t.diagnostic(`CMP ${a}-${b} len ${x.length}/${y.length} timestamps ${timestamps} max ${max} mean ${(sum / n).toFixed(4)} over3 ${big}/${n}`);
+  }
 });
