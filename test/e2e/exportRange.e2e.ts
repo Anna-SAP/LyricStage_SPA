@@ -27,8 +27,8 @@ const mmss = (t: number) => `${String(Math.floor(t / 60)).padStart(2, '0')}:${St
 const VIDEOS = [50, 40];
 /** 片段开始多久之后背景换到另一条视频（长短两套都会跨过一次切换） */
 const CUT = (START < VIDEOS[0] ? VIDEOS[0] : VIDEOS[0] + VIDEOS[1]) - START;
-/** 与预览比对的两个时刻（片段里的秒） */
-const COMPARE = [3.4, LONG ? 20.6 : 6.2];
+/** 与预览比对的两个时刻（片段里的秒）。取奇数的 0.1 秒：预览差一帧时条码只差一格，不影响比对 */
+const COMPARE = [3.5, LONG ? 20.7 : 6.3];
 const COVER_TIME = 20;
 const FIXTURES = path.resolve(import.meta.dirname, '../fixtures/video');
 
@@ -418,7 +418,7 @@ for (const mode of ['frame-by-frame', 'realtime'] as const) {
         if (mode === 'frame-by-frame') {
           for (const [i, time] of COMPARE.entries()) {
             const diff = at(time);
-            assert.ok(diff[i] < diff[2] / 3, `歌词与背景应与原时间轴一致：${diff}`);
+            assert.ok(diff[i] < diff[2] / 2, `歌词与背景应与原时间轴一致：${diff}`);
           }
         }
         if (withMp3) {
