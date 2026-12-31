@@ -11,6 +11,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { MAX_QUEUED_FRAMES } from '../../src/export/encoderQueue.ts';
 import { DIST, KEY, startApp, startGemini } from './app.ts';
 import { findChrome, launchChrome, until, type Page } from './chrome.ts';
 
@@ -74,6 +75,15 @@ const PAGE_TOOLS = `
       return click.call(this);
     };
   })();
+  // 排队等着编码的帧最多到过多少（每一帧都占着整幅没压缩的画面）
+  window.__peakQueue = 0;
+  if (window.VideoEncoder) {
+    const encode = VideoEncoder.prototype.encode;
+    VideoEncoder.prototype.encode = function (...args) {
+      encode.apply(this, args);
+      window.__peakQueue = Math.max(window.__peakQueue, this.encodeQueueSize);
+    };
+  }
   window.__readVideo = async (index, times) => {
     const video = document.createElement('video');
     video.muted = true;
@@ -167,6 +177,7 @@ const AAC_STAND_IN = `(() => {
   class StandIn {
     constructor({ output }) { this.output = output; this.parts = []; }
     configure(config) { this.config = config; }
+    close() {}
     encode(audio) {
       const part = new Float32Array(audio.numberOfFrames);
       audio.copyTo(part, { planeIndex: 0, format: 'f32-planar' });
@@ -450,6 +461,10 @@ for (const mode of ['frame-by-frame', 'realtime'] as const) {
         assert.deepEqual(names, [`${title}.mp4`, `${title}.mp3`]);
         await checkVideo(0, 0, SONG_SECONDS, '实时完整');
       });
+    }
+    if (mode === 'frame-by-frame') {
+      const peak: number = await p.evaluate('window.__peakQueue');
+      assert.ok(peak > 0 && peak <= MAX_QUEUED_FRAMES, `排队等编码的帧最多 ${peak} 张`);
     }
     assert.deepEqual(p.errors, []);
   });
