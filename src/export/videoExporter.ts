@@ -28,6 +28,7 @@ import {
 } from '../video/videoAudio';
 import { createPlaylistFrameSource, type PlaylistFrameSource } from '../video/videoFrameProvider';
 import { VideoPlaylistPlayer } from '../video/videoPlaylistPlayer';
+import { flushEncoder, waitForEncoderQueue } from './encoderQueue';
 
 export interface VideoExportOptions {
   project: LyricVideoProject;
@@ -172,6 +173,7 @@ async function exportWithWebCodecsMp4(options: InternalExportOptions): Promise<V
         crops: getBackgroundVideos(options.project.customBackground).map((item) => getEffectiveSourceCrop(item.crop)),
       })
     : null;
+  const encoders: Array<VideoEncoder | AudioEncoder> = [];
   try {
     // 先真的取出开头那一帧：解不了的视频在这里就失败，不会编到一半才发现
     if (frameSource && videoBackground) {
@@ -184,8 +186,10 @@ async function exportWithWebCodecsMp4(options: InternalExportOptions): Promise<V
         );
       }
     }
-    return await encodeWebCodecsMp4(options, frameSource);
+    return await encodeWebCodecsMp4(options, frameSource, encoders);
   } finally {
+    // 取消或失败时队列里可能还有没编的帧：关掉编码器，画面占的内存马上释放
+    for (const encoder of encoders) if (encoder.state !== 'closed') encoder.close();
     frameSource?.dispose();
   }
 }
@@ -205,6 +209,8 @@ async function encodeWebCodecsMp4(
     videoBackground,
   }: InternalExportOptions,
   frameSource: PlaylistFrameSource | null,
+  /** 建好的编码器登记在这里，由调用方关闭 */
+  encoders: Array<VideoEncoder | AudioEncoder>,
 ): Promise<VideoExportResult> {
   const duration = Math.max(0.5, project.duration || audioBuffer.duration);
   const channels = Math.min(2, audioBuffer.numberOfChannels || 1);
@@ -226,12 +232,17 @@ async function encodeWebCodecsMp4(
     fastStart: 'in-memory',
   });
 
+  let videoChunks = 0;
   const videoEncoder = new VideoEncoder({
-    output: (chunk, meta) => muxer.addVideoChunk(chunk, meta),
+    output: (chunk, meta) => {
+      videoChunks += 1;
+      muxer.addVideoChunk(chunk, meta);
+    },
     error: (err) => {
       throw err;
     },
   });
+  encoders.push(videoEncoder);
   videoEncoder.configure({
     codec: 'avc1.42001f',
     width,
@@ -246,6 +257,7 @@ async function encodeWebCodecsMp4(
       throw err;
     },
   });
+  encoders.push(audioEncoder);
   audioEncoder.configure({
     codec: 'mp4a.40.2',
     sampleRate,
@@ -325,6 +337,8 @@ async function encodeWebCodecsMp4(
 
     const timestampUs = Math.round(exportTime * 1_000_000);
     const durationUs = Math.round((1 / fps) * 1_000_000);
+    // 编码器跟不上就等它，不把整首歌的画面堆在内存里
+    await waitForEncoderQueue(videoEncoder, { getOutputCount: () => videoChunks, signal });
     const videoFrame = new VideoFrame(canvas, { timestamp: timestampUs, duration: durationUs });
     videoEncoder.encode(videoFrame, { keyFrame: frameIdx % (fps * 2) === 0 });
     videoFrame.close();
@@ -337,7 +351,7 @@ async function encodeWebCodecsMp4(
   }
 
   onProgress?.(0.97, '正在封装 MP4 视频文件...');
-  await videoEncoder.flush();
+  await flushEncoder(videoEncoder, { getOutputCount: () => videoChunks, signal });
   await audioEncoder.flush();
   muxer.finalize();
 
