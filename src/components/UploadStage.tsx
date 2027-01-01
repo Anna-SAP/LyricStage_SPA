@@ -18,11 +18,13 @@ import {
   buildBilingualTxtFileName,
   formatBilingualTxtDownload,
 } from '../core/bilingualTranslate';
+import type { AlignProgressState } from '../core/alignProgress';
 import { formatSavedAt, type SavedAlignment } from '../core/savedAlignment';
 import { countDirectiveLines, countSpeakableUnits, parseLyrics } from '../core/lyrics';
 import { normalizeTitleTranslation } from '../core/songTitle';
 import { useLyricTranslation, type TranslationApplyExtras } from '../hooks/useLyricTranslation';
 import { renderLyricVideoFrame } from '../renderer/lyricVideoRenderer';
+import { AlignProgressBar } from './AlignProgressBar';
 import { LyricTranslationToolbar } from './LyricTranslationToolbar';
 import { TitleTranslationField } from './TitleTranslationField';
 
@@ -42,6 +44,8 @@ interface UploadStageProps {
   isGenerating: boolean;
   isExportingMp3: boolean;
   generationStage: string;
+  /** 对齐进度条（进行中，或刚失败的那一次）；null = 不显示 */
+  alignProgress: AlignProgressState | null;
   errorMessage: string | null;
   onChangeSongTitle: (title: string) => void;
   onChangeSongTitleTranslation: (translation: string) => void;
@@ -55,6 +59,8 @@ interface UploadStageProps {
   onGenerate: () => void;
   /** 不用保存的结果，重新对齐 */
   onRealign: () => void;
+  /** 对齐失败后，按刚才的方式再来一次 */
+  onRetryGenerate: () => void;
   onExportMp3: () => void;
   onLoadSample: () => void;
   onClearError: () => void;
@@ -69,6 +75,7 @@ export function UploadStage({
   isGenerating,
   isExportingMp3,
   generationStage,
+  alignProgress,
   errorMessage,
   onChangeSongTitle,
   onChangeSongTitleTranslation,
@@ -80,6 +87,7 @@ export function UploadStage({
   savedAlignment,
   onGenerate,
   onRealign,
+  onRetryGenerate,
   onExportMp3,
   onLoadSample,
   onClearError,
@@ -209,6 +217,8 @@ export function UploadStage({
     audioFile && !isGenerating && !isExportingMp3 && !translationCtrl.isTranslating,
   );
   const canExportMp3 = Boolean(audioFile && !isGenerating && !isExportingMp3);
+  /** 对齐失败的原因已经写在变红的进度条里，上面的错误条不再重复一遍 */
+  const alignFailureShown = alignProgress?.status === 'failed';
 
   const handleApplyRawTranslations = (
     translations: Map<number, string>,
@@ -767,7 +777,7 @@ export function UploadStage({
               )}
             </div>
 
-            {errorMessage && (
+            {errorMessage && !alignFailureShown && (
               <div
                 role="alert"
                 className="flex items-start justify-between gap-3 rounded-xl border border-red-500/30 bg-red-950/30 px-4 py-3 text-sm text-red-200"
@@ -797,8 +807,10 @@ export function UploadStage({
                   <>
                     <Loader2 className="h-4 w-4 animate-spin" />
                     <span>
-                      {generationStage ||
-                        (lyricFile ? '正在对齐人声与生成动态画面...' : '正在识别歌词并对齐生成动态画面...')}
+                      {alignProgress
+                        ? '正在生成歌词视频...'
+                        : generationStage ||
+                          (lyricFile ? '正在对齐人声与生成动态画面...' : '正在识别歌词并对齐生成动态画面...')}
                     </span>
                   </>
                 ) : (
@@ -837,6 +849,15 @@ export function UploadStage({
                 )}
               </button>
             </div>
+
+            {alignProgress && (
+              <AlignProgressBar
+                progress={alignProgress}
+                canRetry={canGenerate}
+                onRetry={onRetryGenerate}
+                onDismiss={onClearError}
+              />
+            )}
 
             {savedAlignment && !isGenerating && (
               <p data-testid="saved-alignment-hint" className="text-xs leading-relaxed text-[#A1A1AA]">
