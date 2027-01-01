@@ -96,6 +96,7 @@ bun run build && bun run start    # 默认端口 3000，可用 PORT 覆盖
 | `OPENAI_MODEL_TRANSLATE` | `gpt-6.2-sol` | 访客自带 OpenAI Key 时的翻译模型 |
 | `AI_RETRY_BASE_MS` | `8000` | 池内模型全部被限流后第一次重试的等待（毫秒），之后逐次翻倍；供应商给了更长的恢复时间时以它为准 |
 | `AI_RETRY_MAX_WAIT_SECONDS` | `150` | 一个对齐任务里等限流恢复累计最多多久；超过就报错并写明预计恢复时间 |
+| `ALIGN_STREAM_PROGRESS` | `true` | 对齐的模型调用用流式接口，进度条在对齐阶段显示真实百分比（模型已返回的句子数）。设为 `false` 回到一次性返回：对齐阶段只有滚动条纹，其余行为不变 |
 | `PORT` | `3000` | 监听端口（镜像内为 8080） |
 | `APP_URL` | 空 | 对外地址，用于生成分享链接；空则取请求的 Host |
 | `DATA_DIR` | `.data` | 分享与用量账本目录；生产指向持久化存储 |

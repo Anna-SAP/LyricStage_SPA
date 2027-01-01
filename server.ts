@@ -66,6 +66,7 @@ import {
   type PoolEvent,
 } from './server/modelPool.ts';
 import { describeUpstreamFailure } from './server/upstreamErrors.ts';
+import { collectAlignStream, type AlignStreamResult } from './server/alignStream.ts';
 import { EngineOutputError, translateWithClaude, translateWithOpenAi } from './server/translateEngines.ts';
 import {
   AI_ENGINE_IDS,
@@ -813,6 +814,8 @@ interface AlignJobState {
   stage: string;
   /** 任务走到哪一步（准备音频 / 听写 / 对齐）。换模型、重试的文案不改变它：浏览器每秒才查一次，单看文案分不清 */
   phase: AlignServerPhase;
+  /** 对齐这一步的进度（0–1，模型已经返回的句子数 / 总句数）；还量不出来时没有 */
+  progress?: number;
   result?: unknown;
   error?: string;
   errorCode?: string;
@@ -1164,8 +1167,14 @@ async function performAlignment(params: {
   fileName?: string;
   onStage?: (stage: string) => void;
   onWait?: AlignWaitHandler;
+  /**
+   * 对齐这一步的进度（0–1）；null = 新的一次尝试刚开始，还量不出来。
+   * 给了它（且没有关掉 ALIGN_STREAM_PROGRESS）才用流式接口，同步兜底接口仍是一次性返回。
+   */
+  onAlignProgress?: (fraction: number | null) => void;
 }) {
-  const { session, audioBuffer, mimeType, duration, indexedLyrics, fileName, onStage, onWait } = params;
+  const { session, audioBuffer, mimeType, duration, indexedLyrics, fileName, onStage, onWait, onAlignProgress } =
+    params;
 
   const hasUserLyrics = Array.isArray(indexedLyrics) && indexedLyrics.length > 0;
   onStage?.(hasUserLyrics ? ALIGN_SERVER_STAGE.prepareWithLyrics : ALIGN_SERVER_STAGE.prepareAuto);
@@ -1275,8 +1284,11 @@ async function performAlignment(params: {
         }
       },
       call: async (candidate, attempt) => {
-        const response = await callGemini(session, 'align', candidate.model, () =>
-          session.client.models.generateContent({
+        // 换了模型或重试：之前那次的进度不算数
+        onAlignProgress?.(null);
+        const streamed = Boolean(onAlignProgress) && config.alignStreamProgress;
+        const response = await callGemini(session, 'align', candidate.model, async (): Promise<Partial<AlignStreamResult>> => {
+          const request = {
             model: candidate.model,
             contents: { parts: contentsParts as never },
             config: {
@@ -1348,8 +1360,27 @@ async function performAlignment(params: {
                 required: ['analysis', 'lines'],
               },
             },
-          }),
-        );
+          };
+          if (!streamed) {
+            const whole = await session.client.models.generateContent(request);
+            return { text: whole.text, usageMetadata: whole.usageMetadata };
+          }
+          // 同一个请求、同一份回答，只是边生成边返回：数已经返回的句子当进度
+          // 连不上、被限流这类在开始返回之前就出的错，和一次性返回时是同一种错误，原样抛出
+          const stream = await session.client.models.generateContentStream(request);
+          try {
+            return await collectAlignStream(stream, compactInputLines.length, (fraction) => onAlignProgress?.(fraction));
+          } catch (err) {
+            // 中途失败：这一次的进度作废，等重试 / 换模型期间不再显示它
+            onAlignProgress?.(null);
+            // 供应商在流里报的错（429 / 503…）带着状态码，照旧交给模型池；
+            // 没有状态码的是连接断了：与一次性返回时一样不重发，但把话说清楚（原始报错只有一个 "terminated"）
+            if (typeof (err as { status?: unknown })?.status === 'number' || isAppError(err)) throw err;
+            throw Object.assign(new EngineOutputError('与 Gemini 的连接在返回对齐结果的途中断开了，这一次没有完成。请直接重试。'), {
+              code: 'STREAM_INTERRUPTED',
+            });
+          }
+        });
 
         const rawJson = (response.text ?? '{}').trim();
         const parsed = JSON.parse(rawJson);
@@ -2371,6 +2402,9 @@ export async function startServer(): Promise<Server> {
           job.phase = classifyServerStage(stage).phase ?? job.phase;
           job.waitUntil = undefined;
         },
+        onAlignProgress: (fraction) => {
+          job.progress = fraction ?? undefined;
+        },
         onWait: ({ waitMs, until, round, maxRounds }) => {
           job.waitUntil = until;
           job.waitLabel = `第 ${round}/${maxRounds} 次`;
@@ -2430,6 +2464,7 @@ export async function startServer(): Promise<Server> {
           ? describeRateLimitWaitStage(Math.ceil(waitMs / 1000), job.waitLabel)
           : job.stage,
       phase: job.phase,
+      progress: job.status === 'pending' && waitMs <= 0 ? job.progress : undefined,
       waitedMs: job.waitedMs,
       retryAfterSec: job.retryAfterSec,
       result: job.status === 'completed' ? job.result : undefined,

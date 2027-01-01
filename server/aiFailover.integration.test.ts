@@ -15,6 +15,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { decodeAiRunHeader, type AiRunInfo } from '../src/core/aiRun.ts';
+import { matchGenerateUrl, sendGenerateReply, type StreamOptions } from '../test/fixtures/fakeGeminiReply.ts';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
 const GEMINI_KEY = 'AIzaSyVISITORkeyForFailoverTests00000-FAKE';
@@ -29,6 +30,8 @@ const TRANSCRIBE = 'gemini-3.5-transcribe';
 interface UpstreamCall {
   engine: 'gemini' | 'claude' | 'openai';
   kind: 'generate' | 'interaction' | 'messages' | 'responses';
+  /** generateContent 走的是流式接口（对齐任务） */
+  stream: boolean;
   model: string;
   key: string;
   body: Record<string, any>;
@@ -38,6 +41,8 @@ interface UpstreamReply {
   body: unknown;
   headers?: Record<string, string>;
   delayMs?: number;
+  /** 流式接口怎么把回答切块发回去 */
+  stream?: StreamOptions;
 }
 type Behavior = (call: UpstreamCall, nth: number) => UpstreamReply;
 
@@ -50,25 +55,23 @@ async function startUpstream() {
     req.on('end', () => {
       const body = raw ? JSON.parse(raw) : {};
       const url = req.url || '';
-      const gen = url.match(/models\/([^:/?]+):generateContent/);
+      const gen = matchGenerateUrl(url);
       const bearer = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '');
       const call: UpstreamCall = url.includes('/v1/messages')
-        ? { engine: 'claude', kind: 'messages', model: body.model, key: String(req.headers['x-api-key'] || bearer), body }
+        ? { engine: 'claude', kind: 'messages', stream: false, model: body.model, key: String(req.headers['x-api-key'] || bearer), body }
         : url.includes('/v1/responses')
-          ? { engine: 'openai', kind: 'responses', model: body.model, key: bearer, body }
+          ? { engine: 'openai', kind: 'responses', stream: false, model: body.model, key: bearer, body }
           : {
               engine: 'gemini',
               kind: gen ? 'generate' : 'interaction',
-              model: gen ? gen[1] : String(body.model || ''),
+              stream: Boolean(gen?.stream),
+              model: gen ? gen.model : String(body.model || ''),
               key: String(req.headers['x-goog-api-key'] || ''),
               body,
             };
       calls.push(call);
       const out = state.behavior(call, calls.filter((c) => c.model === call.model).length);
-      setTimeout(() => {
-        res.writeHead(out.status, { 'Content-Type': 'application/json', ...out.headers });
-        res.end(JSON.stringify(out.body));
-      }, out.delayMs ?? 0);
+      setTimeout(() => void sendGenerateReply(res, out, call.stream, out.stream), out.delayMs ?? 0);
     });
   });
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
@@ -303,10 +306,16 @@ function startAlign(base: string, serverAudioId: string, headers: Record<string,
   return postJson(`${base}/api/align/start`, { serverAudioId, duration: 1, indexedLyrics: lyrics, fileName: 'song.wav' }, headers);
 }
 
-async function waitForJob(base: string, jobId: string, onStage?: (stage: string) => void) {
+async function waitForJob(
+  base: string,
+  jobId: string,
+  onStage?: (stage: string) => void,
+  onStatus?: (status: Record<string, any>) => void,
+) {
   for (let i = 0; i < 400; i += 1) {
     const json = (await (await fetch(`${base}/api/align/status/${jobId}`)).json()) as Record<string, any>;
     onStage?.(String(json.stage));
+    onStatus?.(json);
     if (json.status !== 'pending') return json;
     await new Promise((r) => setTimeout(r, 25));
   }
@@ -459,6 +468,150 @@ test('align and transcribe: Gemini model pool failover', async (t) => {
   });
 
   assertNoSecrets(app);
+});
+
+test('align: the model answer is streamed and the job reports how many lines have come back', async (t) => {
+  const up = await startUpstream();
+  const app = await startApp({ ...up.env, ACCESS_MODE: 'byok', AI_RETRY_BASE_MS: '100', AI_RETRY_MAX_WAIT_SECONDS: '10' });
+  t.after(async () => {
+    await app.stop();
+    up.close();
+  });
+  const LINES = 20;
+  const lyrics = Array.from({ length: LINES }, (_, i) => ({
+    lineIndex: i,
+    text: `${LYRIC_LINE} ${i}`,
+    tokens: [{ tokenIndex: 0, token: 'A' }],
+  }));
+  /** 任务进行中每次查询看到的对齐进度（没有数字记 null） */
+  const watch = async (jobId: string) => {
+    const seen: Array<number | null> = [];
+    const job = await waitForJob(app.base, jobId, undefined, (s) => {
+      if (s.status === 'pending' && s.phase === 'align') seen.push(typeof s.progress === 'number' ? s.progress : null);
+    });
+    return { job, seen, numbers: seen.filter((p): p is number => p !== null) };
+  };
+  const nonDecreasing = (values: number[]) => values.every((v, i) => i === 0 || v >= values[i - 1]);
+
+  await t.test('progress follows the lines as they arrive; nothing is shown before the first one', async () => {
+    up.reset(() => ({ ...generated(alignment(LINES), 300), stream: { pieces: 10, pieceDelayMs: 80 } }));
+    const start = await startAlign(app.base, await uploadAudio(app.base, 31), geminiKey(31), lyrics);
+    assert.equal(start.json.progress, undefined);
+    const { job, seen, numbers } = await watch(start.json.jobId);
+    assert.equal(job.status, 'completed', JSON.stringify(job));
+    assert.equal(job.progress, undefined, 'a finished job has a result, not a progress');
+    assert.equal(up.calls.length, 1);
+    assert.equal(up.calls[0].stream, true);
+    assert.equal(up.calls[0].model, HYDROGEN);
+
+    assert.equal(seen[0], null, '模型还没开始返回时没有数字');
+    assert.ok(numbers.length >= 5, `只看到 ${numbers.length} 次进度`);
+    assert.ok(nonDecreasing(numbers), numbers.join(','));
+    assert.ok(numbers.every((p) => p >= 0 && p <= 0.99), numbers.join(','));
+    assert.ok(numbers.some((p) => p > 0.2 && p < 0.8), `中间没有看到进度：${numbers.join(',')}`);
+    assert.ok(numbers.at(-1)! >= 0.7, numbers.join(','));
+
+    // 结果与一次性返回时相同：每一句、歌曲分析、用量都在
+    assert.equal(job.result.lines.length, LINES);
+    assert.deepEqual(job.result.lines[7], { lineIndex: 7, start: 7, end: 7.5, tokens: [{ tokenIndex: 0, start: 7, end: 7.5 }] });
+    assert.equal(job.result.analysis.moodLabelZh, '午夜倾诉');
+    assert.equal(job.result.aiRuns[0].model, HYDROGEN);
+    assert.match(app.logs(), /"event":"ai_call".*"feature":"align".*"outcome":"ok".*"tokens":100/);
+  });
+
+  await t.test('an error in the middle of the stream: the next model starts from nothing and still finishes', async () => {
+    const overloaded = { error: { code: 503, status: 'UNAVAILABLE', message: 'The model is overloaded.' } };
+    up.reset((call) => ({
+      ...generated(alignment(LINES), 100),
+      stream:
+        call.model === HYDROGEN
+          ? { pieces: 10, pieceDelayMs: 60, failAfter: { piece: 6, body: overloaded } }
+          : { pieces: 4, pieceDelayMs: 150 },
+    }));
+    const start = await startAlign(app.base, await uploadAudio(app.base, 32), geminiKey(32), lyrics);
+    const { job, seen, numbers } = await watch(start.json.jobId);
+    assert.equal(job.status, 'completed', JSON.stringify(job));
+    assert.deepEqual(up.models(), [HYDROGEN, LITE], '503 后按原有的重试序列换到兜底模型');
+    assert.equal(job.result.lines.length, LINES);
+    assert.equal(job.result.aiRuns[0].model, LITE);
+    assert.ok(numbers.some((p) => p >= 0.2), `第一次尝试应该已经有进度：${numbers.join(',')}`);
+    // 换模型后进度从头来过（界面上的百分比只增不减，由前端保证）
+    const dropped = seen.findIndex((p, i) => i > 0 && typeof seen[i - 1] === 'number' && (p === null || p < (seen[i - 1] as number)));
+    assert.ok(dropped > 0, `没有看到进度重新开始：${seen.join(',')}`);
+    assert.match(app.logs(), /"event":"ai_call".*"feature":"align".*"model":"gemini-4-hydrogen".*"outcome":"error".*"errorKind":"http_503"/);
+  });
+
+  await t.test('the connection drops in the middle of the answer: the job ends with a message, nothing is left hanging', async () => {
+    up.reset(() => ({ ...generated(alignment(LINES), 100), stream: { pieces: 10, pieceDelayMs: 40, failAfter: { piece: 5 } } }));
+    const start = await startAlign(app.base, await uploadAudio(app.base, 37), geminiKey(37), lyrics);
+    const { job } = await watch(start.json.jobId);
+    assert.equal(job.status, 'failed', JSON.stringify(job));
+    assert.equal(job.error, '与 Gemini 的连接在返回对齐结果的途中断开了，这一次没有完成。请直接重试。');
+    assert.deepEqual(up.models(), [HYDROGEN], '和一次性返回时一样，连接断了不自动重发');
+    assert.match(app.logs(), /"event":"ai_call".*"feature":"align".*"outcome":"error".*"errorKind":"stream_interrupted"/);
+    assert.equal(job.progress, undefined);
+    assert.ok(up.calls.every((c) => c.stream));
+    // 服务器还活着，下一个任务照常完成
+    up.reset(() => ({ ...generated(alignment(LINES)), stream: { pieces: 3 } }));
+    const next = await startAlign(app.base, await uploadAudio(app.base, 38), geminiKey(37), lyrics);
+    assert.equal((await waitForJob(app.base, next.json.jobId)).status, 'completed');
+  });
+
+  await t.test('a limit on the first request is handled exactly as before', async () => {
+    up.reset((call) => (call.model === HYDROGEN ? limited('Minute', '37s') : { ...generated(alignment(LINES), 150), stream: { pieces: 3 } }));
+    const start = await startAlign(app.base, await uploadAudio(app.base, 33), geminiKey(33), lyrics);
+    const stages = new Set<string>();
+    const job = await waitForJob(app.base, start.json.jobId, (s) => stages.add(s));
+    assert.equal(job.status, 'completed', JSON.stringify(job));
+    assert.deepEqual(up.models(), [HYDROGEN, HELIUM]);
+    assert.ok(up.calls.every((c) => c.stream));
+    assert.ok([...stages].some((s) => s.includes(`${HYDROGEN} 被限流（每分钟请求数超限），已自动改用 ${HELIUM}`)), [...stages].join('|'));
+    const log = app.logs().split('\n').find((l) => l.includes('"outcome":"error"') && l.includes(HYDROGEN) && l.includes('http_429')) ?? '';
+    assert.match(log, /"limit":"rpm".*"retryAfterSec":37/);
+  });
+
+  await t.test('auto lyrics: only the alignment call is streamed', async () => {
+    const isTranscription = (call: UpstreamCall) => !JSON.stringify(call.body).includes('Indexed Lyrics JSON');
+    up.reset((call) =>
+      isTranscription(call)
+        ? generated(JSON.stringify({ hasVocals: true, lines: [LYRIC_LINE, 'Second line of the song'] }))
+        : { ...generated(alignment(2), 100), stream: { pieces: 2, pieceDelayMs: 80 } },
+    );
+    const start = await startAlign(app.base, await uploadAudio(app.base, 34), geminiKey(34), []);
+    const job = await waitForJob(app.base, start.json.jobId);
+    assert.equal(job.status, 'completed', JSON.stringify(job));
+    assert.deepEqual(up.calls.map((c) => `${c.model}${c.stream ? '/stream' : ''}`), [TRANSCRIBE, `${HYDROGEN}/stream`]);
+  });
+
+  await t.test('the synchronous fallback endpoint still gets the answer in one piece', async () => {
+    up.reset(() => generated(alignment(LINES)));
+    const res = await postJson(
+      `${app.base}/api/align`,
+      { serverAudioId: await uploadAudio(app.base, 35), duration: 1, indexedLyrics: lyrics, fileName: 'song.wav' },
+      geminiKey(35),
+    );
+    assert.equal(res.status, 200, JSON.stringify(res.json));
+    assert.equal(res.json.lines.length, LINES);
+    assert.deepEqual(up.calls.map((c) => c.stream), [false]);
+  });
+
+  assertNoSecrets(app);
+});
+
+test('align: ALIGN_STREAM_PROGRESS=false goes back to one answer in one piece, without a progress number', async (t) => {
+  const up = await startUpstream();
+  const app = await startApp({ ...up.env, ACCESS_MODE: 'byok', ALIGN_STREAM_PROGRESS: 'false' });
+  t.after(async () => {
+    await app.stop();
+    up.close();
+  });
+  up.reset(() => generated(alignment(), 300));
+  const start = await startAlign(app.base, await uploadAudio(app.base, 36), geminiKey(36));
+  const seen: unknown[] = [];
+  const job = await waitForJob(app.base, start.json.jobId, undefined, (s) => seen.push(s.progress));
+  assert.equal(job.status, 'completed', JSON.stringify(job));
+  assert.deepEqual(up.calls.map((c) => c.stream), [false]);
+  assert.ok(seen.length >= 3 && seen.every((p) => p === undefined), JSON.stringify(seen));
 });
 
 test('align: transcription is remembered when only the alignment step was limited', async (t) => {

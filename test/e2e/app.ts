@@ -4,6 +4,7 @@ import http from 'node:http';
 import net from 'node:net';
 import path from 'node:path';
 import { until } from './chrome.ts';
+import { matchGenerateUrl, sendGenerateReply } from '../fixtures/fakeGeminiReply.ts';
 
 const ROOT = path.resolve(import.meta.dirname, '../..');
 export const DIST = path.join(ROOT, 'dist');
@@ -19,15 +20,33 @@ const listen = (server: http.Server | net.Server) =>
  * `state.limited = true` 时每个模型都回每分钟限流的 429（3 秒后恢复）。
  */
 export async function startGemini() {
-  const state = { calls: [] as string[], alignments: 0, delayMs: 0, transcribeDelayMs: 0, limited: false };
+  const state = {
+    calls: [] as string[],
+    alignments: 0,
+    delayMs: 0,
+    transcribeDelayMs: 0,
+    limited: false,
+    /** 流式对齐的回答分几块发回去（1 = 一次发完） */
+    streamPieces: 1,
+  };
   const server = http.createServer((req, res) => {
     let raw = '';
     req.on('data', (chunk) => (raw += chunk));
     req.on('end', () => {
-      const model = req.url?.match(/models\/([^:/?]+):generateContent/)?.[1] ?? 'other';
+      const target = matchGenerateUrl(req.url);
+      const model = target?.model ?? 'other';
       state.calls.push(model);
+      // 流式的对齐：先“听”四成的时间，其余时间里把回答分几块发回去
+      const pieces = target?.stream ? state.streamPieces : 1;
       const reply = (status: number, body: unknown, delay = 0) =>
-        setTimeout(() => res.writeHead(status, { 'Content-Type': 'application/json' }).end(JSON.stringify(body)), delay);
+        setTimeout(
+          () =>
+            void sendGenerateReply(res, { status, body }, Boolean(target?.stream), {
+              pieces,
+              pieceDelayMs: pieces > 1 ? (delay * 0.6) / pieces : 0,
+            }),
+          pieces > 1 ? delay * 0.4 : delay,
+        );
       const generated = (text: string, delay = 0) =>
         reply(200, { candidates: [{ content: { role: 'model', parts: [{ text }] }, finishReason: 'STOP' }] }, delay);
       if (state.limited) {

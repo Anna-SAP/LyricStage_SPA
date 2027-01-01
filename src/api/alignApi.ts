@@ -120,7 +120,7 @@ async function pollAlignmentJob(
       status: 'pending' | 'completed' | 'failed';
       stage?: string;
       phase?: string;
-      /** 服务端目前不返回；将来返回时（0–1）进度条直接用它 */
+      /** 对齐这一步已返回的句子占比（0–1）；还量不出来、或服务端关掉了流式时没有 */
       progress?: number;
       result?: AlignmentApiResponse;
       error?: string;
