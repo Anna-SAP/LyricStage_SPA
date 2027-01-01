@@ -1,5 +1,6 @@
 import type { AlignmentApiResponse } from '../types/lyricVideo';
 import { describeAiSwitch, readAiRunInfo } from '../core/aiRun';
+import type { AlignProgressEvent } from '../core/alignProgress';
 import { aiFetch } from './aiAccess';
 import { aiQueue } from './aiQueue';
 import { recordAiRun } from './aiRunLog';
@@ -57,14 +58,17 @@ export async function requestAlignment(
     getServerAudioId: (forceUpload: boolean) => Promise<string>;
     onStage: (stage: string) => void;
     submitStage: string;
+    /** 进度条用的阶段与进度；服务端状态接口的每次回答都原样转给它 */
+    onProgress?: (event: AlignProgressEvent) => void;
   },
   io: AlignmentIo = browserIo,
 ): Promise<AlignmentOutcome> {
-  const { getServerAudioId, onStage, submitStage } = params;
+  const { getServerAudioId, onStage, submitStage, onProgress } = params;
   let serverAudioId = await getServerAudioId(false);
   return aiQueue.run(
     async () => {
       onStage(submitStage);
+      onProgress?.({ type: 'phase', phase: 'submit' });
       const submit = () =>
         io.aiFetch('/api/align/start', {
           method: 'POST',
@@ -76,7 +80,7 @@ export async function requestAlignment(
         serverAudioId = await getServerAudioId(true);
         startResp = await submit();
       }
-      const startData = await safeParseApiJson<{ jobId?: string; stage?: string; error?: string }>(
+      const startData = await safeParseApiJson<{ jobId?: string; stage?: string; phase?: string; error?: string }>(
         startResp,
         '发起音频对齐请求失败',
       );
@@ -84,19 +88,26 @@ export async function requestAlignment(
         throw new Error(startData?.error || '发起音频对齐请求失败，请稍后重试。');
       }
       if (startData.stage) onStage(startData.stage);
+      onProgress?.({ type: 'server', stage: startData.stage, phase: startData.phase });
 
-      const result = await pollAlignmentJob(startData.jobId, onStage, io);
+      const result = await pollAlignmentJob(startData.jobId, onStage, onProgress, io);
       const runs = (result.aiRuns ?? []).map(readAiRunInfo).filter((run) => run !== null);
       runs.forEach(recordAiRun);
       return { result, switchNotice: runs.map(describeAiSwitch).filter(Boolean).join('') || null };
     },
-    { onQueued: () => onStage('排队中：等前一个 AI 请求完成...') },
+    {
+      onQueued: () => {
+        onStage('排队中：等前一个 AI 请求完成...');
+        onProgress?.({ type: 'phase', phase: 'queued', detail: '等前一个 AI 请求完成' });
+      },
+    },
   );
 }
 
 async function pollAlignmentJob(
   jobId: string,
   onStage: (stage: string) => void,
+  onProgress: ((event: AlignProgressEvent) => void) | undefined,
   io: AlignmentIo,
 ): Promise<AlignmentApiResponse> {
   const startedAt = io.now();
@@ -108,6 +119,9 @@ async function pollAlignmentJob(
     let statusData: {
       status: 'pending' | 'completed' | 'failed';
       stage?: string;
+      phase?: string;
+      /** 服务端目前不返回；将来返回时（0–1）进度条直接用它 */
+      progress?: number;
       result?: AlignmentApiResponse;
       error?: string;
       waitedMs?: number;
@@ -131,6 +145,14 @@ async function pollAlignmentJob(
     consecutiveErrors = 0;
     waitedMs = Math.max(waitedMs, Number(statusData.waitedMs) || 0);
     if (statusData.stage) onStage(statusData.stage);
+    if (statusData.status === 'pending') {
+      onProgress?.({
+        type: 'server',
+        stage: statusData.stage,
+        phase: statusData.phase,
+        progress: statusData.progress,
+      });
+    }
     if (statusData.status === 'completed' && statusData.result) return statusData.result;
     if (statusData.status === 'failed') {
       throw new Error(statusData.error || '音频对齐失败，请重试。');

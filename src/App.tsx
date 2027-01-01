@@ -19,6 +19,13 @@ import { TopBar } from './components/TopBar';
 import { UploadStage } from './components/UploadStage';
 import { applyAlignmentResponse } from './core/alignment';
 import {
+  advanceAlignProgress,
+  ALIGN_DONE_HOLD_MS,
+  startAlignProgress,
+  type AlignProgressEvent,
+  type AlignProgressState,
+} from './core/alignProgress';
+import {
   buildVideoBackground,
   DEFAULT_VIDEO_PLAYLIST_MAX_ITEMS,
   getBackgroundVideos,
@@ -112,6 +119,14 @@ export default function App() {
   const [isGenerating, setIsGenerating] = useState(false);
   const [isExportingMp3, setIsExportingMp3] = useState(false);
   const [generationStage, setGenerationStage] = useState('');
+  /** 对齐进度条；null = 没有在对齐，也没有刚失败的一次 */
+  const [alignProgress, setAlignProgress] = useState<AlignProgressState | null>(null);
+  const reportAlignProgress = useCallback(
+    (event: AlignProgressEvent) =>
+      setAlignProgress((prev) => prev && advanceAlignProgress(prev, event, Date.now())),
+    [],
+  );
+  const lastGenerationRef = useRef<'reuse' | 'fresh' | 'realign'>('reuse');
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   /** 对齐 / 听写时发生过模型降级：进入播放页后提示一次 */
   const [aiSwitchNotice, setAiSwitchNotice] = useState<string | null>(null);
@@ -440,7 +455,8 @@ export default function App() {
   const ensureServerAudioId = useCallback(
     async (
       state: AudioFileState,
-      onProgress?: (msg: string) => void,
+      /** uploaded = 已经传完的比例（0–1） */
+      onProgress?: (msg: string, uploaded: number) => void,
     ): Promise<string> => {
       if (state.serverAudioId) return state.serverAudioId;
 
@@ -454,6 +470,7 @@ export default function App() {
           totalChunks > 1
             ? `正在分片上传音频 (${idx + 1}/${totalChunks})...`
             : '正在上传音频...',
+          idx / totalChunks,
         );
         const slice = state.blob.slice(idx * chunkSize, (idx + 1) * chunkSize);
         const chunkBase64 = await blobToBase64(slice);
@@ -566,6 +583,7 @@ export default function App() {
   const handleGenerate = async (generation: 'reuse' | 'fresh' | 'realign' = 'reuse') => {
     if (!audioFileState || generatingRef.current) return;
     generatingRef.current = true;
+    lastGenerationRef.current = generation;
     try {
       await generateLyricVideo(audioFileState, generation);
     } finally {
@@ -607,9 +625,13 @@ export default function App() {
       getServerAudioId: (forceUpload) =>
         ensureServerAudioId(
           forceUpload ? { ...audioFileState, serverAudioId: undefined } : audioFileState,
-          setGenerationStage,
+          (msg, uploaded) => {
+            setGenerationStage(msg);
+            reportAlignProgress({ type: 'phase', phase: 'upload', progress: uploaded });
+          },
         ),
       onStage: setGenerationStage,
+      onProgress: reportAlignProgress,
       submitStage: hasUserLyrics ? '正在提交逐字人声对齐任务...' : '正在识别音频歌词并提交对齐任务...',
     });
   };
@@ -632,6 +654,8 @@ export default function App() {
       project && activeAudioBlob === audioFileState.blob ? project : null;
 
     setIsGenerating(true);
+    setAlignProgress(startAlignProgress(Date.now()));
+    let succeeded = false;
 
     try {
       const hasUserLyrics = Boolean(lyricFile && lyricFile.rawText.trim());
@@ -719,6 +743,13 @@ export default function App() {
           }
         : null;
 
+      // 调用过模型的这一次：进度先走到 100%，停一下再进结果页（直接用保存的结果时没有进度条，不用等）
+      if (!alignment.reused && generation !== 'realign') {
+        reportAlignProgress({ type: 'done' });
+        await new Promise((resolve) => setTimeout(resolve, ALIGN_DONE_HOLD_MS));
+      }
+      succeeded = true;
+
       setManagedAudioBlob(audioFileState.blob);
       setActiveAudioBuffer(audioFileState.audioBuffer);
       setActivePeaks(audioFileState.peaks);
@@ -731,9 +762,12 @@ export default function App() {
       // 重新对齐期间用户可能已经回到制作台：两处都记下，在哪一页就显示在哪一页
       setErrorMessage(message);
       if (generation === 'realign') setRealignError(message);
+      // 进度条留在原处变红，带着同一句错误
+      reportAlignProgress({ type: 'failed', error: message });
     } finally {
       setIsGenerating(false);
       setGenerationStage('');
+      if (succeeded) setAlignProgress(null);
     }
   };
 
@@ -1045,6 +1079,14 @@ export default function App() {
   };
 
   const alignmentSession = alignmentSessionRef.current;
+  // 还在查保存的结果（多半直接复用、不调用模型）时不出进度条；失败的那一条跟着错误提示一起消失
+  const visibleAlignProgress =
+    alignProgress &&
+    alignProgress.phase !== 'lookup' &&
+    (alignProgress.status !== 'failed' || alignProgress.error === errorMessage)
+      ? alignProgress
+      : null;
+
   const hasTimingEdits = Boolean(
     project &&
       alignmentSession &&
@@ -1117,6 +1159,7 @@ export default function App() {
           isGenerating={isGenerating}
           isExportingMp3={isExportingMp3}
           generationStage={generationStage}
+          alignProgress={visibleAlignProgress}
           errorMessage={errorMessage}
           onChangeSongTitle={(nextTitle) => {
             setSongTitle(nextTitle);
@@ -1134,6 +1177,7 @@ export default function App() {
           savedAlignment={availableAlignment}
           onGenerate={() => void handleGenerate('reuse')}
           onRealign={() => void handleGenerate('fresh')}
+          onRetryGenerate={() => void handleGenerate(lastGenerationRef.current === 'fresh' ? 'fresh' : 'reuse')}
           onExportMp3={handleExportStandaloneMp3}
           onLoadSample={handleLoadSample}
           onClearError={() => setErrorMessage(null)}

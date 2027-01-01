@@ -29,6 +29,13 @@ import {
 import { readTitleCardControls } from './src/core/titleCard.ts';
 import { readLyricColor } from './src/core/lyricColor.ts';
 import {
+  ALIGN_SERVER_STAGE,
+  classifyServerStage,
+  type AlignServerPhase,
+  describeOverloadRetryStage,
+  describeRateLimitWaitStage,
+} from './src/core/alignProgress.ts';
+import {
   extractSunoTrackFromHtml,
   isAllowedSunoMediaUrl,
   validateSunoShareUrl,
@@ -804,6 +811,8 @@ interface AlignJobState {
   id: string;
   status: 'pending' | 'completed' | 'failed';
   stage: string;
+  /** 任务走到哪一步（准备音频 / 听写 / 对齐）。换模型、重试的文案不改变它：浏览器每秒才查一次，单看文案分不清 */
+  phase: AlignServerPhase;
   result?: unknown;
   error?: string;
   errorCode?: string;
@@ -1021,7 +1030,7 @@ async function transcribeLyricsFromAudio(params: {
   const safeDuration =
     typeof duration === 'number' && Number.isFinite(duration) && duration > 0 ? duration : 180;
 
-  onStage?.('正在从音频中识别人声歌词...');
+  onStage?.(ALIGN_SERVER_STAGE.transcribe);
 
   const transcribePrompt = [
     `Song filename: ${typeof fileName === 'string' ? fileName : 'untitled.mp3'}`,
@@ -1159,7 +1168,7 @@ async function performAlignment(params: {
   const { session, audioBuffer, mimeType, duration, indexedLyrics, fileName, onStage, onWait } = params;
 
   const hasUserLyrics = Array.isArray(indexedLyrics) && indexedLyrics.length > 0;
-  onStage?.(hasUserLyrics ? '正在优化音频人声分析轨道...' : '正在准备音频以识别歌词...');
+  onStage?.(hasUserLyrics ? ALIGN_SERVER_STAGE.prepareWithLyrics : ALIGN_SERVER_STAGE.prepareAuto);
   const compact = await downsampleAudioForAlignment(audioBuffer, mimeType);
   const safeMime = normalizeAudioMimeType(compact.mimeType);
 
@@ -1256,13 +1265,13 @@ async function performAlignment(params: {
       onEvent: (event) => {
         logPoolEvent('align', event);
         if (event.type === 'overload_retry') {
-          onStage?.(`AI 语音服务繁忙，正在进行第 ${event.attempt} 次自动重试...`);
+          onStage?.(describeOverloadRetryStage(event.attempt));
         } else if (event.type === 'switch') {
           onStage?.(describeSwitchStage(event));
         } else if (event.type === 'wait') {
           onWait?.(event);
         } else {
-          onStage?.(hasUserLyrics ? '正在逐字对齐人声时间轴...' : '正在逐字对齐识别歌词与人声时间轴...');
+          onStage?.(hasUserLyrics ? ALIGN_SERVER_STAGE.alignWithLyrics : ALIGN_SERVER_STAGE.alignAuto);
         }
       },
       call: async (candidate, attempt) => {
@@ -2314,7 +2323,7 @@ export async function startServer(): Promise<Server> {
         const existing = findReusableAlignJob(signature);
         if (!existing) return false;
         logEvent('align_job_reused', { status: existing.status });
-        res.status(202).json({ jobId: existing.id, stage: existing.stage, reused: true });
+        res.status(202).json({ jobId: existing.id, stage: existing.stage, phase: existing.phase, reused: true });
         return true;
       };
       const known = peekAiCredential(config, headers);
@@ -2334,8 +2343,9 @@ export async function startServer(): Promise<Server> {
         status: 'pending',
         stage:
           safeIndexedLyrics.length > 0
-            ? '正在优化音频人声分析轨道...'
-            : '正在准备音频以识别歌词...',
+            ? ALIGN_SERVER_STAGE.prepareWithLyrics
+            : ALIGN_SERVER_STAGE.prepareAuto,
+        phase: 'prepare',
         createdAt: Date.now(),
         signature,
         waitedMs: 0,
@@ -2358,6 +2368,7 @@ export async function startServer(): Promise<Server> {
         fileName: safeFileName,
         onStage: (stage) => {
           job.stage = stage;
+          job.phase = classifyServerStage(stage).phase ?? job.phase;
           job.waitUntil = undefined;
         },
         onWait: ({ waitMs, until, round, maxRounds }) => {
@@ -2368,7 +2379,7 @@ export async function startServer(): Promise<Server> {
       })
         .then((result) => {
           job.status = 'completed';
-          job.stage = '对齐完成';
+          job.stage = ALIGN_SERVER_STAGE.done;
           job.result = result;
           job.finishedAt = Date.now();
         })
@@ -2392,7 +2403,7 @@ export async function startServer(): Promise<Server> {
         })
         .finally(endWork);
 
-      return res.status(202).json({ jobId, stage: job.stage });
+      return res.status(202).json({ jobId, stage: job.stage, phase: job.phase });
     } catch (err) {
       if (isAppError(err)) return sendAppError(res, err);
       logEvent('align_start_error', { errorKind: classifyError(err) }, 'ERROR');
@@ -2416,8 +2427,9 @@ export async function startServer(): Promise<Server> {
       status: job.status,
       stage:
         waitMs > 0
-          ? `Gemini 的模型都被限流，约 ${Math.ceil(waitMs / 1000)} 秒后自动重试（${job.waitLabel}）...`
+          ? describeRateLimitWaitStage(Math.ceil(waitMs / 1000), job.waitLabel)
           : job.stage,
+      phase: job.phase,
       waitedMs: job.waitedMs,
       retryAfterSec: job.retryAfterSec,
       result: job.status === 'completed' ? job.result : undefined,

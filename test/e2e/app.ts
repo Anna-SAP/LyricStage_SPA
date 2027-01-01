@@ -14,9 +14,12 @@ const listen = (server: http.Server | net.Server) =>
     server.listen(0, '127.0.0.1', () => resolve((server.address() as net.AddressInfo).port)),
   );
 
-/** 模拟 Gemini：主模型一直被限流（所以总会降级到 gemini-helium），每次对齐给出不同的时间 */
+/**
+ * 模拟 Gemini：主模型一直被限流（所以总会降级到 gemini-helium），每次对齐给出不同的时间。
+ * `state.limited = true` 时每个模型都回每分钟限流的 429（3 秒后恢复）。
+ */
 export async function startGemini() {
-  const state = { calls: [] as string[], alignments: 0, delayMs: 0 };
+  const state = { calls: [] as string[], alignments: 0, delayMs: 0, transcribeDelayMs: 0, limited: false };
   const server = http.createServer((req, res) => {
     let raw = '';
     req.on('data', (chunk) => (raw += chunk));
@@ -27,10 +30,26 @@ export async function startGemini() {
         setTimeout(() => res.writeHead(status, { 'Content-Type': 'application/json' }).end(JSON.stringify(body)), delay);
       const generated = (text: string, delay = 0) =>
         reply(200, { candidates: [{ content: { role: 'model', parts: [{ text }] }, finishReason: 'STOP' }] }, delay);
+      if (state.limited) {
+        return reply(429, {
+          error: {
+            code: 429,
+            status: 'RESOURCE_EXHAUSTED',
+            message: 'You exceeded your current quota, please check your plan and billing details.',
+            details: [
+              {
+                '@type': 'type.googleapis.com/google.rpc.QuotaFailure',
+                violations: [{ quotaId: 'GenerateRequestsPerMinutePerProjectPerModel-FreeTier', quotaValue: '10' }],
+              },
+              { '@type': 'type.googleapis.com/google.rpc.RetryInfo', retryDelay: '3s' },
+            ],
+          },
+        });
+      }
       if (model === 'gemini-4-hydrogen') {
         return reply(429, { error: { code: 429, status: 'RESOURCE_EXHAUSTED', message: 'quota', details: [] } });
       }
-      if (model === 'gemini-3.5-transcribe') return generated('趁面还没坨\n几件小事情');
+      if (model === 'gemini-3.5-transcribe') return generated('趁面还没坨\n几件小事情', state.transcribeDelayMs);
       state.alignments += 1;
       const prompt = String(raw.match(/Indexed Lyrics JSON:\\n(\[.*?\])"/)?.[1] ?? '[]').replace(/\\"/g, '"');
       const lines = (JSON.parse(prompt) as Array<{ lineIndex: number; tokenCount: number }>).map((line, i) => {
@@ -58,7 +77,7 @@ export async function startGemini() {
   return { state, url: `http://127.0.0.1:${port}`, close: () => server.close() };
 }
 
-export async function startApp(geminiUrl: string, dataDir: string) {
+export async function startApp(geminiUrl: string, dataDir: string, extraEnv: Record<string, string> = {}) {
   const probe = net.createServer();
   const port = await listen(probe);
   await new Promise((r) => probe.close(r));
@@ -72,6 +91,7 @@ export async function startApp(geminiUrl: string, dataDir: string) {
       DATA_DIR: dataDir,
       STATIC_DIR: DIST,
       GEMINI_BASE_URL: geminiUrl,
+      ...extraEnv,
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });

@@ -2,6 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { ALIGN_TIMEOUT_MS, requestAlignment } from './alignApi.ts';
 import { getAiRunLog } from './aiRunLog.ts';
+import {
+  advanceAlignProgress,
+  describeAlignProgress,
+  startAlignProgress,
+  type AlignProgressEvent,
+} from '../core/alignProgress.ts';
 
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
 const request = { mimeType: 'audio/mp3', duration: 10, indexedLyrics: [], fileName: 'a.mp3' };
@@ -31,7 +37,7 @@ function io(start: () => Response, status: (poll: number) => Response | Error) {
   };
 }
 
-function run(deps: ReturnType<typeof io>['deps'], stages: string[] = []) {
+function run(deps: ReturnType<typeof io>['deps'], stages: string[] = [], progress: AlignProgressEvent[] = []) {
   const uploads: boolean[] = [];
   const promise = requestAlignment(
     {
@@ -42,6 +48,7 @@ function run(deps: ReturnType<typeof io>['deps'], stages: string[] = []) {
       },
       onStage: (s) => stages.push(s),
       submitStage: '提交',
+      onProgress: (event) => progress.push(event),
     },
     deps,
   );
@@ -112,4 +119,44 @@ test('server errors are shown as they are', async () => {
   await assert.rejects(run(failed.deps).promise, /3 个模型都被限流/);
   const denied = io(() => json({ error: '缺少 Key' }, 401), () => assert.fail('must not poll'));
   await assert.rejects(run(denied.deps).promise, /缺少 Key/);
+});
+
+test('the progress bar gets every stage the server reports, and a number only when the server gives one', async () => {
+  const switched = 'gemini-4-hydrogen 被限流（每分钟请求数），已自动改用 gemini-helium...';
+  const h = io(
+    () => json({ jobId: 'j', stage: '正在优化音频人声分析轨道...', phase: 'prepare' }, 202),
+    (n) =>
+      n === 1
+        ? json({ status: 'pending', stage: switched, phase: 'align' })
+        : n === 2
+          ? json({ status: 'pending', stage: '正在逐字对齐人声时间轴...', progress: 0.5 })
+          : json({ status: 'completed', stage: '对齐完成', result: okResult }),
+  );
+  const events: AlignProgressEvent[] = [];
+  await run(h.deps, [], events).promise;
+  assert.deepEqual(events, [
+    { type: 'phase', phase: 'submit' },
+    { type: 'server', stage: '正在优化音频人声分析轨道...', phase: 'prepare' },
+    // 换了模型的文案里看不出阶段：靠服务端给的 phase
+    { type: 'server', stage: switched, phase: 'align', progress: undefined },
+    { type: 'server', stage: '正在逐字对齐人声时间轴...', phase: undefined, progress: 0.5 },
+  ]);
+
+  let state = startAlignProgress(0);
+  const shown = events.map((event) => {
+    state = advanceAlignProgress(state, event, 0);
+    const view = describeAlignProgress(state, 0);
+    return `${view.label} ${view.percent ?? '不确定'}`;
+  });
+  assert.deepEqual(shown, ['提交对齐任务 不确定', '准备音频 不确定', '逐字对齐 不确定', '逐字对齐 58']);
+});
+
+test('a failed job reports no further progress', async () => {
+  const h = io(
+    () => json({ jobId: 'j' }, 202),
+    () => json({ status: 'failed', stage: '正在逐字对齐人声时间轴...', error: '被限流（429）' }),
+  );
+  const events: AlignProgressEvent[] = [];
+  await assert.rejects(run(h.deps, [], events).promise, /429/);
+  assert.deepEqual(events, [{ type: 'phase', phase: 'submit' }, { type: 'server', stage: undefined, phase: undefined }]);
 });
