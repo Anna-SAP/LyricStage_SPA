@@ -19,6 +19,7 @@ import { readTitleCardControls, resolveMoodLabel } from '../src/core/titleCard.t
 import { readLyricColor, resolveLyricInk } from '../src/core/lyricColor.ts';
 import { getBackgroundVideos, getVideoBackgroundCover } from '../src/core/backgroundVideo.ts';
 import type { CustomBackground, LyricVideoProject } from '../src/types/lyricVideo';
+import { matchGenerateUrl, sendGenerateReply } from '../test/fixtures/fakeGeminiReply.ts';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
 const OWNER_KEY = 'AIzaSyOWNERkeyForIntegrationTests000000-FAKE';
@@ -76,22 +77,19 @@ async function startMockGemini(behavior: { current: MockBehavior }) {
     req.on('end', () => {
       const body = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
       const url = req.url || '';
-      const genMatch = url.match(/models\/([^:/?]+):generateContent/);
+      const genMatch = matchGenerateUrl(url);
       const isInteraction = /\/interactions(\?|$)/.test(url);
       const gc = (body.generationConfig as { thinkingConfig?: { thinkingLevel?: string } }) || {};
       const ic = (body.generation_config as { thinking_level?: string }) || {};
       const call: MockCall = {
         kind: isInteraction ? 'interaction' : 'generate',
-        model: genMatch ? genMatch[1] : String(body.model || ''),
+        model: genMatch ? genMatch.model : String(body.model || ''),
         apiKey: String(req.headers['x-goog-api-key'] || ''),
         thinking: String(gc.thinkingConfig?.thinkingLevel || ic.thinking_level || '').toUpperCase(),
       };
       calls.push(call);
       const out = behavior.current(call, body);
-      setTimeout(() => {
-        res.writeHead(out.status, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify(out.body));
-      }, out.delayMs ?? 0);
+      setTimeout(() => void sendGenerateReply(res, out, Boolean(genMatch?.stream)), out.delayMs ?? 0);
     });
   });
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));

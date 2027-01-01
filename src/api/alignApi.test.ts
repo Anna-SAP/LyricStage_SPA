@@ -148,7 +148,7 @@ test('the progress bar gets every stage the server reports, and a number only wh
     const view = describeAlignProgress(state, 0);
     return `${view.label} ${view.percent ?? '不确定'}`;
   });
-  assert.deepEqual(shown, ['提交对齐任务 不确定', '准备音频 不确定', '逐字对齐 不确定', '逐字对齐 58']);
+  assert.deepEqual(shown, ['提交对齐任务 不确定', '准备音频 不确定', '逐字对齐 不确定', '逐字对齐 70']);
 });
 
 test('a failed job reports no further progress', async () => {

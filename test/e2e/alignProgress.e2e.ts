@@ -1,7 +1,7 @@
 /**
  * 端到端：真实 Chrome + 构建好的前端 + 真实 server.ts + 本地模拟的 Gemini。
- * 验证生成按钮下面的对齐进度条：阶段文案跟着服务端走、百分比只增不减、等模型回答时是不确定态（条纹、没有数字）、
- * 到 100% 才进结果页；模型全部被限流（429）时进度条变红、带着错误文案，可以直接重试。
+ * 验证生成按钮下面的对齐进度条：阶段文案跟着服务端走、百分比只增不减、模型还没开始回答时是不确定态（条纹、没有数字）、
+ * 模型一句一句返回时百分比跟着前进（流式）、到 100% 才进结果页；模型全部被限流（429）时进度条变红、带着错误文案，可以直接重试。
  * 先 `bun run build` 再 `bun run test:e2e`；不需要真实 Key，不访问外网。没有 Chrome 时跳过（CI 上视为失败）。
  */
 import test from 'node:test';
@@ -12,7 +12,8 @@ import path from 'node:path';
 import { DIST, KEY, startApp, startGemini } from './app.ts';
 import { findChrome, launchChrome, type Page } from './chrome.ts';
 
-const LYRICS = '[Verse 1]\n你把钥匙放在桌边\n说今晚会早点回家\n';
+/** 12 句：流式返回时每句前进一格 */
+const LYRICS = `[Verse 1]\n你把钥匙放在桌边\n说今晚会早点回家\n${Array.from({ length: 10 }, (_, i) => `窗外的灯亮到第 ${i + 1} 盏`).join('\n')}\n`;
 const SHOTS = process.env.E2E_SCREENSHOT_DIR;
 
 /** 静音 WAV；70 秒约 1.1 MB，上传时分成 3 片 */
@@ -138,10 +139,16 @@ test('aligning shows a progress bar that only moves forward and turns red when e
   await page.waitFor(`document.body.innerText.includes('歌词.txt')`);
 
   await t.test('stages follow the server, the number only grows, 100% comes before the result page', async () => {
-    gemini.state.delayMs = 2500;
+    // 模型先“听” 3.2 秒，再用 4.8 秒把 12 句分 12 块返回
+    gemini.state.delayMs = 8000;
+    gemini.state.streamPieces = 12;
     await page.click('生成歌词视频');
     await page.waitFor(`document.querySelector('[data-testid=align-progress-label]')?.innerText === '逐字对齐'`);
-    await shot('对齐进度-逐字对齐');
+    await shot('对齐进度-逐字对齐-等模型开始回答');
+    await page.waitFor(
+      `document.querySelector('[data-testid=align-progress-label]')?.innerText === '逐字对齐' && !!document.querySelector('[data-testid=align-progress-percent]')`,
+    );
+    await shot('对齐进度-逐字对齐-百分比');
     await page.waitFor(inPlayer);
     assert.equal(await page.evaluate(`!!document.querySelector('[data-testid=align-progress]')`), false);
 
@@ -157,10 +164,19 @@ test('aligning shows a progress bar that only moves forward and turns red when e
     assert.deepEqual(upload.map((s) => s.percent), [2, 8, 14]);
     assert.ok(upload.every((s) => !s.stripes && s.valueNow === String(s.percent)));
 
-    // 等模型回答：服务端给不出进度 → 条纹，没有数字，也没有 aria-valuenow
+    // 对齐：模型还没开始回答时没有进度 → 条纹，没有数字，也没有 aria-valuenow
     const aligning = list.filter((s) => s.label === '逐字对齐');
-    assert.ok(aligning.length > 0);
-    assert.ok(aligning.every((s) => s.stripes && s.percent === null && s.valueNow === null && s.filled === 45));
+    const firstNumber = aligning.findIndex((s) => s.percent !== null);
+    assert.ok(firstNumber > 0, `对齐一开始应该是不确定态：${JSON.stringify(aligning.map((s) => s.percent))}`);
+    const listening = aligning.slice(0, firstNumber);
+    assert.ok(listening.every((s) => s.stripes && s.valueNow === null && s.filled === 45));
+    // 模型一句一句返回：百分比是真实的（已返回的句子数），一路往前，不再回到条纹
+    const answering = aligning.slice(firstNumber);
+    const numbers = answering.map((s) => s.percent);
+    assert.ok(answering.every((s) => s.percent !== null && !s.stripes && s.valueNow === String(s.percent) && s.filled === s.percent), JSON.stringify(answering));
+    assert.ok(new Set(numbers).size >= 2, `对齐阶段的百分比应该前进：${numbers.join(',')}`);
+    assert.ok(numbers.every((n) => n! >= 45 && n! <= 94), numbers.join(','));
+    assert.ok(numbers.at(-1)! >= 60, numbers.join(','));
 
     // 结果页之前的最后一笔是 100%
     const done = list.at(-1)!;
@@ -180,6 +196,7 @@ test('aligning shows a progress bar that only moves forward and turns red when e
     await page.waitFor(`document.body.innerText.includes('新歌词.txt')`);
     await page.evaluate('window.__progress.length = 0');
     gemini.state.delayMs = 0;
+    gemini.state.streamPieces = 1;
     gemini.state.limited = true;
 
     await page.click('生成歌词视频');

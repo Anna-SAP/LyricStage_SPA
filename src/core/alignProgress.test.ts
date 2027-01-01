@@ -155,11 +155,16 @@ test('stages without a real number are indeterminate: stripes and no percentage'
   assert.equal(queued.percent, null);
   assert.ok(queued.stripedToPercent! - queued.filledPercent >= 12);
 
-  // 状态接口带了 progress 时直接用它，但没做完不会显示 100%
+  // 状态接口带了 progress（对齐这一步已返回的句子占比）时直接用它，但没做完不会显示 100%
   const reported = describeAlignProgress(last([server(ALIGN_SERVER_STAGE.alignWithLyrics, 0.5)]), 1000);
-  assert.equal(reported.percent, 58);
+  assert.equal(reported.label, '逐字对齐');
+  assert.equal(reported.percent, 70);
   assert.equal(reported.stripedToPercent, null);
+  assert.equal(describeAlignProgress(last([server(ALIGN_SERVER_STAGE.alignWithLyrics, 0)]), 1000).percent, 45);
   assert.equal(describeAlignProgress(last([server(ALIGN_SERVER_STAGE.alignWithLyrics, 1)]), 1000).percent, 95);
+  // 模型还在听音频、没开始返回：同一步里先不确定，数字来了再显示
+  const thinking = play([server(ALIGN_SERVER_STAGE.alignWithLyrics), server(ALIGN_SERVER_STAGE.alignWithLyrics, 0.2)]);
+  assert.deepEqual(thinking.map((s, i) => describeAlignProgress(s, i * 1000).percent), [null, 55]);
   for (const bad of [Number.NaN, '0.5', null, undefined, Infinity]) {
     assert.equal(describeAlignProgress(last([server(ALIGN_SERVER_STAGE.alignWithLyrics, bad)]), 1000).percent, null);
   }

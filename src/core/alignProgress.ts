@@ -3,9 +3,10 @@
  *
  * 数字从哪里来：
  * - 上传音频有真实进度（已传的分片 / 总分片）。
- * - 服务端的对齐任务目前只报阶段文案（`stage`），不报数字：听写与对齐都是一次模型调用，中途没有可量的进度。
- *   这些阶段一律是「不确定态」——画滚动条纹，不显示百分比，不按时间估一个数字出来。
- * - 状态接口将来若带上 `progress`（0–1，整个任务的进度），`server` 事件会把它接上，不用再改界面。
+ * - 逐字对齐有真实进度：模型的回答是流式返回的，服务端数已经返回的句子（状态接口的 `progress`，0–1，
+ *   是对齐这一步自己的进度）。第一句返回之前（模型在听音频、思考）没有数字。
+ * - 准备音频、识别歌词没有可量的进度。拿不到数字的时候一律是「不确定态」——画滚动条纹，不显示百分比，
+ *   不按时间估一个数字出来。
  *
  * 百分比只增不减：降级重试、音频过期后重新上传都不会让数字倒退。
  */
@@ -42,9 +43,6 @@ const PHASE_SPAN: Readonly<Record<AlignPhase, readonly [number, number]>> = {
   transcribe: [0.28, 0.45],
   align: [0.45, 0.95],
 };
-
-/** 服务端任务（准备音频 → 对齐结束）在整条进度里占的一段 */
-const SERVER_SPAN: readonly [number, number] = [PHASE_SPAN.prepare[0], PHASE_SPAN.align[1]];
 
 const PHASE_LABEL: Readonly<Record<AlignPhase, string>> = {
   lookup: '查找已保存的结果',
@@ -112,7 +110,7 @@ export type AlignProgressEvent =
   | { type: 'phase'; phase: AlignPhase; progress?: number; detail?: string }
   /**
    * 服务端状态接口的一次回答。phase = 服务端自己记的阶段（旧版本没有，这时按文案归类）；
-   * progress = 整个任务的进度（0–1），接口没给就不带
+   * progress = 当前这一步自己的进度（0–1；目前只有对齐这一步会给），接口没给就不带
    */
   | { type: 'server'; stage?: string; phase?: unknown; progress?: unknown }
   | { type: 'done' }
@@ -177,7 +175,7 @@ export function advanceAlignProgress(
     waiting = info.waiting;
     detail = info.detail;
     const fraction = readFraction(event.progress);
-    if (fraction !== null) reported = within(SERVER_SPAN, fraction);
+    if (fraction !== null) reported = within(PHASE_SPAN[phase], fraction);
   }
 
   // 进入一个阶段 = 它之前的都做完了

@@ -116,6 +116,11 @@ export interface ServerConfig {
   geminiSecondaryModels: string[];
   translateEngines: TranslateEngineConfig;
   aiRetry: AiRetryConfig;
+  /**
+   * 对齐的模型调用用流式接口，边收边数已返回的句子，给进度条真实的百分比。
+   * 关掉后回到一次性返回（进度条在对齐阶段是不确定态），其余行为不变。
+   */
+  alignStreamProgress: boolean;
   accessMode: AccessMode;
   accessCodes: AccessCodeEntry[];
   limits: LimitConfig;
@@ -293,6 +298,7 @@ export function loadConfig(env: Env = process.env, cwd: string = process.cwd()):
         readNumber(env, 'AI_RETRY_MAX_WAIT_SECONDS', 150, warnings, { min: 0, max: 600 }) * 1000,
       ),
     },
+    alignStreamProgress: readBool(env, 'ALIGN_STREAM_PROGRESS', true),
     accessMode,
     accessCodes,
     limits: {
